@@ -25,8 +25,8 @@ fn ms(s: f64) -> Duration {
     sec(s / 1000.)
 }
 fn merge(data: &mut Value, parts: Value) {
-    if let Some(fields) = parts.as_object() {
-        data.as_object_mut().unwrap().extend(fields.clone())
+    if let Value::Object(fields) = parts {
+        data.as_object_mut().unwrap().extend(fields);
     }
 }
 fn monotonic_seconds() -> Option<f64> {
@@ -36,11 +36,21 @@ fn monotonic_seconds() -> Option<f64> {
         fn QueryPerformanceCounter(out: *mut i64) -> i32;
         fn QueryPerformanceFrequency(out: *mut i64) -> i32;
     }
-    let (mut count, mut freq) = (0, 0);
-    let ok = unsafe {
-        QueryPerformanceFrequency(&mut freq) != 0 && QueryPerformanceCounter(&mut count) != 0
-    };
-    (ok && freq > 0).then(|| count as f64 / freq as f64)
+    static QPF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let freq = *QPF.get_or_init(|| {
+        let mut f = 0i64;
+        if unsafe { QueryPerformanceFrequency(&mut f) } != 0 && f > 0 {
+            f
+        } else {
+            0
+        }
+    });
+    if freq <= 0 {
+        return None;
+    }
+    let mut count = 0i64;
+    let ok = unsafe { QueryPerformanceCounter(&mut count) != 0 };
+    ok.then(|| count as f64 / freq as f64)
 }
 fn publish_status(dir: &Path, status: &Value) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -262,7 +272,9 @@ impl Game<'_> {
         let previous = scores.prev;
         let reference = before.motion_sample(self.c)?;
         let mut departed = false;
-        let mut small = None;
+        let mut prev_sample = Vec::with_capacity(reference.len());
+        let mut curr_sample = Vec::with_capacity(reference.len());
+        let mut has_prev = false;
         let mut anchor = None;
         let mut stable = 0;
         let mut outcome = Landing::default();
@@ -295,7 +307,7 @@ impl Game<'_> {
                 Err(reason) => {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
                     outcome.error = Some(reason);
-                    small = None;
+                    has_prev = false;
                     anchor = None;
                     stable = 0;
                     last_score = None;
@@ -307,19 +319,23 @@ impl Game<'_> {
                 }
             };
             outcome.error = None;
-            let current = frame.motion_sample(self.c)?;
+            frame.motion_sample_into(self.c, &mut curr_sample)?;
             let mean_diff = |a: &[u8], b: &[u8]| {
                 a.iter()
                     .zip(b)
                     .map(|(a, b)| a.abs_diff(*b) as u64)
                     .sum::<u64>() as f64
-                    / a.len() as f64
+                    / a.len().max(1) as f64
             };
             departed =
-                departed || mean_diff(&reference, &current) > self.c.f("settle_diff_threshold");
-            let diff = small.replace(current).map_or(999., |last: Vec<u8>| {
-                mean_diff(&last, small.as_ref().unwrap())
-            });
+                departed || mean_diff(&reference, &curr_sample) > self.c.f("settle_diff_threshold");
+            let diff = if has_prev {
+                mean_diff(&prev_sample, &curr_sample)
+            } else {
+                999.
+            };
+            std::mem::swap(&mut prev_sample, &mut curr_sample);
+            has_prev = true;
             outcome.detect = None;
             if departed && diff < self.c.f("settle_diff_threshold") {
                 let d = self.vision.detect_piece_only(&frame)?;
@@ -517,11 +533,17 @@ fn hidden_piece_in_frames(
     );
     let [x, y, width, height] = detection.piece?.bbox;
     let owner = covering([x, y, x + width, y + height])?;
-    let changed = (y..y + height).any(|row| {
-        let lo = (row as usize * game.width + x as usize) * 3;
-        let roi = lo..lo + width as usize * 3;
-        game.bgr[roi.clone()] != visible.bgr[roi]
-    });
+    let x0 = x.clamp(0, game.width as i32) as usize;
+    let y0 = y.clamp(0, game.height as i32) as usize;
+    let x1 = x.saturating_add(width).clamp(x0 as i32, game.width as i32) as usize;
+    let y1 = y.saturating_add(height).clamp(y0 as i32, game.height as i32) as usize;
+    let span = (x1 - x0) * 3;
+    let changed = span > 0
+        && (y0..y1).any(|row| {
+            let lo = (row * game.width + x0) * 3;
+            let roi = lo..lo + span;
+            game.bgr[roi.clone()] != visible.bgr[roi]
+        });
     if !changed {
         return None;
     }

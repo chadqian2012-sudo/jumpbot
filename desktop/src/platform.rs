@@ -98,7 +98,7 @@ fn title(hwnd: HWND) -> String {
         }
         let mut buf = vec![0; length as usize + 1];
         let used = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..used as usize])
+        String::from_utf16_lossy(&buf[..used.clamp(0, buf.len() as i32) as usize])
     }
 }
 
@@ -255,13 +255,17 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
             || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
             return Ok(false);
         }
-        Ok(client_rect(hwnd)? == Some(self.client_rect))
+        match client_rect(hwnd) {
+            Ok(rect) => Ok(rect == Some(self.client_rect)),
+            Err(_) if unsafe { IsWindow(hwnd) == 0 } => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_foreground(&self) -> bool {
@@ -648,7 +652,7 @@ unsafe extern "system" fn check_cover(hwnd: HWND, data: LPARAM) -> i32 {
     let id = pid(hwnd);
     let mut class = [0u16; 256];
     let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-    let class = String::from_utf16_lossy(&class[..n as usize]);
+    let class = String::from_utf16_lossy(&class[..n.clamp(0, class.len() as i32) as usize]);
     if allowed_overlay(&class, &executable(id)) {
         // Keep searching: a transparent sharing border can sit above a real blocker.
         cover.found = Some(Overlay::Allowed);

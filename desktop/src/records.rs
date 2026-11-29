@@ -30,7 +30,7 @@ impl Counts {
     fn fields(&self) -> Value {
         let judged = self.hits + self.misses;
         let rate = |a: u64, b: u64| (b != 0).then(|| 100. * a as f64 / b as f64);
-        json!({"attempts":self.n,"landed":self.land,"deaths":self.dead,"hits":self.hits,"misses":self.misses,"unknown":self.n-self.dead-judged,"judged":judged,"hit_rate":rate(self.hits,judged),"landing_rate":rate(self.land,self.n),"judgement_coverage":rate(judged,self.n)})
+        json!({"attempts":self.n,"landed":self.land,"deaths":self.dead,"hits":self.hits,"misses":self.misses,"unknown":self.n.saturating_sub(self.dead).saturating_sub(judged),"judged":judged,"hit_rate":rate(self.hits,judged),"landing_rate":rate(self.land,self.n),"judgement_coverage":rate(judged,self.n)})
     }
 }
 pub(crate) fn same_game_score(previous: Option<i32>, reading: Option<i32>) -> Option<i32> {

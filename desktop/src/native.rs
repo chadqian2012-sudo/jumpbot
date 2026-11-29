@@ -2,7 +2,7 @@ use crate::{
     console::{Console, Mode},
     motion::{spring_curve, Roller, Spring},
     painting::{
-        self, Colors, Divider, Fonts, Layout, PhaseTone, Scene, DEFAULT_RATIOS, SCENE,
+        self, Colors, Divider, Fonts, Layout, LogTone, PhaseTone, Scene, DEFAULT_RATIOS, SCENE,
     },
     Host, BACKENDS,
 };
@@ -13,6 +13,10 @@ use std::{
     fs, io,
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -112,6 +116,33 @@ const SETTLE: u32 = WM_APP + 5;
 const MOVED: u32 = WM_APP + 6;
 const WAKE: u32 = WM_APP + 7;
 const RESET_DIVIDER: u32 = WM_APP + 8;
+const WORKER_WAKE: u32 = WM_APP + 9;
+
+pub struct WorkerNotifier {
+    hwnd: isize,
+    pending: AtomicBool,
+}
+
+impl WorkerNotifier {
+    fn new(hwnd: HWND) -> Arc<Self> {
+        Arc::new(Self {
+            hwnd: hwnd as isize,
+            pending: AtomicBool::new(false),
+        })
+    }
+
+    pub fn notify(&self) {
+        if self.hwnd != 0 && !self.pending.swap(true, Ordering::AcqRel) {
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WORKER_WAKE, 0, 0);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -884,7 +915,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             }
             0
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED if lp != 0 => {
             let r = *(lp as *const RECT);
             SetWindowPos(
                 h,
@@ -898,7 +929,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             PostMessageW(h, RESIZE, 0, 0);
             0
         }
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO if lp != 0 => {
             let m = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(h).max(96) as i32;
             m.ptMinTrackSize = POINT {
@@ -981,6 +1012,9 @@ struct View {
     copied_until: Option<Instant>,
     fade: Option<Fade>,
     last_frame: Instant,
+    prefs_saved: bool,
+    last_elapsed_sec: Option<Option<u64>>,
+    last_caption_colors: Option<(u32, u32)>,
 }
 impl View {
     unsafe fn new(hwnd: HWND, prefs: &UiPrefs) -> Result<Self, Box<dyn std::error::Error>> {
@@ -1023,6 +1057,9 @@ impl View {
             copied_until: None,
             fade: None,
             last_frame: now,
+            prefs_saved: false,
+            last_elapsed_sec: None,
+            last_caption_colors: None,
         };
         for &(id, name) in IDS {
             let (class, style, caption) = match id {
@@ -1150,11 +1187,23 @@ impl View {
         v.send(Daemon, BM_SETCHECK, BST_CHECKED as usize, 0);
         Ok(v)
     }
-    unsafe fn save_prefs(&self) {
-        let mut r = RECT::default();
-        if GetWindowRect(self.hwnd, &mut r) == 0 {
+    unsafe fn save_prefs(&mut self) {
+        if self.prefs_saved {
             return;
         }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let r = if GetWindowPlacement(self.hwnd, &mut wp) != 0 {
+            wp.rcNormalPosition
+        } else {
+            let mut r = RECT::default();
+            if GetWindowRect(self.hwnd, &mut r) == 0 {
+                return;
+            }
+            r
+        };
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
         let width = (r.right - r.left) * 96 / dpi;
         let height = (r.bottom - r.top) * 96 / dpi;
@@ -1170,6 +1219,7 @@ impl View {
             height,
         }
         .save();
+        self.prefs_saved = true;
     }
     unsafe fn child(&self, id: Id) -> HWND {
         GetDlgItem(self.hwnd, id as i32)
@@ -1499,16 +1549,24 @@ impl View {
         // Child windows may select the previous fonts until WM_SETFONT returns.
         drop(old_fonts);
     }
-    unsafe fn sync_caption_colors(hwnd: HWND, mix: f32) -> bool {
+    unsafe fn sync_caption_colors(&mut self, mix: f32) -> bool {
         let light = Colors::new(false);
         let dark = Colors::new(true);
         let caption_bg = painting::lerp_color(light.paper, dark.header, mix);
         let caption_fg = painting::lerp_color(light.ink, dark.ink, mix);
-        let bg_res = DwmSetWindowAttribute(hwnd, 35, (&caption_bg as *const u32).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, 36, (&caption_fg as *const u32).cast(), 4);
-        bg_res == 0
+        if self.last_caption_colors == Some((caption_bg, caption_fg)) {
+            return true;
+        }
+        let bg_res = DwmSetWindowAttribute(self.hwnd, 35, (&caption_bg as *const u32).cast(), 4);
+        let _ = DwmSetWindowAttribute(self.hwnd, 36, (&caption_fg as *const u32).cast(), 4);
+        if bg_res == 0 {
+            self.last_caption_colors = Some((caption_bg, caption_fg));
+            true
+        } else {
+            false
+        }
     }
-    unsafe fn apply_theme(&self) {
+    unsafe fn apply_theme(&mut self) {
         let theme = if self.dark {
             w!("DarkMode_Explorer")
         } else {
@@ -1532,7 +1590,7 @@ impl View {
         } else {
             dark as f32
         };
-        if !Self::sync_caption_colors(self.hwnd, mix) {
+        if !self.sync_caption_colors(mix) {
             SetWindowPos(
                 self.hwnd,
                 null_mut(),
@@ -1557,6 +1615,9 @@ impl View {
     unsafe fn log_metrics(&mut self, s: &Console) {
         let list = self.child(Ledger);
         let dc = GetDC(list);
+        if dc.is_null() {
+            return;
+        }
         let font = SendMessageW(list, WM_GETFONT, 0, 0);
         let old = SelectObject(dc, font as HGDIOBJ);
         let mut tm = TEXTMETRICW::default();
@@ -1582,6 +1643,9 @@ impl View {
         }
         let list = self.child(Ledger);
         let dc = GetDC(list);
+        if dc.is_null() {
+            return;
+        }
         let font = SendMessageW(list, WM_GETFONT, 0, 0);
         let old = SelectObject(dc, font as HGDIOBJ);
         let mut added_max = 0;
@@ -1801,7 +1865,7 @@ impl View {
             let entry_end = scene.transition + painting::ENTRY_DURATION;
             let end = scene
                 .landing
-                .map_or(entry_end, |j| entry_end.max(j.started + j.duration()));
+                .map_or(entry_end, |j| entry_end.max(j.visual_end()));
 
             if (scene.charging.target - charging_target).abs() > 0.01 {
                 if scene.motion {
@@ -1948,7 +2012,7 @@ impl View {
             InvalidateRect(self.child(Theme), null(), 0);
         }
         if let Some(mix) = caption_mix {
-            Self::sync_caption_colors(self.hwnd, mix);
+            self.sync_caption_colors(mix);
         }
         if daemon_dirty {
             InvalidateRect(self.child(Daemon), null(), 0);
@@ -2053,15 +2117,17 @@ impl View {
             });
             self.text(id, text.as_deref().unwrap_or("—"));
         }
-        self.text(
-            Elapsed,
-            &s.elapsed(Instant::now())
-                .map(|v| {
-                    let n = v as u64;
-                    format!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
-                })
-                .unwrap_or_else(|| "—".into()),
-        );
+        let elapsed_sec = s.elapsed(now).map(|v| v as u64);
+        if self.last_elapsed_sec != Some(elapsed_sec) {
+            self.last_elapsed_sec = Some(elapsed_sec);
+            match elapsed_sec {
+                Some(n) => self.text(
+                    Elapsed,
+                    &format!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
+                ),
+                None => self.text(Elapsed, "—"),
+            }
+        }
         self.text(
             ActualBackend,
             match st["mask_backend"].as_str() {
@@ -2128,12 +2194,13 @@ impl View {
                     self.wide_scratch.as_ptr() as isize,
                 );
                 let seq = start_seq + idx as u64 + 1;
+                let tone = LogTone::classify(line);
                 SCENE.with_borrow_mut(|v| {
                     if let Some(sc) = v {
                         if sc.log_items.len() == 60 {
                             sc.log_items.pop_front();
                         }
-                        sc.log_items.push_back((seq, now, line.clone()));
+                        sc.log_items.push_back((seq, now, tone));
                     }
                 });
             }
@@ -2147,17 +2214,37 @@ impl View {
         }
         self.visible(Ledger, !s.logs.is_empty());
         self.visible(Empty, s.logs.is_empty());
-        let logs_fading = SCENE.with_borrow(|sc| {
-            sc.as_ref().is_some_and(|sc| {
-                sc.motion
-                    && !s.logs.is_empty()
-                    && sc.log_items.iter().any(|(_, added_at, _)| {
-                        now.saturating_duration_since(*added_at) < Duration::from_millis(220)
-                    })
-            })
+        let mut fading_indices = Vec::new();
+        SCENE.with_borrow(|sc| {
+            if let Some(sc) = sc.as_ref().filter(|sc| sc.motion && !s.logs.is_empty()) {
+                for (idx, (_, added_at, _)) in sc.log_items.iter().enumerate() {
+                    if now.saturating_duration_since(*added_at) < Duration::from_millis(220) {
+                        fading_indices.push(idx);
+                    }
+                }
+            }
         });
+        let logs_fading = !fading_indices.is_empty();
         if logs_fading {
-            InvalidateRect(self.child(Ledger), null(), 0);
+            let list = self.child(Ledger);
+            let mut fallback = false;
+            for idx in fading_indices {
+                let mut item_rect = RECT::default();
+                if SendMessageW(
+                    list,
+                    LB_GETITEMRECT,
+                    idx,
+                    (&mut item_rect as *mut RECT) as isize,
+                ) != LB_ERR as isize
+                {
+                    InvalidateRect(list, &item_rect, 0);
+                } else {
+                    fallback = true;
+                }
+            }
+            if fallback {
+                InvalidateRect(list, null(), 0);
+            }
         }
 
         let rollers_active = SCENE.with_borrow(|sc| {
@@ -2292,6 +2379,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
             return Err(io::Error::last_os_error().into());
         }
         let mut v = View::new(hwnd, &prefs)?;
+        host.notifier = Some(WorkerNotifier::new(hwnd));
         v.apply_theme();
         let mut animating = v.sync(&host.ui);
         // Keep the window cloaked (DWMWA_CLOAK = 13) until the first complete frame is
@@ -2413,6 +2501,14 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     true
                 }
                 (true, WAKE) => true,
+                (true, WORKER_WAKE) => {
+                    if let Some(n) = &host.notifier {
+                        n.clear();
+                    }
+                    host.poll();
+                    *last_poll = Instant::now();
+                    true
+                }
                 (true, SETTINGS) => {
                     if !v.manual {
                         let dark = system_dark();
@@ -2425,7 +2521,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     v.motion = system_motion();
                     if !v.motion {
                         v.end_fade();
-                        View::sync_caption_colors(hwnd, if v.dark { 1.0 } else { 0.0 });
+                        v.sync_caption_colors(if v.dark { 1.0 } else { 0.0 });
                     }
                     v.layout(&host.ui);
                     RedrawWindow(

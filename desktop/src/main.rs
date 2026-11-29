@@ -12,7 +12,10 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
 };
 
@@ -64,6 +67,7 @@ fn read_worker(
     stream: impl std::io::Read + Send + 'static,
     tx: Sender<Event>,
     stderr: bool,
+    notifier: Option<Arc<native::WorkerNotifier>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -78,6 +82,12 @@ fn read_worker(
             if tx.send(event).is_err() {
                 break;
             }
+            if let Some(n) = &notifier {
+                n.notify();
+            }
+        }
+        if let Some(n) = &notifier {
+            n.notify();
         }
     })
 }
@@ -89,11 +99,15 @@ struct Session {
     readers: [thread::JoinHandle<()>; 2],
 }
 impl Session {
-    fn new(mut child: Child, selftest: bool) -> Self {
+    fn new(
+        mut child: Child,
+        selftest: bool,
+        notifier: Option<Arc<native::WorkerNotifier>>,
+    ) -> Self {
         let (tx, events) = mpsc::channel();
         let readers = [
-            read_worker(child.stdout.take().unwrap(), tx.clone(), false),
-            read_worker(child.stderr.take().unwrap(), tx, true),
+            read_worker(child.stdout.take().unwrap(), tx.clone(), false, notifier.clone()),
+            read_worker(child.stderr.take().unwrap(), tx, true, notifier),
         ];
         Self {
             child,
@@ -124,6 +138,7 @@ struct Host {
     session: Option<Session>,
     ui: Console,
     closing: bool,
+    notifier: Option<Arc<native::WorkerNotifier>>,
 }
 impl Host {
     fn new() -> Self {
@@ -134,6 +149,7 @@ impl Host {
             session: None,
             ui,
             closing: false,
+            notifier: None,
         }
     }
     fn start(&mut self, index: usize, daemon: bool, selftest: bool) {
@@ -148,7 +164,9 @@ impl Host {
             .spawn(backend, daemon, selftest)
         {
             Ok(child) => {
-                self.session = Some(Session::new(child, selftest));
+                // Keep selftest on the 80ms cadence; wake live sessions immediately on worker events.
+                let notifier = (!selftest).then(|| self.notifier.clone()).flatten();
+                self.session = Some(Session::new(child, selftest, notifier));
                 self.ui.started(selftest);
                 if !selftest {
                     self.ui.log(format!(

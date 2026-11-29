@@ -39,7 +39,41 @@ fn main() {
         .expect("Windows SDK resource compiler rc.exe");
     let script = out.join("icon.rc");
     let resource = out.join("icon.res");
-    fs::write(&script, "1 ICON \"JumpBot-Interval.ico\"\n").unwrap();
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let mut parts: Vec<u16> = pkg_ver
+        .split('-')
+        .next()
+        .unwrap_or("0.0.0")
+        .split('.')
+        .filter_map(|p| p.parse::<u16>().ok())
+        .collect();
+    parts.resize(4, 0);
+    let rc_text = format!(
+        "1 ICON \"JumpBot-Interval.ico\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {0},{1},{2},{3}\n\
+         PRODUCTVERSION {0},{1},{2},{3}\n\
+         FILEOS 0x40004\n\
+         FILETYPE 0x1\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904B0\"\n\
+             BEGIN\n\
+               VALUE \"ProductName\", \"JumpBot\"\n\
+               VALUE \"FileDescription\", \"JumpBot\"\n\
+               VALUE \"FileVersion\", \"{0}.{1}.{2}.{3}\"\n\
+               VALUE \"ProductVersion\", \"{pkg_ver}\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x0409, 1200\n\
+           END\n\
+         END\n",
+        parts[0], parts[1], parts[2], parts[3]
+    );
+    fs::write(&script, rc_text).unwrap();
     let status = std::process::Command::new(rc)
         .current_dir("ui")
         .arg("/nologo")

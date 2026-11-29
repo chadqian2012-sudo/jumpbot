@@ -15,6 +15,8 @@ pub(crate) struct RegionScratch {
     exterior: Vec<bool>,
     ids: Vec<usize>,
     labels: Vec<i32>,
+    span_heads: Vec<u32>,
+    span_next: Vec<u32>,
 }
 
 pub(crate) struct PieceRegions {
@@ -60,12 +62,55 @@ impl PieceRegions {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_pixels_avx2(pixels: &[u8], width: usize, bits: &mut Vec<u64>) {
+    use std::arch::x86_64::*;
+    let zero256 = _mm256_setzero_si256();
+    let zero128 = _mm_setzero_si128();
+    for row in pixels.chunks_exact(width) {
+        for word in row.chunks(64) {
+            let mut value = 0u64;
+            let mut start = 0usize;
+            for lane in word.as_chunks::<32>().0 {
+                let v = _mm256_loadu_si256(lane.as_ptr().cast());
+                let nonzero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero256)) as u32);
+                value |= u64::from(nonzero) << start;
+                start += 32;
+            }
+            for lane in word[start..].as_chunks::<16>().0 {
+                let v = _mm_loadu_si128(lane.as_ptr().cast());
+                let nonzero = !_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero128)) as u16;
+                value |= u64::from(nonzero) << start;
+                start += 16;
+            }
+            for (i, &p) in word[start..].iter().enumerate() {
+                value |= u64::from(p != 0) << (start + i);
+            }
+            bits.push(value);
+        }
+    }
+}
+
 impl Mask {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bits.iter().all(|&w| w == 0)
+    }
+
     pub(crate) fn from_pixels(pixels: &[u8], width: usize, height: usize) -> Self {
         let stride = width.div_ceil(64);
         let mut bits = Vec::with_capacity(stride * height);
         #[cfg(target_arch = "x86_64")]
-        let has_avx2 = is_x86_feature_detected!("avx2");
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            unsafe { pack_pixels_avx2(pixels, width, &mut bits) };
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
         for row in pixels.chunks_exact(width) {
             for word in row.chunks(64) {
                 let mut value = 0u64;
@@ -73,23 +118,12 @@ impl Mask {
                 #[cfg(target_arch = "x86_64")]
                 {
                     use std::arch::x86_64::*;
-                    if has_avx2 {
-                        for lane in word.as_chunks::<32>().0 {
-                            // AVX2 was detected above and each 32-byte load stays within `lane`.
-                            let nonzero = unsafe {
-                                let v = _mm256_loadu_si256(lane.as_ptr().cast());
-                                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256()))
-                                    as u32)
-                            };
-                            value |= u64::from(nonzero) << start;
-                            start += 32;
-                        }
-                    }
-                    for lane in word[start..].as_chunks::<16>().0 {
+                    let zero128 = unsafe { _mm_setzero_si128() };
+                    for lane in word.as_chunks::<16>().0 {
                         // SSE2 is part of x86-64. Each load is wholly inside this slice.
                         let nonzero = unsafe {
                             let v = _mm_loadu_si128(lane.as_ptr().cast());
-                            !_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) as u16
+                            !_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero128)) as u16
                         };
                         value |= u64::from(nonzero) << start;
                         start += 16;
@@ -221,12 +255,63 @@ impl Mask {
         self.erode_with(radius, &mut scratch);
     }
 
-    pub(crate) fn piece(mut self) -> PieceRegions {
-        let mut scratch = Vec::new();
-        self.erode_with(2, &mut scratch);
-        self.grow_with(4, &mut scratch);
-        self.erode_with(2, &mut scratch);
-        let stats = self.stats_only(true);
+    pub(crate) fn erode_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.erode_with(radius, scratch);
+        }
+    }
+
+    pub(crate) fn close_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.grow_with(radius, scratch);
+            self.erode_with(radius, scratch);
+        }
+    }
+
+    pub(crate) fn open_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.erode_with(radius, scratch);
+            self.grow_with(radius, scratch);
+        }
+    }
+
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), self.width * self.height);
+        out.fill(0);
+        for (row_bits, out_row) in self
+            .bits
+            .chunks_exact(self.stride)
+            .zip(out.chunks_exact_mut(self.width))
+        {
+            for (wi, &word) in row_bits.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let base = wi * 64;
+                if word == u64::MAX && base + 64 <= self.width {
+                    out_row[base..base + 64].fill(255);
+                    continue;
+                }
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    out_row[base + tz] = 255;
+                    w &= w - 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn piece(self) -> PieceRegions {
+        self.piece_with(&mut RegionScratch::default())
+    }
+
+    pub(crate) fn piece_with(mut self, scratch: &mut RegionScratch) -> PieceRegions {
+        self.erode_with(2, &mut scratch.morph);
+        self.grow_with(4, &mut scratch.morph);
+        self.erode_with(2, &mut scratch.morph);
+        let stats = self.stats_only_with(true, scratch);
         PieceRegions { mask: self, stats }
     }
 
@@ -256,7 +341,7 @@ impl Mask {
         const CLOSE_RADIUS: usize = 4;
         let neighbor_distance = 2 * CLOSE_RADIUS + 1;
         let mut strips = Vec::new();
-        for stats in self.stats_only(true).into_iter().skip(1) {
+        for stats in self.stats_only_with(true, scratch).into_iter().skip(1) {
             let [x, y, w, h, _] = stats.map(|v| v as usize);
             if h < 3 || w / h < 3 {
                 continue;
@@ -313,13 +398,59 @@ impl Mask {
         self.regions()
     }
 
-    pub(crate) fn blocks_with<'a>(
+    pub(crate) fn spans_with<'a>(&self, scratch: &'a mut RegionScratch) -> BlockRegionsRef<'a> {
+        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
+        scratch.ids.clear();
+        scratch.ids.resize(scratch.parents.len(), 0);
+        let mut stats = vec![[0; 5]];
+        scratch.span_heads.clear();
+        scratch.span_heads.push(u32::MAX);
+        scratch.span_next.resize(scratch.spans.len(), u32::MAX);
+        for (idx, span) in scratch.spans.iter().enumerate() {
+            let parent = root(&mut scratch.parents, span.id);
+            let id = if scratch.ids[parent] == 0 {
+                let id = stats.len();
+                scratch.ids[parent] = id;
+                stats.push([
+                    span.x as i32,
+                    span.y as i32,
+                    span.end as i32,
+                    span.y as i32 + 1,
+                    0,
+                ]);
+                scratch.span_heads.push(u32::MAX);
+                id
+            } else {
+                scratch.ids[parent]
+            };
+            let s = &mut stats[id];
+            s[0] = s[0].min(span.x as i32);
+            s[2] = s[2].max(span.end as i32);
+            s[3] = span.y as i32 + 1;
+            s[4] += (span.end - span.x) as i32;
+            scratch.span_next[idx] = scratch.span_heads[id];
+            scratch.span_heads[id] = idx as u32;
+        }
+        for s in &mut stats[1..] {
+            s[2] -= s[0];
+            s[3] -= s[1];
+        }
+        BlockRegionsRef {
+            width: self.width,
+            stats,
+            spans: &scratch.spans,
+            span_heads: &scratch.span_heads,
+            span_next: &scratch.span_next,
+        }
+    }
+
+    pub(crate) fn blocks_spans_with<'a>(
         mut self,
         piece: Mask,
         scratch: &'a mut RegionScratch,
-    ) -> RegionsRef<'a> {
+    ) -> BlockRegionsRef<'a> {
         self.prepare_blocks(piece, scratch);
-        self.regions_with(scratch)
+        self.spans_with(scratch)
     }
 
     fn spans_into(&self, diagonal: bool, spans: &mut Vec<Span>, parents: &mut Vec<usize>) {
@@ -378,16 +509,16 @@ impl Mask {
         }
     }
 
-    fn stats_only(&self, diagonal: bool) -> Vec<[i32; 5]> {
-        let (mut spans, mut parents) = (Vec::new(), Vec::new());
-        self.spans_into(diagonal, &mut spans, &mut parents);
-        let mut ids = vec![0; parents.len()];
+    fn stats_only_with(&self, diagonal: bool, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
+        self.spans_into(diagonal, &mut scratch.spans, &mut scratch.parents);
+        scratch.ids.clear();
+        scratch.ids.resize(scratch.parents.len(), 0);
         let mut stats = vec![[0; 5]];
-        for span in spans {
-            let parent = root(&mut parents, span.id);
-            let id = if ids[parent] == 0 {
+        for span in &scratch.spans {
+            let parent = root(&mut scratch.parents, span.id);
+            let id = if scratch.ids[parent] == 0 {
                 let id = stats.len();
-                ids[parent] = id;
+                scratch.ids[parent] = id;
                 stats.push([
                     span.x as i32,
                     span.y as i32,
@@ -397,7 +528,7 @@ impl Mask {
                 ]);
                 id
             } else {
-                ids[parent]
+                scratch.ids[parent]
             };
             let s = &mut stats[id];
             s[0] = s[0].min(span.x as i32);
@@ -449,7 +580,6 @@ impl Mask {
             s[3] -= s[1];
         }
         RegionsRef {
-            width: self.width,
             labels: &scratch.labels[..needed],
             stats,
         }
@@ -490,9 +620,28 @@ pub(crate) struct Regions {
 }
 
 pub(crate) struct RegionsRef<'a> {
-    pub(crate) width: usize,
     pub(crate) labels: &'a [i32],
     pub(crate) stats: Vec<[i32; 5]>,
+}
+
+pub(crate) struct BlockRegionsRef<'a> {
+    pub(crate) width: usize,
+    pub(crate) stats: Vec<[i32; 5]>,
+    spans: &'a [Span],
+    span_heads: &'a [u32],
+    span_next: &'a [u32],
+}
+
+impl BlockRegionsRef<'_> {
+    pub(crate) fn fill_component(&self, id: usize, by: usize, value: u8, mask: &mut [u8]) {
+        let mut cur = self.span_heads[id];
+        while cur != u32::MAX {
+            let span = &self.spans[cur as usize];
+            let base = (span.y - by) * self.width;
+            mask[base + span.x..base + span.end].fill(value);
+            cur = self.span_next[cur as usize];
+        }
+    }
 }
 
 #[cfg(test)]

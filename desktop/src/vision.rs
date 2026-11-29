@@ -148,6 +148,9 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
     [(p.x, p.y - ph * 0.25), (p.x, p.y + pw * 0.25), (t.x, t.y)]
         .into_iter()
         .all(|(x, y)| {
+            if x < 0.0 || y < 0.0 {
+                return false;
+            }
             let (x, y) = (x as usize, y as usize);
             x < f.width && y < f.height && difference(pixel(x, y), pixel(left, y)) >= 20
         })
@@ -203,10 +206,28 @@ fn face_center_on_mask(
         Some((x, by as f64 + 0.2887 * width, width))
     };
     let narrow = (0.30 * bw as f64).max(8.0);
-    let corners: Vec<_> = segments(band(0))
-        .filter(|(l, r)| (r - l + 1) as f64 <= narrow)
-        .map(|(l, r)| (l + r) as f64 * 0.5)
-        .collect();
+    let mut stack_corners = [0.0f64; 16];
+    let mut stack_len = 0usize;
+    let mut heap_corners = Vec::new();
+    for (l, r) in segments(band(0)) {
+        if (r - l + 1) as f64 <= narrow {
+            let mid = (l + r) as f64 * 0.5;
+            if heap_corners.is_empty() && stack_len < stack_corners.len() {
+                stack_corners[stack_len] = mid;
+                stack_len += 1;
+            } else {
+                if heap_corners.is_empty() {
+                    heap_corners.extend_from_slice(&stack_corners[..stack_len]);
+                }
+                heap_corners.push(mid);
+            }
+        }
+    }
+    let corners: &[f64] = if heap_corners.is_empty() {
+        &stack_corners[..stack_len]
+    } else {
+        &heap_corners
+    };
     let Some(&first) = corners.first() else {
         let (sum, n) = segments(band(0)).fold((0.0, 0), |(sum, n), (l, r)| {
             let count = r - l + 1;
@@ -218,7 +239,7 @@ fn face_center_on_mask(
     let tolerance = (0.025 * bw as f64).max(3.0);
     let limit = (bh - 1).min((0.6 * bw as f64 * dx_per_dy) as usize + 4);
     let mut best_fit = None;
-    for corner in corners {
+    for &corner in corners {
         if corner <= 10.0 || corner >= w as f64 - 10.0 {
             return fallback(corner);
         }
@@ -264,35 +285,24 @@ fn face_center_on_mask(
     Some((first, (by + best_row) as f64, width))
 }
 
-fn face_center_with_scratch(
-    w: usize,
-    labels: &[i32],
+fn face_center_with_spans(
+    parts: &crate::regions::BlockRegionsRef<'_>,
     id: usize,
     stats: [i32; 5],
     slope: f64,
     mask: &mut Vec<u8>,
 ) -> Option<(f64, f64, f64)> {
-    let [bx, by, bw, bh, _] = stats.map(|v| v as usize);
+    let [_, by, bw, bh, _] = stats.map(|v| v as usize);
+    let w = parts.width;
     let needed = w * bh;
     if mask.len() < needed {
         mask.resize(needed, 0);
     }
     // Keep screen x coordinates for the clipped-edge rules, and rebase rows at
-    // the component top. Other components must not affect the fitted edges.
-    // Invariant: mask is all zeros on entry and cleared back to all zeros on exit.
-    for (row, band) in mask[..needed].chunks_exact_mut(w).enumerate() {
-        let start = (by + row) * w + bx;
-        for (dst, &label) in band[bx..bx + bw]
-            .iter_mut()
-            .zip(&labels[start..start + bw])
-        {
-            *dst = u8::from(label == id as i32);
-        }
-    }
+    // the component top. Invariant: mask is all zeros on entry and exit.
+    parts.fill_component(id, by, 1, &mut mask[..needed]);
     let result = face_center_on_mask(&mask[..needed], w, by, bw, bh, slope);
-    for band in mask[..needed].chunks_exact_mut(w) {
-        band[bx..bx + bw].fill(0);
-    }
+    parts.fill_component(id, by, 0, &mut mask[..needed]);
     result
 }
 
@@ -302,8 +312,19 @@ pub(crate) fn face_center(
     stats: [i32; 5],
     slope: f64,
 ) -> Option<(f64, f64, f64)> {
-    let mut mask = Vec::new();
-    face_center_with_scratch(parts.width, &parts.labels, id, stats, slope, &mut mask)
+    let [bx, by, bw, bh, _] = stats.map(|v| v as usize);
+    let w = parts.width;
+    let mut mask = vec![0u8; w * bh];
+    for (row, band) in mask.chunks_exact_mut(w).enumerate() {
+        let start = (by + row) * w + bx;
+        for (dst, &label) in band[bx..bx + bw]
+            .iter_mut()
+            .zip(&parts.labels[start..start + bw])
+        {
+            *dst = u8::from(label == id as i32);
+        }
+    }
+    face_center_on_mask(&mask, w, by, bw, bh, slope)
 }
 
 struct DotQuery {
@@ -611,7 +632,7 @@ fn find_target(
     scratch: &mut TargetScratch<'_>,
 ) -> Result<TargetSelection, String> {
     let (w, h) = (frame.width as f64, frame.height as f64);
-    let parts = Mask::from_pixels(block_mask, frame.width, frame.height).blocks_with(
+    let parts = Mask::from_pixels(block_mask, frame.width, frame.height).blocks_spans_with(
         Mask::from_pixels(piece_mask, frame.width, frame.height),
         scratch.region,
     );
@@ -636,7 +657,7 @@ fn find_target(
             continue;
         }
         let Some((x, mut y, top_width)) =
-            face_center_with_scratch(parts.width, parts.labels, id, stats, slope, scratch.face_mask)
+            face_center_with_spans(&parts, id, stats, slope, scratch.face_mask)
         else {
             continue;
         };
@@ -759,8 +780,13 @@ fn find_target(
                 // identified by the existing face fit, never the dot reader.
                 let cap_y = b.top_y + 0.5 * b.top_width * slope;
                 let white = [-0.3, 0.3].into_iter().all(|side| {
-                    let x = (b.x + side * b.top_width).round() as usize;
-                    let y = cap_y.round() as usize;
+                    let rx = (b.x + side * b.top_width).round();
+                    let ry = cap_y.round();
+                    if rx < 0.0 || ry < 0.0 {
+                        return false;
+                    }
+                    let x = rx as usize;
+                    let y = ry as usize;
                     if x >= frame.width || y >= frame.height {
                         return false;
                     }
@@ -1092,7 +1118,7 @@ impl Vision {
     ) -> Result<Option<Piece>, String> {
         let (w, h) = (frame.width as f64, frame.height as f64);
         let cfg = &self.cfg;
-        let parts = Mask::from_pixels(pm, frame.width, frame.height).piece();
+        let parts = Mask::from_pixels(pm, frame.width, frame.height).piece_with(&mut self.region_scratch);
         let min_area = cfg.f("piece_min_area_ratio") * (w * h);
         let max_area = cfg.f("piece_max_area_ratio") * (w * h);
         let foot_ratio = cfg.f("piece_min_y_ratio");
@@ -1617,17 +1643,20 @@ mod tests {
                 }
             }
         }
-        let regions = Mask::from_pixels(&pixels, w, h).regions();
+        let mask = Mask::from_pixels(&pixels, w, h);
+        let regions = mask.regions();
+        let mut region_scratch = RegionScratch::default();
+        let spans = mask.spans_with(&mut region_scratch);
         let diamonds = [(145., 45., 35.), (40., 42., 22.)];
-        assert_eq!(regions.stats.len() - 1, diamonds.len());
+        assert_eq!(spans.stats.len() - 1, diamonds.len());
         let mut scratch = Vec::new();
         for (i, (x, y, half_height)) in diamonds.into_iter().enumerate() {
             let id = i + 1;
-            let actual = face_center_with_scratch(
-                regions.width, &regions.labels, id, regions.stats[id], 0.5774, &mut scratch,
-            );
+            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch);
+            let reference = face_center(&regions, id, regions.stats[id], 0.5774);
             let width = 2. * half_height * (1. / 0.5774);
             assert_eq!(actual, Some((x, y, width)), "component {id}");
+            assert_eq!(actual, reference, "spans vs labels component {id}");
             assert!(
                 scratch.iter().all(|&b| b == 0),
                 "scratch not cleared after component {id}"

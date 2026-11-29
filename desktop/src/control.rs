@@ -70,7 +70,7 @@ impl State {
                 if pause {
                     self.pause_requested_at = Some(now)
                 } else if let Some(start) = self.pause_requested_at.take() {
-                    self.requested_time += now - start;
+                    self.requested_time += now.saturating_duration_since(start);
                 }
             }
         }
@@ -81,11 +81,17 @@ impl State {
         self.generation == g && !self.pause && !self.stopped && !(ready && self.needs_resume)
     }
     fn paused_for(&self, now: Instant) -> Duration {
-        self.paused_time + self.acknowledged.map_or(Duration::ZERO, |t| now - t)
+        self.paused_time
+            + self
+                .acknowledged
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
     }
     fn wait_clock(&self, start: Instant, now: Instant) -> Duration {
-        (now - start).saturating_sub(
-            self.requested_time + self.pause_requested_at.map_or(Duration::ZERO, |t| now - t),
+        now.saturating_duration_since(start).saturating_sub(
+            self.requested_time
+                + self
+                    .pause_requested_at
+                    .map_or(Duration::ZERO, |t| now.saturating_duration_since(t)),
         )
     }
 }
@@ -229,7 +235,8 @@ impl Controls {
     pub(crate) fn clock(&self) -> Duration {
         let s = self.state();
         let now = s.stopped_at.unwrap_or_else(Instant::now);
-        (now - self.started).saturating_sub(s.paused_for(now))
+        now.saturating_duration_since(self.started)
+            .saturating_sub(s.paused_for(now))
     }
     pub(crate) fn wait_clock(&self) -> Duration {
         let s = self.state();
@@ -240,7 +247,8 @@ impl Controls {
         let now = s.stopped_at.unwrap_or_else(Instant::now);
         let paused = s.paused_for(now);
         let elapsed = round_start.map_or(Duration::ZERO, |start| {
-            (now - self.started).saturating_sub(paused + start)
+            now.saturating_duration_since(self.started)
+                .saturating_sub(paused + start)
         });
         let phase = match phase {
             "stopped" => "stopped",

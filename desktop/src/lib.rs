@@ -154,6 +154,14 @@ impl Config {
                 return Err(format!("{key} 必须非负"));
             }
         }
+        let top_bar = self.f("top_bar_ratio");
+        let bottom_bar = self.f("bottom_bar_ratio");
+        if !(0.0..1.0).contains(&top_bar)
+            || !(0.0..1.0).contains(&bottom_bar)
+            || top_bar + bottom_bar >= 1.0
+        {
+            return Err("top_bar_ratio 与 bottom_bar_ratio 必须位于 [0, 1) 且之和小于 1".into());
+        }
         for key in [
             "press_duration_max_ms",
             "score_reread_first_ms",

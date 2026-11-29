@@ -107,8 +107,21 @@ impl Cuda {
     ) -> Result<Pair, String> {
         let _current = Current::push(&self.api, self.ctx)?;
         let api = &self.api;
-        let n = f.width * f.height;
-        let size = f.bgr.len() + bg.len() + 2 * n;
+        let n = f
+            .width
+            .checked_mul(f.height)
+            .filter(|&n| n > 0 && n <= i32::MAX as usize && f.width <= i32::MAX as usize)
+            .ok_or("CUDA 帧尺寸无效")?;
+        if f.bgr.len() != n.saturating_mul(3) || bg.len() != f.height.saturating_mul(3) {
+            return Err("CUDA 输入缓冲区尺寸不匹配".into());
+        }
+        let size = f
+            .bgr
+            .len()
+            .checked_add(bg.len())
+            .and_then(|s| s.checked_add(n.checked_mul(2)?))
+            .ok_or("CUDA 缓冲区大小溢出")?;
+        let grid_x = u32::try_from(n.div_ceil(256)).map_err(|_| "CUDA 网格尺寸溢出")?;
         unsafe {
             if size > self.capacity {
                 if self.buffer != 0 {
@@ -147,7 +160,7 @@ impl Cuda {
             check(
                 (api.cuLaunchKernel)(
                     self.kernel,
-                    n.div_ceil(256) as u32,
+                    grid_x,
                     1,
                     1,
                     256,

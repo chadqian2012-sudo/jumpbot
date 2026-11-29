@@ -385,14 +385,20 @@ impl Masks {
         let expected = cpu(f, &bg, &self.table, rows, false);
         let mut limit_ms = f64::INFINITY;
         if self.mode == Mode::Auto {
+            let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
+            let pool_min = 262_144;
             let workers = std::thread::available_parallelism()
                 .map_or(1, |n| n.get().min(4))
                 .saturating_sub(1);
-            if workers > 0 && f.width.saturating_mul(rows[1].saturating_sub(rows[0])) >= 65_536 {
-                self.pool
-                    .get_or_insert_with(|| crate::screen::WorkPool::new(workers));
-            }
-            let pool = self.pool.as_ref();
+            let pool = if workers > 0 && active_px >= pool_min {
+                Some(
+                    self.pool
+                        .get_or_insert_with(|| crate::screen::WorkPool::new(workers))
+                        as &crate::screen::WorkPool,
+                )
+            } else {
+                None
+            };
             self.gpu.cpu_ms = benchmark(|| {
                 Ok(cpu_with_pool(
                     f,
@@ -510,20 +516,27 @@ impl Masks {
             eprintln!("{requested} 未能执行本帧，已回退到 CPU。");
         }
         self.last = if self.simd { "simd" } else { "cpu" };
+        let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
+        let pool_min = 262_144;
         let workers = std::thread::available_parallelism()
             .map_or(1, |n| n.get().min(4))
             .saturating_sub(1);
-        if workers > 0 && f.width.saturating_mul(rows[1].saturating_sub(rows[0])) >= 65_536 {
-            self.pool
-                .get_or_insert_with(|| crate::screen::WorkPool::new(workers));
-        }
+        let pool = if workers > 0 && active_px >= pool_min {
+            Some(
+                self.pool
+                    .get_or_insert_with(|| crate::screen::WorkPool::new(workers))
+                    as &crate::screen::WorkPool,
+            )
+        } else {
+            None
+        };
         Ok(cpu_with_pool(
             f,
             &self.bg,
             &self.table,
             rows,
             self.simd,
-            self.pool.as_ref(),
+            pool,
         ))
     }
 }
