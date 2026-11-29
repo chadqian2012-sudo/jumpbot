@@ -237,6 +237,7 @@ impl Game<'_> {
     fn landing_readout(
         &mut self,
         f: &Frame,
+        outline_cleaned: bool,
         previous: Option<i32>,
         sampled: Option<&mut Detection>,
     ) -> Result<LandingReadout> {
@@ -249,7 +250,9 @@ impl Game<'_> {
                     self.vision.complete_target(f, d)?;
                     &*d
                 } else {
-                    fresh = self.vision.detect(f)?;
+                    fresh = self
+                        .vision
+                        .detect_with_outline_cleaned(f, outline_cleaned)?;
                     &fresh
                 };
                 let Some(score) = self.screen.dark_board_score(f, self.c, detection) else {
@@ -301,7 +304,7 @@ impl Game<'_> {
                     return Ok(Some(outcome));
                 }
             }
-            let (frame, _) = match self.recognition_frame(w) {
+            let (frame, rows) = match self.recognition_frame(w) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return Ok(None),
                 Err(reason) => {
@@ -338,7 +341,9 @@ impl Game<'_> {
             has_prev = true;
             outcome.detect = None;
             if departed && diff < self.c.f("settle_diff_threshold") {
-                let d = self.vision.detect_piece_only(&frame)?;
+                let d = self
+                    .vision
+                    .detect_piece_only_with_outline_cleaned(&frame, rows.outline_cleaned())?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
                 let tol = self.c.f("settle_anchor_tol_px");
                 let close = p.zip(anchor).is_some_and(|(a, b)| points_close(a, b, tol));
@@ -356,10 +361,15 @@ impl Game<'_> {
             let supported = stable >= self.c.i("settle_frames").max(1);
             if supported || retry {
                 let t = Instant::now();
-                let reading =
-                    self.landing_readout(&frame, scores.last_known_score, outcome.detect.as_mut())?;
+                let reading = self.landing_readout(
+                    &frame,
+                    rows.outline_cleaned(),
+                    scores.last_known_score,
+                    outcome.detect.as_mut(),
+                )?;
                 (outcome.result, outcome.score) =
                     reading.verdict(supported, previous.filter(|_| departed), &mut last_score);
+                outcome.settled = supported && outcome.result == "landed";
                 outcome.score_ms += t.elapsed().as_secs_f64() * 1000.;
             }
             outcome.frame = Some(frame);
@@ -391,13 +401,19 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                let (f, _) = match self.recognition_frame(w) {
+                let (f, rows) = match self.recognition_frame(w) {
                     Ok(Some(f)) => f,
                     _ => break,
                 };
-                match self.landing_readout(&f, scores.last_known_score, None)? {
+                match self.landing_readout(
+                    &f,
+                    rows.outline_cleaned(),
+                    scores.last_known_score,
+                    None,
+                )? {
                     LandingReadout::Dead => {
                         outcome.result = "dead";
+                        outcome.settled = false;
                         outcome.score = None;
                         outcome.frame = Some(f);
                         outcome.detect = None;
@@ -452,6 +468,7 @@ impl LandingReadout {
 }
 struct Landing {
     result: &'static str,
+    settled: bool,
     error: Option<String>,
     score: Option<i32>,
     frame: Option<Frame>,
@@ -500,6 +517,7 @@ impl Default for Landing {
     fn default() -> Self {
         Self {
             result: "unknown",
+            settled: false,
             error: None,
             score: None,
             frame: None,
@@ -507,6 +525,25 @@ impl Default for Landing {
             score_ms: 0.,
         }
     }
+}
+
+fn settled_aim_seed(
+    vision: &mut Vision,
+    landed: &mut Landing,
+) -> Result<Option<crate::vision::Aim>> {
+    if landed.result != "landed" || !landed.settled {
+        return Ok(None);
+    }
+    let (Some(after), Some(detect)) = (landed.frame.as_ref(), landed.detect.as_mut()) else {
+        return Ok(None);
+    };
+    if detect.piece.is_none() {
+        return Ok(None);
+    }
+    if detect.target.is_none() && !detect.unresolved_target_shadow {
+        vision.complete_target(after, detect)?;
+    }
+    Ok(detect.aim())
 }
 
 fn occlusion_message(id: u32) -> String {
@@ -525,7 +562,9 @@ fn hidden_piece_in_frames(
     }
     let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
     let reference = normalized.as_ref().unwrap_or(game);
-    let mut detection = vision.detect_piece_only(reference).ok()?;
+    let mut detection = vision
+        .detect_piece_only_with_outline_cleaned(reference, rows.outline_cleaned())
+        .ok()?;
     crate::runtime::map_detection_to_capture(
         &mut detection,
         game.width as f64 / reference.width as f64,
@@ -548,9 +587,12 @@ fn hidden_piece_in_frames(
         return None;
     }
     vision.reset_prior();
-    let (normalized, _) = visible.resized_for_recognition(cfg).ok()?;
+    let (normalized, vis_rows) = visible.resized_for_recognition(cfg).ok()?;
     vision
-        .detect_piece_only(normalized.as_ref().unwrap_or(visible))
+        .detect_piece_only_with_outline_cleaned(
+            normalized.as_ref().unwrap_or(visible),
+            vis_rows.outline_cleaned(),
+        )
         .ok()?
         .piece
         .is_none()
@@ -641,8 +683,10 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
         w = fresh;
         let raw = raw_frame(&w)?;
         if o.dry_run || jump {
-            let mut f = raw.for_recognition(cfg)?;
-            let mut d = game.vision.detect(&f)?;
+            let (mut f, f_rows) = raw.mapped_for_recognition(cfg)?;
+            let mut d = game
+                .vision
+                .detect_with_outline_cleaned(&f, f_rows.outline_cleaned())?;
             let test_press = i == 0 && jump;
             if test_press {
                 let first = d.aim();
@@ -657,8 +701,11 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
                 game.ctl
                     .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
                 drop(game.ctl.guard(g, true)?);
-                f = raw_frame(&w)?.for_recognition(cfg)?;
-                d = game.vision.detect(&f)?;
+                let (next_f, next_rows) = raw_frame(&w)?.mapped_for_recognition(cfg)?;
+                f = next_f;
+                d = game
+                    .vision
+                    .detect_with_outline_cleaned(&f, next_rows.outline_cleaned())?;
                 if !game
                     .screen
                     .state(&f, cfg)?
@@ -873,7 +920,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         let detection = match state {
-            ScreenState::Board | ScreenState::UnknownDark => Some(game.vision.detect(&f)?),
+            ScreenState::Board | ScreenState::UnknownDark => Some(
+                game.vision
+                    .detect_with_outline_cleaned(&f, rows.outline_cleaned())?,
+            ),
             _ => None,
         };
         let overlay = detection
@@ -1292,6 +1342,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if outcome.result == "stopped" {
             break End::Stopped;
         }
+        if outcome.result == "landed"
+            && (limit == 0 || records.index < limit)
+            && game.ctl.guard(g, true).is_ok()
+        {
+            previous_aim = settled_aim_seed(game.vision, &mut landed)?;
+        }
         window = Some((w, g));
     };
     if o.calibrate {
@@ -1553,5 +1609,102 @@ mod tests {
             stopped
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn settled_aim_seed_reuses_only_settled_landings_and_preserves_two_frame_confirmation() {
+        let cfg = Config::default();
+        let mut vision = Vision::new(&cfg, "simd").unwrap();
+        let frame = Frame::read(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/skin-gold-play.png"),
+        )
+        .unwrap();
+        let full = vision.detect(&frame).unwrap();
+        let expected_aim = full.aim().expect("fixture has piece and target");
+
+        // 1. Settled Board landing (piece-only detection) completes target and matches full detect.
+        vision.reset_prior();
+        let piece_only = vision.detect_piece_only(&frame).unwrap();
+        assert!(piece_only.piece.is_some() && piece_only.target.is_none());
+        let mut landed = Landing {
+            result: "landed",
+            settled: true,
+            frame: Some(frame.clone()),
+            detect: Some(piece_only),
+            ..Landing::default()
+        };
+        let seed = settled_aim_seed(&mut vision, &mut landed).unwrap();
+        assert_eq!(seed, Some(expected_aim));
+        assert!(expected_aim.confirmed(seed, &cfg));
+        let shifted = crate::vision::Aim {
+            piece: expected_aim.piece,
+            target: (expected_aim.target.0 + 12., expected_aim.target.1),
+        };
+        assert!(!shifted.confirmed(seed, &cfg));
+
+        // 2. Already-completed detection (e.g. UnknownDark path) reuses target directly.
+        let mut already_done = Landing {
+            result: "landed",
+            settled: true,
+            frame: Some(frame.clone()),
+            detect: Some(full.clone()),
+            ..Landing::default()
+        };
+        assert_eq!(
+            settled_aim_seed(&mut vision, &mut already_done).unwrap(),
+            Some(expected_aim)
+        );
+
+        // 3. Unsettled timeout landing (repeated_gain) must not seed previous_aim.
+        let mut unsettled = Landing {
+            result: "landed",
+            settled: false,
+            frame: Some(frame.clone()),
+            detect: Some(vision.detect_piece_only(&frame).unwrap()),
+            ..Landing::default()
+        };
+        assert_eq!(settled_aim_seed(&mut vision, &mut unsettled).unwrap(), None);
+        assert!(unsettled.detect.as_ref().unwrap().target.is_none());
+
+        // 4. Dead or unknown results must never seed previous_aim.
+        for bad_result in ["dead", "unknown", "stopped"] {
+            let mut bad = Landing {
+                result: bad_result,
+                settled: true,
+                frame: Some(frame.clone()),
+                detect: Some(full.clone()),
+                ..Landing::default()
+            };
+            assert_eq!(settled_aim_seed(&mut vision, &mut bad).unwrap(), None);
+        }
+
+        // 5. Unresolved target shadow must not seed previous_aim or re-run target completion.
+        let mut shadow_det = full.clone();
+        shadow_det.target = None;
+        shadow_det.unresolved_target_shadow = true;
+        let mut shadow_landed = Landing {
+            result: "landed",
+            settled: true,
+            frame: Some(frame.clone()),
+            detect: Some(shadow_det),
+            ..Landing::default()
+        };
+        assert_eq!(
+            settled_aim_seed(&mut vision, &mut shadow_landed).unwrap(),
+            None
+        );
+        assert!(shadow_landed.detect.as_ref().unwrap().unresolved_target_shadow);
+
+        // 6. Missing piece must not seed previous_aim.
+        let mut no_piece = full;
+        no_piece.piece = None;
+        let mut missing = Landing {
+            result: "landed",
+            settled: true,
+            frame: Some(frame),
+            detect: Some(no_piece),
+            ..Landing::default()
+        };
+        assert_eq!(settled_aim_seed(&mut vision, &mut missing).unwrap(), None);
     }
 }

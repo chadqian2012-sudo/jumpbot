@@ -94,6 +94,121 @@ unsafe fn bgr_row_to_gray_avx2(row: &[u8], out: &mut [u8], cv_weights: bool) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgr_row_add_gray_cv_u32_avx2(row: &[u8], acc: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let w = acc.len();
+    let lo = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    let hi = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
+    let byte = _mm256_set1_epi32(255);
+    let cb = _mm256_set1_epi32(1868);
+    let cg = _mm256_set1_epi32(9617);
+    let cr = _mm256_set1_epi32(4899);
+    let round = _mm256_set1_epi32(8192);
+    let mut x = 0usize;
+    while x + 8 <= w {
+        let p = row.as_ptr().add(3 * x);
+        let a = _mm_shuffle_epi8(_mm_loadu_si128(p.cast()), lo);
+        let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(8).cast()), hi);
+        let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+        let blue = _mm256_and_si256(packed, byte);
+        let green = _mm256_and_si256(_mm256_srli_epi32::<8>(packed), byte);
+        let red = _mm256_srli_epi32::<16>(packed);
+        let sum = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(blue, cb), _mm256_mullo_epi32(green, cg)),
+            _mm256_add_epi32(_mm256_mullo_epi32(red, cr), round),
+        );
+        let g32 = _mm256_srli_epi32::<14>(sum);
+        let dst = acc.as_mut_ptr().add(x).cast();
+        let prev = _mm256_loadu_si256(dst);
+        _mm256_storeu_si256(dst, _mm256_add_epi32(prev, g32));
+        x += 8;
+    }
+    for (p, dst) in row[3 * x..].as_chunks::<3>().0.iter().zip(&mut acc[x..]) {
+        *dst += u32::from(gray_cv(p));
+    }
+}
+
+fn bgr_row_add_gray_cv_u32(row: &[u8], acc: &mut [u32], avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: AVX2 support verified by caller and row.len() >= acc.len() * 3.
+        unsafe {
+            bgr_row_add_gray_cv_u32_avx2(row, acc);
+        }
+        return;
+    }
+    let _ = avx2;
+    for (p, dst) in row.as_chunks::<3>().0.iter().zip(acc.iter_mut()) {
+        *dst += u32::from(gray_cv(p));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_vertical_avx2(
+    v_int: &[u32],
+    top_g: &[u8],
+    wt: f32,
+    bot_g: &[u8],
+    wb: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let w = out.len();
+    let vwt = _mm256_set1_ps(wt);
+    let vwb = _mm256_set1_ps(wb);
+    let mut x = 0usize;
+    while x + 8 <= w {
+        let vi = _mm256_cvtepi32_ps(_mm256_loadu_si256(v_int.as_ptr().add(x).cast()));
+        let vt = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+            top_g.as_ptr().add(x).cast(),
+        )));
+        let vb = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+            bot_g.as_ptr().add(x).cast(),
+        )));
+        let sum = _mm256_add_ps(
+            vi,
+            _mm256_add_ps(_mm256_mul_ps(vt, vwt), _mm256_mul_ps(vb, vwb)),
+        );
+        _mm256_storeu_ps(out.as_mut_ptr().add(x), sum);
+        x += 8;
+    }
+    while x < w {
+        out[x] = v_int[x] as f32 + f32::from(top_g[x]) * wt + f32::from(bot_g[x]) * wb;
+        x += 1;
+    }
+}
+
+fn blend_vertical(
+    v_int: &[u32],
+    top_g: &[u8],
+    wt: f32,
+    bot_g: &[u8],
+    wb: f32,
+    out: &mut [f32],
+    avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: AVX2 support verified by caller and slices have equal length.
+        unsafe {
+            blend_vertical_avx2(v_int, top_g, wt, bot_g, wb, out);
+        }
+        return;
+    }
+    let _ = avx2;
+    for (((&vi, &tg), &bg), dst) in v_int
+        .iter()
+        .zip(top_g)
+        .zip(bot_g)
+        .zip(out.iter_mut())
+    {
+        *dst = vi as f32 + f32::from(tg) * wt + f32::from(bg) * wb;
+    }
+}
+
 pub(crate) fn bgr_row_to_gray(row: &[u8], out: &mut [u8], cv_weights: bool, avx2: bool) {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
@@ -144,9 +259,14 @@ pub(crate) struct CaptureRows {
     destination: usize,
     source_top: usize,
     destination_top: usize,
+    outline_cleaned: bool,
 }
 
 impl CaptureRows {
+    pub(crate) fn outline_cleaned(self) -> bool {
+        self.outline_cleaned
+    }
+
     pub(crate) fn board_scale(self) -> f64 {
         (self.source - self.source_top) as f64 / (self.destination - self.destination_top) as f64
     }
@@ -164,36 +284,72 @@ impl CaptureRows {
 }
 
 impl Frame {
-    // Measure a capture outline in the source grid, before interpolation mixes its color
-    // into the board. Ignore the corners where two differently colored sides can meet.
-    pub(crate) fn without_capture_outline(&self) -> Option<Self> {
+    pub(crate) fn capture_outline(&self) -> Option<[usize; 4]> {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 || !self.valid() {
             return None;
         }
         let pixels = self.bgr.as_chunks::<3>().0;
-        let edge = |length: usize, depth: usize, index: &dyn Fn(usize, usize) -> usize| {
-            let mid = length / 2;
-            let corner = 3.min((length - 1) / 2);
-            let color = pixels[index(0, mid)];
-            // Reject ordinary image edges without walking their length.
-            if pixels[index(0, corner)] != color || pixels[index(0, length - 1 - corner)] != color {
+        fn v_edge(
+            pixels: &[[u8; 3]],
+            w: usize,
+            h: usize,
+            col_from_edge: impl Fn(usize) -> usize,
+        ) -> usize {
+            let mid = h / 2;
+            let corner = 3.min((h - 1) / 2);
+            let x0 = col_from_edge(0);
+            let color = pixels[mid * w + x0];
+            if pixels[corner * w + x0] != color || pixels[(h - 1 - corner) * w + x0] != color {
                 return 0;
             }
-            (0..depth.min(4))
-                .find(|&i| (corner..length - corner).any(|p| pixels[index(i, p)] != color))
+            (0..w.min(4))
+                .find(|&i| {
+                    let x = col_from_edge(i);
+                    (corner..h - corner).any(|y| pixels[y * w + x] != color)
+                })
                 .unwrap_or(0)
-        };
-        let left = edge(h, w, &|i, y| y * w + i);
-        let right = edge(h, w, &|i, y| y * w + (w - 1 - i));
-        let top = edge(w, h, &|i, x| i * w + x);
-        let bottom = edge(w, h, &|i, x| (h - 1 - i) * w + x);
+        }
+        fn h_edge(
+            pixels: &[[u8; 3]],
+            w: usize,
+            h: usize,
+            row_from_edge: impl Fn(usize) -> usize,
+        ) -> usize {
+            let mid = w / 2;
+            let corner = 3.min((w - 1) / 2);
+            let y0 = row_from_edge(0);
+            let row0 = &pixels[y0 * w..(y0 + 1) * w];
+            let color = row0[mid];
+            if row0[corner] != color || row0[w - 1 - corner] != color {
+                return 0;
+            }
+            (0..h.min(4))
+                .find(|&i| {
+                    let y = row_from_edge(i);
+                    pixels[y * w + corner..y * w + (w - corner)]
+                        .iter()
+                        .any(|&p| p != color)
+                })
+                .unwrap_or(0)
+        }
+        let left = v_edge(pixels, w, h, |i| i);
+        let right = v_edge(pixels, w, h, |i| w - 1 - i);
+        let top = h_edge(pixels, w, h, |i| i);
+        let bottom = h_edge(pixels, w, h, |i| h - 1 - i);
         if left + right + top + bottom == 0 || left + right >= w || top + bottom >= h {
             return None;
         }
-        // Extend the nearest visible pixels without moving the canvas or its toolbar.
-        let mut frame = self.clone();
-        let rows = frame.bgr.as_chunks_mut::<3>().0;
+        Some([left, right, top, bottom])
+    }
+
+    pub(crate) fn clean_capture_outline_into(&self, [left, right, top, bottom]: [usize; 4], out: &mut Self) {
+        let (w, h) = (self.width, self.height);
+        out.width = w;
+        out.height = h;
+        out.bgr.clear();
+        out.bgr.extend_from_slice(&self.bgr);
+        let rows = out.bgr.as_chunks_mut::<3>().0;
         if left + right > 0 {
             for row in rows[top * w..(h - bottom) * w].chunks_exact_mut(w) {
                 let (prefix, rest) = row.split_at_mut(left);
@@ -208,6 +364,19 @@ impl Frame {
         for y in h - bottom..h {
             rows.copy_within((h - bottom - 1) * w..(h - bottom) * w, y * w);
         }
+    }
+
+    // Measure a capture outline in the source grid, before interpolation mixes its color
+    // into the board. Ignore the corners where two differently colored sides can meet.
+    pub(crate) fn without_capture_outline(&self) -> Option<Self> {
+        let outline = self.capture_outline()?;
+        // Extend the nearest visible pixels without moving the canvas or its toolbar.
+        let mut frame = Self {
+            width: self.width,
+            height: self.height,
+            bgr: Vec::with_capacity(self.bgr.len()),
+        };
+        self.clean_capture_outline_into(outline, &mut frame);
         Some(frame)
     }
 
@@ -256,12 +425,14 @@ impl Frame {
             destination: self.height,
             source_top: 0,
             destination_top: 0,
+            outline_cleaned: false,
         };
         if self.width.abs_diff(width) <= tolerance && self.height.abs_diff(height) <= tolerance {
             return Ok((None, rows));
         }
         let cleaned = self.without_capture_outline();
         let source = cleaned.as_ref().unwrap_or(self);
+        rows.outline_cleaned = true;
         rows.destination = height;
         // In the retained 553 × 1050 clients the first canvas row is 64–66.
         // Keep a proportional capture intact when its boundary fits that range.
@@ -428,7 +599,7 @@ impl Frame {
             out.extend_from_slice(&bytes);
             return Ok(());
         }
-        // Fused single-pass exact BGR->gray + INTER_AREA box filter (src_w >= 96, src_h >= 176).
+        // Vertical-first fused AVX2 BGR->gray + INTER_AREA box filter (src_w >= 96, src_h >= 176).
         let scale_x = src_w as f64 / DST_W as f64;
         let scale_y = src_h as f64 / DST_H as f64;
         let inv_area = (1.0 / (scale_x * scale_y)) as f32;
@@ -454,46 +625,87 @@ impl Frame {
         let avx2 = is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         let avx2 = false;
-        let mut gray_row = vec![0u8; src_w];
-        let mut hsum = [0.0f32; DST_W];
-        let mut acc = vec![0.0f32; DST_W * DST_H];
+        const STACK_W: usize = 1024;
+        let mut stack_int = [0u32; STACK_W];
+        let mut stack_a = [0u8; STACK_W];
+        let mut stack_b = [0u8; STACK_W];
+        let mut stack_f32 = [0.0f32; STACK_W];
+        let mut heap_int = Vec::new();
+        let mut heap_a = Vec::new();
+        let mut heap_b = Vec::new();
+        let mut heap_f32 = Vec::new();
+        let (v_int, mut buf_a, mut buf_b, v_f32): (&mut [u32], &mut [u8], &mut [u8], &mut [f32]) =
+            if src_w <= STACK_W {
+                (
+                    &mut stack_int[..src_w],
+                    &mut stack_a[..src_w],
+                    &mut stack_b[..src_w],
+                    &mut stack_f32[..src_w],
+                )
+            } else {
+                heap_int.resize(src_w, 0);
+                heap_a.resize(src_w, 0);
+                heap_b.resize(src_w, 0);
+                heap_f32.resize(src_w, 0.0);
+                (
+                    heap_int.as_mut_slice(),
+                    heap_a.as_mut_slice(),
+                    heap_b.as_mut_slice(),
+                    heap_f32.as_mut_slice(),
+                )
+            };
         let row_bytes = src_w * 3;
         let base_y = top as usize;
-        for sy in 0..src_h {
-            let row = &self.bgr[(base_y + sy) * row_bytes..(base_y + sy + 1) * row_bytes];
-            bgr_row_to_gray(row, &mut gray_row, true, avx2);
-            for (dx, &(sx0, sx1, wl, wr)) in x_spans.iter().enumerate() {
-                if sx0 + 1 >= sx1 {
-                    hsum[dx] = f32::from(gray_row[sx0]) * wl;
-                } else {
-                    let mut mid = 0u32;
-                    for &v in &gray_row[sx0 + 1..sx1 - 1] {
-                        mid += u32::from(v);
-                    }
-                    hsum[dx] = f32::from(gray_row[sx0]) * wl
-                        + mid as f32
-                        + f32::from(gray_row[sx1 - 1]) * wr;
-                }
-            }
-            let dy0 = ((sy as f64) / scale_y).floor() as usize;
-            let dy1 = (((sy + 1) as f64) / scale_y).ceil() as usize;
-            let sy0_f = sy as f64;
-            let sy1_f = (sy + 1) as f64;
-            for dy in dy0..dy1.min(DST_H) {
-                let fy0 = dy as f64 * scale_y;
-                let fy1 = (dy + 1) as f64 * scale_y;
-                let ov = (sy1_f.min(fy1) - sy0_f.max(fy0)) as f32;
-                if ov > 0.0 {
-                    let dst = &mut acc[dy * DST_W..(dy + 1) * DST_W];
-                    for (a, &h) in dst.iter_mut().zip(&hsum) {
-                        *a += h * ov;
-                    }
-                }
-            }
-        }
+        let mut cached_sy: Option<usize> = None;
         out.resize(DST_W * DST_H, 0);
-        for (dst, &v) in out.iter_mut().zip(&acc) {
-            *dst = (v * inv_area).round_ties_even().clamp(0.0, 255.0) as u8;
+        for dy in 0..DST_H {
+            let fy0 = dy as f64 * scale_y;
+            let fy1 = (dy + 1) as f64 * scale_y;
+            let sy0 = fy0.floor() as usize;
+            let sy1 = (fy1.ceil() as usize).min(src_h);
+            if sy0 + 1 >= sy1 {
+                let w0 = (fy1 - fy0) as f32;
+                if cached_sy != Some(sy0) {
+                    let row = &self.bgr[(base_y + sy0) * row_bytes..(base_y + sy0 + 1) * row_bytes];
+                    bgr_row_to_gray(row, buf_a, true, avx2);
+                    cached_sy = Some(sy0);
+                }
+                for (&g, dst) in buf_a.iter().zip(v_f32.iter_mut()) {
+                    *dst = f32::from(g) * w0;
+                }
+            } else {
+                let wt = ((sy0 + 1) as f64 - fy0) as f32;
+                let wb = (fy1 - (sy1 - 1) as f64) as f32;
+                if cached_sy != Some(sy0) {
+                    let row = &self.bgr[(base_y + sy0) * row_bytes..(base_y + sy0 + 1) * row_bytes];
+                    bgr_row_to_gray(row, buf_a, true, avx2);
+                }
+                v_int.fill(0);
+                for sy in (sy0 + 1)..(sy1 - 1) {
+                    let row = &self.bgr[(base_y + sy) * row_bytes..(base_y + sy + 1) * row_bytes];
+                    bgr_row_add_gray_cv_u32(row, v_int, avx2);
+                }
+                let bot_sy = sy1 - 1;
+                let bot_row =
+                    &self.bgr[(base_y + bot_sy) * row_bytes..(base_y + bot_sy + 1) * row_bytes];
+                bgr_row_to_gray(bot_row, buf_b, true, avx2);
+                blend_vertical(v_int, buf_a, wt, buf_b, wb, v_f32, avx2);
+                std::mem::swap(&mut buf_a, &mut buf_b);
+                cached_sy = Some(bot_sy);
+            }
+            let out_row = &mut out[dy * DST_W..(dy + 1) * DST_W];
+            for (dst, &(sx0, sx1, wl, wr)) in out_row.iter_mut().zip(&x_spans) {
+                let h = if sx0 + 1 >= sx1 {
+                    v_f32[sx0] * wl
+                } else {
+                    let mut mid = 0.0f32;
+                    for &v in &v_f32[sx0 + 1..sx1 - 1] {
+                        mid += v;
+                    }
+                    v_f32[sx0] * wl + mid + v_f32[sx1 - 1] * wr
+                };
+                *dst = (h * inv_area).round_ties_even().clamp(0.0, 255.0) as u8;
+            }
         }
         Ok(())
     }
@@ -1029,8 +1241,8 @@ fn dot_u8_rect(
     avx2: bool,
 ) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: AVX2 support verified by caller and slice bounds hold.
+    if avx2 && tw.saturating_mul(th) <= 260_000 {
+        // SAFETY: AVX2 support verified by caller, slice bounds hold, and i32 lane sum cannot overflow.
         return unsafe { dot_u8_rect_avx2(img, img_w, x, y, tpl, tw, th) };
     }
     let _ = avx2;
@@ -1063,12 +1275,562 @@ unsafe fn add_assign_u32_avx2(dst: &mut [u32], off: &[u32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn integral_row_u32_avx2(
+    gray: &[u8],
+    prev_s: Option<&[u32]>,
+    dst_s: &mut [u32],
+    prev_s2: Option<&[u32]>,
+    dst_s2: &mut [u32],
+) {
+    use std::arch::x86_64::*;
+    let w = gray.len();
+    dst_s[0] = 0;
+    dst_s2[0] = 0;
+    let zero = _mm256_setzero_si256();
+    let mut carry_s = zero;
+    let mut carry_s2 = zero;
+    let mut x = 0usize;
+    while x + 8 <= w {
+        let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(gray.as_ptr().add(x).cast()));
+        let v2 = _mm256_mullo_epi32(v, v);
+
+        let s1 = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+        let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
+        let s_lo = _mm256_shuffle_epi32::<0xFF>(s2);
+        let s_cross = _mm256_inserti128_si256::<1>(zero, _mm256_castsi256_si128(s_lo));
+        let ps = _mm256_add_epi32(_mm256_add_epi32(s2, s_cross), carry_s);
+        let ps_hi = _mm256_permute2x128_si256::<0x11>(ps, ps);
+        carry_s = _mm256_shuffle_epi32::<0xFF>(ps_hi);
+
+        let q1 = _mm256_add_epi32(v2, _mm256_slli_si256::<4>(v2));
+        let q2 = _mm256_add_epi32(q1, _mm256_slli_si256::<8>(q1));
+        let q_lo = _mm256_shuffle_epi32::<0xFF>(q2);
+        let q_cross = _mm256_inserti128_si256::<1>(zero, _mm256_castsi256_si128(q_lo));
+        let pq = _mm256_add_epi32(_mm256_add_epi32(q2, q_cross), carry_s2);
+        let pq_hi = _mm256_permute2x128_si256::<0x11>(pq, pq);
+        carry_s2 = _mm256_shuffle_epi32::<0xFF>(pq_hi);
+
+        let out_s = if let Some(p) = prev_s {
+            _mm256_add_epi32(ps, _mm256_loadu_si256(p.as_ptr().add(x + 1).cast()))
+        } else {
+            ps
+        };
+        let out_q = if let Some(p2) = prev_s2 {
+            _mm256_add_epi32(pq, _mm256_loadu_si256(p2.as_ptr().add(x + 1).cast()))
+        } else {
+            pq
+        };
+        _mm256_storeu_si256(dst_s.as_mut_ptr().add(x + 1).cast(), out_s);
+        _mm256_storeu_si256(dst_s2.as_mut_ptr().add(x + 1).cast(), out_q);
+        x += 8;
+    }
+    let mut rs = _mm_cvtsi128_si32(_mm256_castsi256_si128(carry_s)) as u32;
+    let mut rs2 = _mm_cvtsi128_si32(_mm256_castsi256_si128(carry_s2)) as u32;
+    while x < w {
+        let v = u32::from(gray[x]);
+        rs = rs.wrapping_add(v);
+        rs2 = rs2.wrapping_add(v * v);
+        dst_s[x + 1] = prev_s.map_or(rs, |p| p[x + 1].wrapping_add(rs));
+        dst_s2[x + 1] = prev_s2.map_or(rs2, |p2| p2[x + 1].wrapping_add(rs2));
+        x += 1;
+    }
+}
+
+#[inline]
+fn integral_row_u32(
+    gray: &[u8],
+    prev_s: Option<&[u32]>,
+    dst_s: &mut [u32],
+    prev_s2: Option<&[u32]>,
+    dst_s2: &mut [u32],
+    avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && gray.len() >= 8 {
+        // SAFETY: AVX2 support verified by caller and slice lengths satisfy x + 8 <= w, dst.len() >= w + 1.
+        unsafe { integral_row_u32_avx2(gray, prev_s, dst_s, prev_s2, dst_s2) };
+        return;
+    }
+    let _ = avx2;
+    dst_s[0] = 0;
+    dst_s2[0] = 0;
+    let (mut rs, mut rs2) = (0u32, 0u32);
+    for (x, &b) in gray.iter().enumerate() {
+        let v = u32::from(b);
+        rs = rs.wrapping_add(v);
+        rs2 = rs2.wrapping_add(v * v);
+        dst_s[x + 1] = prev_s.map_or(rs, |p| p[x + 1].wrapping_add(rs));
+        dst_s2[x + 1] = prev_s2.map_or(rs2, |p2| p2[x + 1].wrapping_add(rs2));
+    }
+}
+
+#[inline]
+fn integral_row_u64(
+    gray: &[u8],
+    prev_s: Option<&[u32]>,
+    dst_s: &mut [u32],
+    prev_s2: Option<&[u64]>,
+    dst_s2: &mut [u64],
+) {
+    dst_s[0] = 0;
+    dst_s2[0] = 0;
+    let (mut rs, mut rs2) = (0u32, 0u64);
+    for (x, &b) in gray.iter().enumerate() {
+        let v = u32::from(b);
+        rs = rs.wrapping_add(v);
+        rs2 += u64::from(v * v);
+        dst_s[x + 1] = prev_s.map_or(rs, |p| p[x + 1].wrapping_add(rs));
+        dst_s2[x + 1] = prev_s2.map_or(rs2, |p2| p2[x + 1] + rs2);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_2x2_pair_avx2(
+    g0: &[u8],
+    g1: &[u8],
+    g2: Option<(&[u8], &[u8])>,
+    dst: &mut [Complex32],
+) {
+    use std::arch::x86_64::*;
+    let bw = dst.len();
+    let ones = _mm256_set1_epi16(1);
+    let c512 = _mm256_set1_ps(512.0);
+    let c05 = _mm256_set1_ps(0.5);
+    let zero_ps = _mm256_setzero_ps();
+    let mut bx = 0usize;
+    while bx + 8 <= bw {
+        let px = 2 * bx;
+        let a0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(g0.as_ptr().add(px).cast()));
+        let a1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(g1.as_ptr().add(px).cast()));
+        let re_i32 = _mm256_madd_epi16(_mm256_add_epi16(a0, a1), ones);
+        let re_ps = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(re_i32), c512), c05);
+        let im_ps = if let Some((h0, h1)) = g2 {
+            let b0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(h0.as_ptr().add(px).cast()));
+            let b1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(h1.as_ptr().add(px).cast()));
+            let im_i32 = _mm256_madd_epi16(_mm256_add_epi16(b0, b1), ones);
+            _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(im_i32), c512), c05)
+        } else {
+            zero_ps
+        };
+        let lo = _mm256_unpacklo_ps(re_ps, im_ps);
+        let hi = _mm256_unpackhi_ps(re_ps, im_ps);
+        let c0 = _mm256_permute2f128_ps::<0x20>(lo, hi);
+        let c1 = _mm256_permute2f128_ps::<0x31>(lo, hi);
+        let ptr = dst.as_mut_ptr().add(bx).cast::<f32>();
+        _mm256_storeu_ps(ptr, c0);
+        _mm256_storeu_ps(ptr.add(8), c1);
+        bx += 8;
+    }
+    while bx < bw {
+        let px = 2 * bx;
+        let re = (u32::from(g0[px])
+            + u32::from(g0[px + 1])
+            + u32::from(g1[px])
+            + u32::from(g1[px + 1])) as f32;
+        let im = g2.map_or(0.0, |(h0, h1)| {
+            ((u32::from(h0[px])
+                + u32::from(h0[px + 1])
+                + u32::from(h1[px])
+                + u32::from(h1[px + 1])) as f32
+                - 512.0)
+                * 0.5
+        });
+        dst[bx] = Complex32::new((re - 512.0) * 0.5, im);
+        bx += 1;
+    }
+}
+
+#[inline]
+fn pack_2x2_pair(
+    g0: &[u8],
+    g1: &[u8],
+    g2: Option<(&[u8], &[u8])>,
+    dst: &mut [Complex32],
+    avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && dst.len() >= 8 {
+        // SAFETY: AVX2 support verified by caller; 2 * dst.len() <= g0.len(), g1.len() (and h0, h1).
+        unsafe { pack_2x2_pair_avx2(g0, g1, g2, dst) };
+        return;
+    }
+    let _ = avx2;
+    for (bx, slot) in dst.iter_mut().enumerate() {
+        let px = 2 * bx;
+        let re = (u32::from(g0[px])
+            + u32::from(g0[px + 1])
+            + u32::from(g1[px])
+            + u32::from(g1[px + 1])) as f32;
+        let im = g2.map_or(0.0, |(h0, h1)| {
+            ((u32::from(h0[px])
+                + u32::from(h0[px + 1])
+                + u32::from(h1[px])
+                + u32::from(h1[px + 1])) as f32
+                - 512.0)
+                * 0.5
+        });
+        *slot = Complex32::new((re - 512.0) * 0.5, im);
+    }
+}
+
+const MAX_GRAY_HAAR: usize = 128;
+
+#[derive(Clone, Copy)]
+struct GrayHaarWavelet {
+    lx0: u32,
+    ly0: u32,
+    lx1: u32,
+    ly1: u32,
+    parent_box: u16,
+    left_box: u16,
+    right_box: u16,
+    alpha: f64,
+    beta: f64,
+    ct: f64,
+}
+
+#[derive(Clone, Copy)]
+struct GrayHaarCheckpoint {
+    end_idx: usize,
+    rem_t_sq: f64,
+}
+
+/// Exact f64 orthonormal Tree-Haar cascade on a grayscale template for O(1)-lookup survivor pruning.
+struct GrayHaar {
+    wavelets: Vec<GrayHaarWavelet>,
+    checkpoints: Vec<GrayHaarCheckpoint>,
+}
+
+impl GrayHaar {
+    fn build(w: usize, h: usize, pixels: &[u8], mean: f64, norm_sq: f64) -> Self {
+        if norm_sq <= f64::EPSILON || w * h < 16 {
+            return Self {
+                wavelets: Vec::new(),
+                checkpoints: Vec::new(),
+            };
+        }
+        let st = w + 1;
+        let mut ps = vec![0.0f64; st * (h + 1)];
+        for y in 0..h {
+            let mut rs = 0.0f64;
+            let row = &pixels[y * w..(y + 1) * w];
+            for (x, &p) in row.iter().enumerate() {
+                rs += f64::from(p) - mean;
+                ps[(y + 1) * st + x + 1] = ps[y * st + x + 1] + rs;
+            }
+        }
+        let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
+            ps[y1 * st + x1] - ps[y0 * st + x1] - ps[y1 * st + x0] + ps[y0 * st + x0]
+        };
+        let best_split = |x0: usize, y0: usize, x1: usize, y1: usize| -> (f64, bool, usize) {
+            let s_all = rect_sum(x0, y0, x1, y1);
+            let area_all = ((x1 - x0) * (y1 - y0)) as f64;
+            let base = (s_all * s_all) / area_all;
+            let mut best_gain = 0.0f64;
+            let mut split_x = true;
+            let mut best_pos = 0usize;
+            for xm in x0 + 1..x1 {
+                let sl = rect_sum(x0, y0, xm, y1);
+                let sr = s_all - sl;
+                let al = ((xm - x0) * (y1 - y0)) as f64;
+                let ar = area_all - al;
+                let gain = sl * sl / al + sr * sr / ar - base;
+                if gain > best_gain {
+                    best_gain = gain;
+                    split_x = true;
+                    best_pos = xm;
+                }
+            }
+            for ym in y0 + 1..y1 {
+                let sl = rect_sum(x0, y0, x1, ym);
+                let sr = s_all - sl;
+                let al = ((x1 - x0) * (ym - y0)) as f64;
+                let ar = area_all - al;
+                let gain = sl * sl / al + sr * sr / ar - base;
+                if gain > best_gain {
+                    best_gain = gain;
+                    split_x = false;
+                    best_pos = ym;
+                }
+            }
+            (best_gain, split_x, best_pos)
+        };
+
+        let max_wavelets = MAX_GRAY_HAAR.min((w * h) / 4);
+        let mut leaves = vec![(0u16, 0usize, 0usize, w, h, best_split(0, 0, w, h))];
+        let mut next_box = 1u16;
+        let mut wavelets = Vec::with_capacity(max_wavelets);
+        let mut captured = 0.0f64;
+        let mut captured_at = Vec::with_capacity(max_wavelets + 1);
+        captured_at.push(0.0f64);
+
+        while wavelets.len() < max_wavelets {
+            let Some((best_i, _)) = leaves
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.5 .0 > 1e-9)
+                .max_by(|a, b| a.1 .5 .0.total_cmp(&b.1 .5 .0))
+            else {
+                break;
+            };
+            let (p_id, x0, y0, x1, y1, (_, split_x, pos)) = leaves.swap_remove(best_i);
+            let (lx0, ly0, lx1, ly1, rx0, ry0, rx1, ry1) = if split_x {
+                (x0, y0, pos, y1, pos, y0, x1, y1)
+            } else {
+                (x0, y0, x1, pos, x0, pos, x1, y1)
+            };
+            let al = ((lx1 - lx0) * (ly1 - ly0)) as f64;
+            let ar = ((rx1 - rx0) * (ry1 - ry0)) as f64;
+            let ap = al + ar;
+            let s_p = rect_sum(x0, y0, x1, y1);
+            let s_l = rect_sum(lx0, ly0, lx1, ly1);
+            let alpha = (ap / (al * ar)).sqrt();
+            let beta = (al / (ar * ap)).sqrt();
+            let ct = alpha * s_l - beta * s_p;
+            let l_id = next_box;
+            let r_id = next_box + 1;
+            next_box += 2;
+            wavelets.push(GrayHaarWavelet {
+                lx0: lx0 as u32,
+                ly0: ly0 as u32,
+                lx1: lx1 as u32,
+                ly1: ly1 as u32,
+                parent_box: p_id,
+                left_box: l_id,
+                right_box: r_id,
+                alpha,
+                beta,
+                ct,
+            });
+            captured += ct * ct;
+            captured_at.push(captured);
+            if lx1 - lx0 > 1 || ly1 - ly0 > 1 {
+                leaves.push((l_id, lx0, ly0, lx1, ly1, best_split(lx0, ly0, lx1, ly1)));
+            }
+            if rx1 - rx0 > 1 || ry1 - ry0 > 1 {
+                leaves.push((r_id, rx0, ry0, rx1, ry1, best_split(rx0, ry0, rx1, ry1)));
+            }
+        }
+
+        let mut checkpoints = Vec::new();
+        for &end in &[4usize, 8, 16, 32, 64, 96, 128] {
+            let end_idx = end.min(wavelets.len());
+            if end_idx > 0 && checkpoints.last().is_none_or(|c: &GrayHaarCheckpoint| c.end_idx < end_idx)
+            {
+                let rem_t_sq = (norm_sq - captured_at[end_idx]).max(0.0) * (1.0 + 1e-6) + 1e-3;
+                checkpoints.push(GrayHaarCheckpoint { end_idx, rem_t_sq });
+            }
+        }
+        Self {
+            wavelets,
+            checkpoints,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn passes(
+        &self,
+        int_sum: &[u32],
+        ist: usize,
+        x: usize,
+        y: usize,
+        s_root: f64,
+        variance: f64,
+        need: f64,
+    ) -> bool {
+        if self.checkpoints.is_empty() {
+            return true;
+        }
+        let mut box_sum = [0.0f64; MAX_GRAY_HAAR * 2 + 1];
+        box_sum[0] = s_root;
+        let mut proj = 0.0f64;
+        let mut energy_i = 0.0f64;
+        let mut idx = 0usize;
+        for cp in &self.checkpoints {
+            while idx < cp.end_idx {
+                let w = &self.wavelets[idx];
+                let s_p = box_sum[w.parent_box as usize];
+                let x0 = x + w.lx0 as usize;
+                let y0 = y + w.ly0 as usize;
+                let x1 = x + w.lx1 as usize;
+                let y1 = y + w.ly1 as usize;
+                let r0 = y0 * ist;
+                let r1 = y1 * ist;
+                let s_l = f64::from(
+                    int_sum[r1 + x1]
+                        .wrapping_sub(int_sum[r0 + x1])
+                        .wrapping_sub(int_sum[r1 + x0].wrapping_sub(int_sum[r0 + x0])),
+                );
+                box_sum[w.left_box as usize] = s_l;
+                box_sum[w.right_box as usize] = s_p - s_l;
+                let ci = w.alpha * s_l - w.beta * s_p;
+                proj += ci * w.ct;
+                energy_i += ci * ci;
+                idx += 1;
+            }
+            let rhs = need - proj;
+            if rhs > 0.0 {
+                let rem_i = (variance - energy_i).max(0.0);
+                if rem_i * cp.rem_t_sq < rhs * rhs {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Rank-1 SVD projection of all 4 half-cell shifts onto the interior 2x2 cell grid.
+struct Coarse2x2 {
+    nx: usize,
+    ny: usize,
+    /// Unit-norm, zero-mean 2D filter (size ny * nx) in pixel-L2 scaling.
+    filter: Vec<f32>,
+    /// Exact projections <T_{dx,dy}, filter> for si = dy * 2 + dx.
+    alphas: [f64; 4],
+    /// Conservative upper bound on ||T_{dx,dy} - alpha * filter||^2.
+    rem_sq: [f64; 4],
+    alpha_hi: f64,
+    alpha_lo: f64,
+    alpha_abs_max: f64,
+    rem_sq_max: f64,
+}
+
+impl Coarse2x2 {
+    fn build(w: usize, h: usize, pixels: &[u8], mean: f64, norm_sq: f64) -> Option<Self> {
+        if w < 4 || h < 4 || norm_sq <= f64::EPSILON {
+            return None;
+        }
+        let (cx0, cy0) = (1usize, 1usize);
+        let (cx1, cy1) = (w / 2, h / 2);
+        let (nx, ny) = (cx1 - cx0, cy1 - cy0);
+        let n = nx * ny;
+        if n == 0 {
+            return None;
+        }
+        let mut vecs = [
+            vec![0.0f64; n],
+            vec![0.0f64; n],
+            vec![0.0f64; n],
+            vec![0.0f64; n],
+        ];
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let v = &mut vecs[dy * 2 + dx];
+                let mut sum = 0.0f64;
+                for my in 0..ny {
+                    let py = 2 * (cy0 + my) - dy;
+                    let row0 = &pixels[py * w..(py + 1) * w];
+                    let row1 = &pixels[(py + 1) * w..(py + 2) * w];
+                    for mx in 0..nx {
+                        let px = 2 * (cx0 + mx) - dx;
+                        let cell = (f64::from(row0[px])
+                            + f64::from(row0[px + 1])
+                            + f64::from(row1[px])
+                            + f64::from(row1[px + 1])
+                            - 4.0 * mean)
+                            * 0.5;
+                        v[my * nx + mx] = cell;
+                        sum += cell;
+                    }
+                }
+                let cmean = sum / n as f64;
+                for val in v.iter_mut() {
+                    *val -= cmean;
+                }
+            }
+        }
+        // Dominant right singular vector of the 4 x N matrix via 4x4 Gram matrix power iteration.
+        let mut gram = [[0.0f64; 4]; 4];
+        for i in 0..4 {
+            for j in i..4 {
+                let d: f64 = vecs[i].iter().zip(&vecs[j]).map(|(&a, &b)| a * b).sum();
+                gram[i][j] = d;
+                gram[j][i] = d;
+            }
+        }
+        let mut u = [0.5f64; 4];
+        for _ in 0..32 {
+            let mut next = [0.0f64; 4];
+            for i in 0..4 {
+                next[i] = (0..4).map(|j| gram[i][j] * u[j]).sum();
+            }
+            let len = next.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if len <= f64::EPSILON {
+                return None;
+            }
+            for i in 0..4 {
+                u[i] = next[i] / len;
+            }
+        }
+        let mut m = vec![0.0f64; n];
+        for k in 0..4 {
+            for (dst, &src) in m.iter_mut().zip(&vecs[k]) {
+                *dst += u[k] * src;
+            }
+        }
+        let m_mean = m.iter().sum::<f64>() / n as f64;
+        for val in &mut m {
+            *val -= m_mean;
+        }
+        let m_norm = m.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if m_norm <= f64::EPSILON {
+            return None;
+        }
+        for val in &mut m {
+            *val /= m_norm;
+        }
+        let mut alphas = [0.0f64; 4];
+        for k in 0..4 {
+            alphas[k] = vecs[k].iter().zip(&m).map(|(&a, &b)| a * b).sum();
+        }
+        if alphas.iter().sum::<f64>() < 0.0 {
+            for val in &mut m {
+                *val = -*val;
+            }
+            for a in &mut alphas {
+                *a = -*a;
+            }
+        }
+        let max_cap = alphas.iter().map(|a| a * a).fold(0.0f64, f64::max);
+        if max_cap < 0.25 * norm_sq {
+            return None;
+        }
+        let mut rem_sq = [0.0f64; 4];
+        for k in 0..4 {
+            rem_sq[k] = (norm_sq - alphas[k] * alphas[k]).max(0.0) * (1.0 + 1e-4) + 1.0;
+        }
+        let alpha_hi = alphas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let alpha_lo = alphas.iter().copied().fold(f64::INFINITY, f64::min);
+        let alpha_abs_max = alphas.iter().map(|a| a.abs()).fold(0.0, f64::max);
+        let rem_sq_max = rem_sq.iter().copied().fold(0.0, f64::max);
+        let filter: Vec<f32> = m.into_iter().map(|v| v as f32).collect();
+        Some(Self {
+            nx,
+            ny,
+            filter,
+            alphas,
+            rem_sq,
+            alpha_hi,
+            alpha_lo,
+            alpha_abs_max,
+            rem_sq_max,
+        })
+    }
+}
+
 struct ButtonTemplate {
     w: usize,
     h: usize,
     pixels: Vec<u8>,
     mean: f64,
     norm: f64,
+    coarse: Option<Coarse2x2>,
+    haar: GrayHaar,
 }
 
 impl ButtonTemplate {
@@ -1078,17 +1840,29 @@ impl ButtonTemplate {
             .iter()
             .map(|p| (f64::from(*p) - mean).powi(2))
             .sum();
+        let coarse = Coarse2x2::build(w, h, &pixels, mean, norm_sq);
+        let haar = GrayHaar::build(w, h, &pixels, mean, norm_sq);
         Self {
             w,
             h,
             pixels,
             mean,
             norm: norm_sq.sqrt(),
+            coarse,
+            haar,
         }
     }
 
-    fn is_active_fft(&self, w: usize, h: usize) -> bool {
+    fn is_active(&self, w: usize, h: usize) -> bool {
         self.w < w && self.h < h && self.norm > f64::EPSILON
+    }
+
+    fn coarse_fits(&self, w: usize, h: usize) -> bool {
+        self.is_active(w, h)
+            && self
+                .coarse
+                .as_ref()
+                .is_some_and(|c| w / 2 > c.nx && h / 2 > c.ny)
     }
 }
 
@@ -1113,112 +1887,459 @@ impl Default for BandBest {
     }
 }
 
-struct ScanTemplate<'a> {
+struct CoarseScan<'a> {
     tpl: &'a ButtonTemplate,
-    max_y: usize,
+    coarse: &'a Coarse2x2,
     use_imag: bool,
     scale: f64,
-    stride: usize,
     w: usize,
+    h: usize,
+    ist: usize,
+    t_bx: usize,
+    t_by: usize,
+    inv_area: f64,
+    inv_core: f64,
+    inv_union: f64,
+    gray: &'a [u8],
     int_sum: &'a [u32],
     int_sum2_u32: &'a [u32],
     int_sum2_u64: &'a [u64],
     use_u32_sq: bool,
+    avx2: bool,
 }
 
-impl<'a> ScanTemplate<'a> {
-    fn scan_row(
+impl CoarseScan<'_> {
+    #[inline]
+    fn rect_sum_var(&self, x0: usize, y0: usize, x1: usize, y1: usize, inv_n: f64) -> (f64, f64) {
+        let r0 = y0 * self.ist;
+        let r1 = y1 * self.ist;
+        let s = f64::from(
+            self.int_sum[r1 + x1]
+                .wrapping_sub(self.int_sum[r0 + x1])
+                .wrapping_sub(self.int_sum[r1 + x0].wrapping_sub(self.int_sum[r0 + x0])),
+        );
+        let s2 = if self.use_u32_sq {
+            f64::from(
+                self.int_sum2_u32[r1 + x1]
+                    .wrapping_sub(self.int_sum2_u32[r0 + x1])
+                    .wrapping_sub(
+                        self.int_sum2_u32[r1 + x0].wrapping_sub(self.int_sum2_u32[r0 + x0]),
+                    ),
+            )
+        } else {
+            ((self.int_sum2_u64[r1 + x1] - self.int_sum2_u64[r0 + x1])
+                - (self.int_sum2_u64[r1 + x0] - self.int_sum2_u64[r0 + x0])) as f64
+        };
+        (s, s2 - s * s * inv_n)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_exact_ncc(
         &self,
-        corr_row: &[Complex32],
+        x: usize,
         y: usize,
+        a_val: f64,
+        si: usize,
         best: &mut BandBest,
         min_needed: &mut f64,
         min_factor: &mut f64,
     ) {
+        let (s, variance) = self.rect_sum_var(x, y, x + self.tpl.w, y + self.tpl.h, self.inv_area);
+        if variance <= 0.0 {
+            return;
+        }
+        let sqrt_v = variance.sqrt();
+        // Exact-V 2x2 Cauchy-Schwarz pruning with conservative 0.25 FFT rounding slack (>8x observed max error).
+        {
+            let alpha = self.coarse.alphas[si];
+            let dot_upper = a_val * alpha + 0.25 * alpha.abs();
+            let t_sqrt_v = (*min_needed * self.tpl.norm * (1.0 - 1e-4)) * sqrt_v;
+            let rhs = t_sqrt_v - dot_upper;
+            if rhs > 0.0 {
+                let a_lo = (a_val.abs() - 0.25).max(0.0);
+                let rem_v = (variance - a_lo * a_lo).max(0.0);
+                if rem_v * self.coarse.rem_sq[si] < rhs * rhs {
+                    return;
+                }
+            }
+        }
+        // Exact f64 orthonormal Tree-Haar cascade on surviving candidates.
+        let need_haar = (*min_needed * self.tpl.norm * (1.0 - 1e-5)) * sqrt_v;
+        if !self
+            .tpl
+            .haar
+            .passes(self.int_sum, self.ist, x, y, s, variance, need_haar)
+        {
+            return;
+        }
+        let dot_it = dot_u8_rect(
+            self.gray,
+            self.w,
+            x,
+            y,
+            &self.tpl.pixels,
+            self.tpl.w,
+            self.tpl.h,
+            self.avx2,
+        ) as f64;
+        let c_val = dot_it - self.tpl.mean * s;
+        if c_val <= 0.0 || c_val * c_val < *min_factor * variance {
+            return;
+        }
+        let sim = (c_val / (self.tpl.norm * sqrt_v)).clamp(-1., 1.);
+        if sim > best.score {
+            best.score = sim;
+            best.at = (x, y);
+            if sim > *min_needed {
+                *min_needed = sim;
+                *min_factor = (sim * self.tpl.norm).powi(2) * (1.0 - 1e-12);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scan_coarse_blocks_avx2(
+        &self,
+        corr_row: &[Complex32],
+        by: usize,
+        best: &mut BandBest,
+        min_needed: &mut f64,
+        min_factor: &mut f64,
+    ) -> usize {
+        use std::arch::x86_64::*;
+        let c = self.coarse;
         let (tw, th) = (self.tpl.w, self.tpl.h);
-        let inv_area = 1.0 / (tw * th) as f64;
-        let top = &self.int_sum[y * self.stride..];
-        let bot = &self.int_sum[(y + th) * self.stride..];
-        if self.use_u32_sq {
-            let top2 = &self.int_sum2_u32[y * self.stride..];
-            let bot2 = &self.int_sum2_u32[(y + th) * self.stride..];
-            for x in 0..=self.w - tw {
-                let c_val = f64::from(if self.use_imag {
-                    corr_row[x].im
-                } else {
-                    corr_row[x].re
-                }) * self.scale;
-                if c_val <= 0. {
-                    continue;
-                }
-                let s = f64::from(
-                    bot[x + tw]
-                        .wrapping_sub(top[x + tw])
-                        .wrapping_sub(bot[x].wrapping_sub(top[x])),
-                );
-                let s2 = f64::from(
-                    bot2[x + tw]
-                        .wrapping_sub(top2[x + tw])
-                        .wrapping_sub(bot2[x].wrapping_sub(top2[x])),
-                );
-                let variance = s2 - s * s * inv_area;
-                if variance <= 0. || c_val * c_val < *min_factor * variance {
-                    continue;
-                }
-                let sim = (c_val / (self.tpl.norm * variance.sqrt())).clamp(-1., 1.);
-                if sim > best.score {
-                    best.score = sim;
-                    best.at = (x, y);
-                    if sim > *min_needed {
-                        *min_needed = sim;
-                        *min_factor = (sim * self.tpl.norm).powi(2) * (1.0 - 1e-12);
+        let y_u0 = 2 * by;
+        let y_c0 = y_u0 + 1;
+        let y_c1 = y_u0 + th;
+        let y_u1 = y_c1 + 1;
+        let ut = self.int_sum.as_ptr().add(y_u0 * self.ist);
+        let ub = self.int_sum.as_ptr().add(y_u1 * self.ist);
+        let ct = self.int_sum.as_ptr().add(y_c0 * self.ist);
+        let cb = self.int_sum.as_ptr().add(y_c1 * self.ist);
+        let ut2 = self.int_sum2_u32.as_ptr().add(y_u0 * self.ist);
+        let ub2 = self.int_sum2_u32.as_ptr().add(y_u1 * self.ist);
+        let ct2 = self.int_sum2_u32.as_ptr().add(y_c0 * self.ist);
+        let cb2 = self.int_sum2_u32.as_ptr().add(y_c1 * self.ist);
+
+        let perm_eo = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        let zero_pd = _mm256_setzero_pd();
+        let sign_mask = _mm256_set1_pd(-0.0);
+        let v_inv_union = _mm256_set1_pd(self.inv_union);
+        let v_inv_core = _mm256_set1_pd(self.inv_core);
+        let v_scale = _mm256_set1_pd(self.scale);
+        let v_alpha_hi = _mm256_set1_pd(c.alpha_hi);
+        let v_alpha_lo = _mm256_set1_pd(c.alpha_lo);
+        let v_slack_alpha = _mm256_set1_pd(0.25 * c.alpha_abs_max);
+        let v_slack = _mm256_set1_pd(0.25);
+        let v_rem_sq_max = _mm256_set1_pd(c.rem_sq_max);
+        let mut v_min_norm = _mm256_set1_pd(*min_needed * self.tpl.norm * (1.0 - 1e-4));
+
+        // Ensure 8-u32 load at `2*bx + tw + 1` stays within row length `w + 1`.
+        let mut bx = 0usize;
+        while bx + 4 <= self.t_bx && 2 * bx + tw + 8 <= self.w {
+            let x_u0 = 2 * bx;
+            let xr_u = x_u0 + tw + 1;
+            let su_8 = _mm256_sub_epi32(
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(ub.add(xr_u).cast()),
+                    _mm256_loadu_si256(ut.add(xr_u).cast()),
+                ),
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(ub.add(x_u0).cast()),
+                    _mm256_loadu_si256(ut.add(x_u0).cast()),
+                ),
+            );
+            let su2_8 = _mm256_sub_epi32(
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(ub2.add(xr_u).cast()),
+                    _mm256_loadu_si256(ut2.add(xr_u).cast()),
+                ),
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(ub2.add(x_u0).cast()),
+                    _mm256_loadu_si256(ut2.add(x_u0).cast()),
+                ),
+            );
+            let su = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(su_8, perm_eo),
+            ));
+            let su2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(su2_8, perm_eo),
+            ));
+            let v_union = _mm256_sub_pd(su2, _mm256_mul_pd(_mm256_mul_pd(su, su), v_inv_union));
+            let pos_union = _mm256_cmp_pd::<_CMP_GT_OQ>(v_union, zero_pd);
+            if _mm256_movemask_pd(pos_union) == 0 {
+                bx += 4;
+                continue;
+            }
+
+            let xc_l = x_u0 + 1;
+            let xc_r = x_u0 + tw;
+            let sc_8 = _mm256_sub_epi32(
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(cb.add(xc_r).cast()),
+                    _mm256_loadu_si256(ct.add(xc_r).cast()),
+                ),
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(cb.add(xc_l).cast()),
+                    _mm256_loadu_si256(ct.add(xc_l).cast()),
+                ),
+            );
+            let sc2_8 = _mm256_sub_epi32(
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(cb2.add(xc_r).cast()),
+                    _mm256_loadu_si256(ct2.add(xc_r).cast()),
+                ),
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(cb2.add(xc_l).cast()),
+                    _mm256_loadu_si256(ct2.add(xc_l).cast()),
+                ),
+            );
+            let sc = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(sc_8, perm_eo),
+            ));
+            let sc2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(sc2_8, perm_eo),
+            ));
+            let v_core = _mm256_max_pd(
+                zero_pd,
+                _mm256_sub_pd(sc2, _mm256_mul_pd(_mm256_mul_pd(sc, sc), v_inv_core)),
+            );
+
+            let corr_raw = _mm256_loadu_si256(corr_row.as_ptr().add(bx + 1).cast());
+            let corr_eo = _mm256_permutevar8x32_epi32(corr_raw, perm_eo);
+            let corr_f32 = if self.use_imag {
+                _mm_castsi128_ps(_mm256_extracti128_si256::<1>(corr_eo))
+            } else {
+                _mm_castsi128_ps(_mm256_castsi256_si128(corr_eo))
+            };
+            let a_val = _mm256_mul_pd(_mm256_cvtps_pd(corr_f32), v_scale);
+            let t_sqrt_vc = _mm256_mul_pd(v_min_norm, _mm256_sqrt_pd(v_core));
+            let dot_hi = _mm256_add_pd(
+                _mm256_max_pd(
+                    _mm256_mul_pd(a_val, v_alpha_hi),
+                    _mm256_mul_pd(a_val, v_alpha_lo),
+                ),
+                v_slack_alpha,
+            );
+            let rhs = _mm256_sub_pd(t_sqrt_vc, dot_hi);
+            let abs_a = _mm256_andnot_pd(sign_mask, a_val);
+            let a_lo = _mm256_max_pd(zero_pd, _mm256_sub_pd(abs_a, v_slack));
+            let rem_v = _mm256_max_pd(zero_pd, _mm256_sub_pd(v_union, _mm256_mul_pd(a_lo, a_lo)));
+            let rhs_le_0 = _mm256_cmp_pd::<_CMP_LE_OQ>(rhs, zero_pd);
+            let cs_pass = _mm256_cmp_pd::<_CMP_GE_OQ>(
+                _mm256_mul_pd(rem_v, v_rem_sq_max),
+                _mm256_mul_pd(rhs, rhs),
+            );
+            let keep = _mm256_and_pd(pos_union, _mm256_or_pd(rhs_le_0, cs_pass));
+            let mut mask = _mm256_movemask_pd(keep) as u32;
+            if mask != 0 {
+                let mut a_arr = [0.0f64; 4];
+                let mut t_arr = [0.0f64; 4];
+                let mut rv_arr = [0.0f64; 4];
+                _mm256_storeu_pd(a_arr.as_mut_ptr(), a_val);
+                _mm256_storeu_pd(t_arr.as_mut_ptr(), t_sqrt_vc);
+                _mm256_storeu_pd(rv_arr.as_mut_ptr(), rem_v);
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let bxi = bx + lane;
+                    let av = a_arr[lane];
+                    let tsv = t_arr[lane];
+                    let rv = rv_arr[lane];
+                    let old_min = *min_needed;
+                    for si in 0..4 {
+                        let alpha = c.alphas[si];
+                        let rhs_s = tsv - (av * alpha + 0.25 * alpha.abs());
+                        if rhs_s <= 0.0 || rv * c.rem_sq[si] >= rhs_s * rhs_s {
+                            let (dx, dy) = (si & 1, si >> 1);
+                            self.eval_exact_ncc(
+                                2 * bxi + dx,
+                                y_u0 + dy,
+                                av,
+                                si,
+                                best,
+                                min_needed,
+                                min_factor,
+                            );
+                        }
+                    }
+                    if *min_needed > old_min {
+                        v_min_norm = _mm256_set1_pd(*min_needed * self.tpl.norm * (1.0 - 1e-4));
                     }
                 }
             }
-        } else {
-            let top2 = &self.int_sum2_u64[y * self.stride..];
-            let bot2 = &self.int_sum2_u64[(y + th) * self.stride..];
-            for x in 0..=self.w - tw {
-                let c_val = f64::from(if self.use_imag {
-                    corr_row[x].im
+            bx += 4;
+        }
+        bx
+    }
+
+    fn scan_coarse_row(
+        &self,
+        corr_row: &[Complex32],
+        by: usize,
+        best: &mut BandBest,
+        min_needed: &mut f64,
+        min_factor: &mut f64,
+    ) {
+        let c = self.coarse;
+        let (tw, th) = (self.tpl.w, self.tpl.h);
+        let y_u0 = 2 * by;
+        let y_c0 = y_u0 + 1;
+        let y_c1 = y_u0 + th;
+        let y_u1 = y_c1 + 1;
+        let mut bx = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 && self.use_u32_sq && (tw + 1) * (th + 1) <= 33_025 && self.w >= tw + 8 {
+            // SAFETY: AVX2 support verified, sum/sum2 fit in signed i32, and loads stay within w + 1.
+            bx = unsafe {
+                self.scan_coarse_blocks_avx2(corr_row, by, best, min_needed, min_factor)
+            };
+        }
+        for bx in bx..self.t_bx {
+            let raw = if self.use_imag {
+                corr_row[bx + 1].im
+            } else {
+                corr_row[bx + 1].re
+            };
+            let a_val = f64::from(raw) * self.scale;
+            let x_u0 = 2 * bx;
+            let (_, v_union) = self.rect_sum_var(x_u0, y_u0, x_u0 + tw + 1, y_u1, self.inv_union);
+            if v_union <= 0.0 {
+                continue;
+            }
+            let (_, v_core_raw) =
+                self.rect_sum_var(x_u0 + 1, y_c0, x_u0 + tw, y_c1, self.inv_core);
+            let v_core = v_core_raw.max(0.0);
+            let t_sqrt_vc = (*min_needed * self.tpl.norm * (1.0 - 1e-4)) * v_core.sqrt();
+            let a_lo = (a_val.abs() - 0.25).max(0.0);
+            let rem_v = (v_union - a_lo * a_lo).max(0.0);
+            for si in 0..4 {
+                let alpha = c.alphas[si];
+                let rhs = t_sqrt_vc - (a_val * alpha + 0.25 * alpha.abs());
+                if rhs <= 0.0 || rem_v * c.rem_sq[si] >= rhs * rhs {
+                    let (dx, dy) = (si & 1, si >> 1);
+                    self.eval_exact_ncc(
+                        x_u0 + dx,
+                        y_u0 + dy,
+                        a_val,
+                        si,
+                        best,
+                        min_needed,
+                        min_factor,
+                    );
+                }
+            }
+        }
+        // Right-edge tail column (0 or 1 column where 2*t_bx <= w - tw).
+        let x_start = 2 * self.t_bx;
+        let max_x = self.w - tw;
+        let max_y = self.h - th;
+        if x_start <= max_x {
+            for x in x_start..=max_x {
+                let (bx, dx) = (x / 2, x & 1);
+                let raw = if self.use_imag {
+                    corr_row[bx + 1].im
                 } else {
-                    corr_row[x].re
-                }) * self.scale;
-                if c_val <= 0. {
-                    continue;
-                }
-                let s = f64::from(
-                    bot[x + tw]
-                        .wrapping_sub(top[x + tw])
-                        .wrapping_sub(bot[x].wrapping_sub(top[x])),
-                );
-                let s2 = ((bot2[x + tw] - top2[x + tw]) - (bot2[x] - top2[x])) as f64;
-                let variance = s2 - s * s * inv_area;
-                if variance <= 0. || c_val * c_val < *min_factor * variance {
-                    continue;
-                }
-                let sim = (c_val / (self.tpl.norm * variance.sqrt())).clamp(-1., 1.);
-                if sim > best.score {
-                    best.score = sim;
-                    best.at = (x, y);
-                    if sim > *min_needed {
-                        *min_needed = sim;
-                        *min_factor = (sim * self.tpl.norm).powi(2) * (1.0 - 1e-12);
+                    corr_row[bx + 1].re
+                };
+                let a_val = f64::from(raw) * self.scale;
+                for dy in 0..2 {
+                    let y = y_u0 + dy;
+                    if y > max_y {
+                        continue;
                     }
+                    self.eval_exact_ncc(x, y, a_val, dy * 2 + dx, best, min_needed, min_factor);
                 }
+            }
+        }
+    }
+
+    fn scan_bottom_tail_row(
+        &self,
+        corr_row: &[Complex32],
+        by: usize,
+        best: &mut BandBest,
+        min_needed: &mut f64,
+        min_factor: &mut f64,
+    ) {
+        let max_x = self.w - self.tpl.w;
+        let max_y = self.h - self.tpl.h;
+        for dy in 0..2 {
+            let y = 2 * by + dy;
+            if y < 2 * self.t_by || y > max_y {
+                continue;
+            }
+            for x in 0..=max_x {
+                let (bx, dx) = (x / 2, x & 1);
+                let raw = if self.use_imag {
+                    corr_row[bx + 1].im
+                } else {
+                    corr_row[bx + 1].re
+                };
+                let a_val = f64::from(raw) * self.scale;
+                self.eval_exact_ncc(x, y, a_val, dy * 2 + dx, best, min_needed, min_factor);
             }
         }
     }
 }
 
-struct ButtonSpectra {
+fn direct_ncc_fallback(gray: &[u8], w: usize, h: usize, tpl: &ButtonTemplate, avx2: bool) -> BandBest {
+    let (tw, th) = (tpl.w, tpl.h);
+    let area = (tw * th) as f64;
+    let mut best = BandBest::default();
+    let mut min_needed = 0.70f64;
+    let mut min_factor = (0.70 * tpl.norm).powi(2) * (1.0 - 1e-12);
+    for y in 0..=h - th {
+        for x in 0..=w - tw {
+            let (mut s, mut s2) = (0u64, 0u64);
+            for ty in 0..th {
+                for &b in &gray[(y + ty) * w + x..][..tw] {
+                    let v = u64::from(b);
+                    s += v;
+                    s2 += v * v;
+                }
+            }
+            let sf = s as f64;
+            let var = s2 as f64 - sf * sf / area;
+            if var <= 0.0 {
+                continue;
+            }
+            let dot_it = dot_u8_rect(gray, w, x, y, &tpl.pixels, tw, th, avx2) as f64;
+            let c_val = dot_it - tpl.mean * sf;
+            if c_val <= 0.0 || c_val * c_val < min_factor * var {
+                continue;
+            }
+            let sim = (c_val / (tpl.norm * var.sqrt())).clamp(-1., 1.);
+            if sim > best.score {
+                best.score = sim;
+                best.at = (x, y);
+                if sim > min_needed {
+                    min_needed = sim;
+                    min_factor = (sim * tpl.norm).powi(2) * (1.0 - 1e-12);
+                }
+            }
+        }
+    }
+    best
+}
+
+struct ButtonWorkspace {
     size: (usize, usize),
-    grid: Fourier,
-    half_w: usize,
+    bw: usize,
+    bh: usize,
+    max_threads: usize,
+    grid: Option<Fourier>,
+    half_fw: usize,
     active: [bool; 2],
-    valid_h: usize,
+    coarse_ok: [bool; 2],
+    valid_by: usize,
     use_u32_sq: bool,
     combined: Vec<Complex32>,
+    gray: Vec<u8>,
     row_packed: Vec<Complex32>,
     spec_half: Vec<Complex32>,
     corr_col: Vec<Complex32>,
@@ -1228,104 +2349,160 @@ struct ButtonSpectra {
     band_sum_off: Vec<u32>,
     band_sum2_off_u32: Vec<u32>,
     band_sum2_off_u64: Vec<u64>,
-    thread_gray: Vec<Vec<u8>>,
     thread_scratch: Vec<Vec<Complex32>>,
     thread_tiles: Vec<Vec<Complex32>>,
 }
 
-impl ButtonSpectra {
+impl ButtonWorkspace {
     fn new(buttons: &[ButtonTemplate], w: usize, h: usize, max_threads: usize) -> Self {
-        let grid = Fourier::new(w, h);
-        let (fw, fh) = (grid.width, grid.height);
-        let half_w = fw / 2 + 1;
-        let fft_len = fw * fh;
-        let active = [
-            buttons[0].is_active_fft(w, h),
-            buttons[1].is_active_fft(w, h),
-        ];
-        let valid_h = (0..2)
-            .filter(|&i| active[i])
-            .map(|i| h - buttons[i].h + 1)
+        let (bw, bh) = (w / 2, h / 2);
+        let active = [buttons[0].is_active(w, h), buttons[1].is_active(w, h)];
+        let coarse_ok = [buttons[0].coarse_fits(w, h), buttons[1].coarse_fits(w, h)];
+        let any_coarse = coarse_ok[0] || coarse_ok[1];
+        let valid_by = (0..2)
+            .filter(|&i| coarse_ok[i])
+            .map(|i| (h - buttons[i].h) / 2 + 1)
             .max()
             .unwrap_or(0);
-        let max_tpl_area = (0..2)
-            .filter(|&i| active[i])
-            .map(|i| buttons[i].w * buttons[i].h)
+        let max_union_px = (0..2)
+            .filter(|&i| coarse_ok[i])
+            .map(|i| (buttons[i].w + 1) * (buttons[i].h + 1))
             .max()
             .unwrap_or(0);
-        let use_u32_sq = max_tpl_area <= 66_050;
-        let mut combined = Vec::new();
-        if active[0] || active[1] {
+        let use_u32_sq = max_union_px <= 66_050;
+        let (
+            grid,
+            half_fw,
+            combined,
+            row_packed,
+            spec_half,
+            corr_col,
+            int_sum,
+            int_sum2_u32,
+            int_sum2_u64,
+            band_sum_off,
+            band_sum2_off_u32,
+            band_sum2_off_u64,
+            thread_scratch,
+            thread_tiles,
+        ) = if any_coarse {
+            let grid = Fourier::new(bw, bh);
+            let (fw, fh) = (grid.width, grid.height);
+            let half_fw = fw / 2 + 1;
+            let fft_len = fw * fh;
             let mut work = vec![Complex32::default(); fft_len];
             let mut scratch = vec![Complex32::default(); grid.scratch_len()];
             let mut specs = [Vec::new(), Vec::new()];
             for i in 0..2 {
-                if !active[i] {
+                if !coarse_ok[i] {
                     continue;
                 }
-                let t = &buttons[i];
+                let c = buttons[i].coarse.as_ref().unwrap();
                 let mut out = vec![Complex32::default(); fft_len];
-                grid.fill_grid(t.w, t.h, &mut work, |x, y| {
-                    (f64::from(t.pixels[y * t.w + x]) - t.mean) as f32
-                });
+                grid.fill_grid(c.nx, c.ny, &mut work, |mx, my| c.filter[my * c.nx + mx]);
                 grid.transform_forward_transposed(&mut work, &mut out, &mut scratch);
                 specs[i] = out;
             }
-            combined = vec![Complex32::default(); fft_len];
+            let mut combined = vec![Complex32::default(); fft_len];
             for idx in 0..fft_len {
-                let a = if active[0] {
+                let a = if coarse_ok[0] {
                     specs[0][idx].conj()
                 } else {
                     Complex32::default()
                 };
-                let b = if active[1] {
+                let b = if coarse_ok[1] {
                     specs[1][idx].conj()
                 } else {
                     Complex32::default()
                 };
                 combined[idx] = a + Complex32::new(0., 1.) * b;
             }
-        }
-        let n_pairs = h.div_ceil(2);
-        let stride = w + 1;
-        let scratch_len = grid.scratch_len();
-        let off_len = max_threads.saturating_sub(1) * stride;
+            let n_pairs = bh.div_ceil(2);
+            let ist = w + 1;
+            let scratch_len = grid.scratch_len();
+            let off_len = max_threads.saturating_sub(1) * ist;
+            (
+                Some(grid),
+                half_fw,
+                combined,
+                vec![Complex32::default(); n_pairs * fw],
+                vec![Complex32::default(); half_fw * fh],
+                vec![Complex32::default(); fft_len],
+                vec![0u32; ist * (h + 1)],
+                if use_u32_sq {
+                    vec![0u32; ist * (h + 1)]
+                } else {
+                    Vec::new()
+                },
+                if use_u32_sq {
+                    Vec::new()
+                } else {
+                    vec![0u64; ist * (h + 1)]
+                },
+                vec![0u32; off_len],
+                if use_u32_sq {
+                    vec![0u32; off_len]
+                } else {
+                    Vec::new()
+                },
+                if use_u32_sq {
+                    Vec::new()
+                } else {
+                    vec![0u64; off_len]
+                },
+                (0..max_threads)
+                    .map(|_| vec![Complex32::default(); scratch_len])
+                    .collect(),
+                (0..max_threads)
+                    .map(|_| vec![Complex32::default(); 32 * fw])
+                    .collect(),
+            )
+        } else {
+            (
+                None,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         Self {
             size: (w, h),
+            bw,
+            bh,
+            max_threads,
             grid,
-            half_w,
+            half_fw,
             active,
-            valid_h,
+            coarse_ok,
+            valid_by,
             use_u32_sq,
             combined,
-            row_packed: vec![Complex32::default(); n_pairs * fw],
-            spec_half: vec![Complex32::default(); half_w * fh],
-            corr_col: vec![Complex32::default(); fft_len],
-            int_sum: vec![0; stride * (h + 1)],
-            int_sum2_u32: if use_u32_sq {
-                vec![0; stride * (h + 1)]
-            } else {
-                Vec::new()
-            },
-            int_sum2_u64: if use_u32_sq {
-                Vec::new()
-            } else {
-                vec![0; stride * (h + 1)]
-            },
-            band_sum_off: vec![0; off_len],
-            band_sum2_off_u32: if use_u32_sq { vec![0; off_len] } else { Vec::new() },
-            band_sum2_off_u64: if use_u32_sq { Vec::new() } else { vec![0; off_len] },
-            thread_gray: (0..max_threads).map(|_| vec![0u8; w]).collect(),
-            thread_scratch: (0..max_threads)
-                .map(|_| vec![Complex32::default(); scratch_len])
-                .collect(),
-            thread_tiles: (0..max_threads)
-                .map(|_| vec![Complex32::default(); 32 * fw])
-                .collect(),
+            gray: vec![0u8; w * h],
+            row_packed,
+            spec_half,
+            corr_col,
+            int_sum,
+            int_sum2_u32,
+            int_sum2_u64,
+            band_sum_off,
+            band_sum2_off_u32,
+            band_sum2_off_u64,
+            thread_scratch,
+            thread_tiles,
         }
     }
 
-    fn run_fft_ncc(
+    fn run_ncc(
         &mut self,
         f: &Frame,
         buttons: &[ButtonTemplate],
@@ -1333,67 +2510,94 @@ impl ButtonSpectra {
         avx2: bool,
     ) -> [BandBest; 2] {
         let (w, h) = self.size;
-        let (fw, fh) = (self.grid.width, self.grid.height);
-        let half_w = self.half_w;
-        let n_pairs = h.div_ceil(2);
-        let stride = w + 1;
+        let row_bytes = w * 3;
+        if !(self.coarse_ok[0] || self.coarse_ok[1]) {
+            for y in 0..h {
+                bgr_row_to_gray(
+                    &f.bgr[y * row_bytes..(y + 1) * row_bytes],
+                    &mut self.gray[y * w..(y + 1) * w],
+                    false,
+                    avx2,
+                );
+            }
+            let mut acc = [BandBest::default(); 2];
+            for id in 0..2 {
+                if self.active[id] {
+                    acc[id] = direct_ncc_fallback(&self.gray, w, h, &buttons[id], avx2);
+                }
+            }
+            return acc;
+        }
+
+        let (bw, bh) = (self.bw, self.bh);
+        let grid = self.grid.as_ref().unwrap();
+        let (fw, fh) = (grid.width, grid.height);
+        let half_fw = self.half_fw;
+        let n_pairs = bh.div_ceil(2);
+        let ist = w + 1;
         let pool_threads = pool.map_or(1, WorkPool::max_threads);
         let n_threads = if w * h >= 65_536 {
             pool_threads
                 .min(n_pairs)
-                .min(half_w)
-                .min(self.valid_h.max(1))
+                .min(half_fw)
+                .min(self.valid_by.max(1))
                 .max(1)
         } else {
             1
         };
 
-        // Phase 1: Parallel AVX2 BGR -> gray, 2-rows-in-1 real packing, forward row FFT, and local band integrals.
-        self.int_sum[..stride].fill(0);
+        // Phase 1: Parallel AVX2 BGR->gray, full-res integral sum/sum2, 2x2 downsample, and 2-row forward FFT.
+        self.int_sum[..ist].fill(0);
         if self.use_u32_sq {
-            self.int_sum2_u32[..stride].fill(0);
+            self.int_sum2_u32[..ist].fill(0);
         } else {
-            self.int_sum2_u64[..stride].fill(0);
+            self.int_sum2_u64[..ist].fill(0);
         }
         {
             struct Band1<'a> {
+                by0: usize,
+                by1: usize,
+                pairs: usize,
                 y0: usize,
                 y1: usize,
-                pairs: usize,
+                gray: &'a mut [u8],
                 packed: &'a mut [Complex32],
                 sum: &'a mut [u32],
                 sum2_u32: &'a mut [u32],
                 sum2_u64: &'a mut [u64],
-                gray: &'a mut [u8],
                 scratch: &'a mut [Complex32],
             }
             let mut bands = Vec::with_capacity(n_threads);
+            let mut rem_gray = self.gray.as_mut_slice();
             let mut rem_packed = self.row_packed.as_mut_slice();
-            let mut rem_sum = &mut self.int_sum[stride..];
+            let mut rem_sum = &mut self.int_sum[ist..];
             let mut rem_sum2_u32 = if self.use_u32_sq {
-                &mut self.int_sum2_u32[stride..]
+                &mut self.int_sum2_u32[ist..]
             } else {
                 &mut [][..]
             };
             let mut rem_sum2_u64 = if self.use_u32_sq {
                 &mut [][..]
             } else {
-                &mut self.int_sum2_u64[stride..]
+                &mut self.int_sum2_u64[ist..]
             };
-            let mut rem_gray = self.thread_gray.as_mut_slice();
             let mut rem_scratch = self.thread_scratch.as_mut_slice();
             for b in 0..n_threads {
                 let pr = band_range(b, n_threads, n_pairs);
                 let pairs = pr.len();
-                let y0 = pr.start * 2;
-                let y1 = (pr.end * 2).min(h);
+                let by0 = pr.start * 2;
+                let by1 = (pr.end * 2).min(bh);
+                let y0 = by0 * 2;
+                let y1 = if b + 1 == n_threads { h } else { by1 * 2 };
                 let rows = y1 - y0;
+                let (gray, rest_g) = rem_gray.split_at_mut(rows * w);
+                rem_gray = rest_g;
                 let (packed, rest_p) = rem_packed.split_at_mut(pairs * fw);
                 rem_packed = rest_p;
-                let (sum, rest_s) = rem_sum.split_at_mut(rows * stride);
+                let (sum, rest_s) = rem_sum.split_at_mut(rows * ist);
                 rem_sum = rest_s;
                 let (sum2_u32, rest_s2_32) = if self.use_u32_sq {
-                    rem_sum2_u32.split_at_mut(rows * stride)
+                    rem_sum2_u32.split_at_mut(rows * ist)
                 } else {
                     (&mut [][..], &mut [][..])
                 };
@@ -1401,148 +2605,104 @@ impl ButtonSpectra {
                 let (sum2_u64, rest_s2_64) = if self.use_u32_sq {
                     (&mut [][..], &mut [][..])
                 } else {
-                    rem_sum2_u64.split_at_mut(rows * stride)
+                    rem_sum2_u64.split_at_mut(rows * ist)
                 };
                 rem_sum2_u64 = rest_s2_64;
-                let (gray_slot, rest_g) = rem_gray.split_at_mut(1);
-                rem_gray = rest_g;
                 let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
                 rem_scratch = rest_sc;
                 bands.push(Band1 {
+                    by0,
+                    by1,
+                    pairs,
                     y0,
                     y1,
-                    pairs,
+                    gray,
                     packed,
                     sum,
                     sum2_u32,
                     sum2_u64,
-                    gray: &mut gray_slot[0],
                     scratch: &mut scratch_slot[0],
                 });
             }
-            let row_fft = &self.grid.rows[0];
-            let row_bytes = w * 3;
+            let row_fft = &grid.rows[0];
             let bgr = &f.bgr;
             let use_u32_sq = self.use_u32_sq;
             let phase1 = |_, band: &mut Band1<'_>| {
-                for lr in 0..band.pairs {
-                    let ly = lr * 2;
-                    let y_even = band.y0 + ly;
-                    let fft_row = &mut band.packed[lr * fw..(lr + 1) * fw];
-                    let row0 = &bgr[y_even * row_bytes..(y_even + 1) * row_bytes];
-                    bgr_row_to_gray(row0, band.gray, false, avx2);
-                    let (prev_s, cur_s) = band.sum.split_at_mut(ly * stride);
-                    let dst_s = &mut cur_s[..stride];
-                    dst_s[0] = 0;
+                let process_row = |ly: usize,
+                                       gray_slice: &mut [u8],
+                                       sum_slice: &mut [u32],
+                                       sum2_u32_slice: &mut [u32],
+                                       sum2_u64_slice: &mut [u64]| {
+                    let y = band.y0 + ly;
+                    let g_row = &mut gray_slice[ly * w..(ly + 1) * w];
+                    bgr_row_to_gray(&bgr[y * row_bytes..(y + 1) * row_bytes], g_row, false, avx2);
+                    let (prev_s, cur_s) = sum_slice.split_at_mut(ly * ist);
+                    let prev_s_opt = (ly > 0).then(|| &prev_s[(ly - 1) * ist..]);
+                    let dst_s = &mut cur_s[..ist];
                     if use_u32_sq {
-                        let (prev_s2, cur_s2) = band.sum2_u32.split_at_mut(ly * stride);
-                        let dst_s2 = &mut cur_s2[..stride];
-                        dst_s2[0] = 0;
-                        let (mut rs, mut rs2) = (0u32, 0u32);
-                        if ly == 0 {
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.re = f32::from(g);
-                                slot.im = 0.;
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 = rs2.wrapping_add(gu * gu);
-                                dst_s[x + 1] = rs;
-                                dst_s2[x + 1] = rs2;
-                            }
-                        } else {
-                            let prev_row_s = &prev_s[(ly - 1) * stride..];
-                            let prev_row_s2 = &prev_s2[(ly - 1) * stride..];
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.re = f32::from(g);
-                                slot.im = 0.;
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 = rs2.wrapping_add(gu * gu);
-                                dst_s[x + 1] = prev_row_s[x + 1].wrapping_add(rs);
-                                dst_s2[x + 1] = prev_row_s2[x + 1].wrapping_add(rs2);
-                            }
-                        }
+                        let (prev_s2, cur_s2) = sum2_u32_slice.split_at_mut(ly * ist);
+                        let prev_s2_opt = (ly > 0).then(|| &prev_s2[(ly - 1) * ist..]);
+                        let dst_s2 = &mut cur_s2[..ist];
+                        integral_row_u32(g_row, prev_s_opt, dst_s, prev_s2_opt, dst_s2, avx2);
                     } else {
-                        let (prev_s2, cur_s2) = band.sum2_u64.split_at_mut(ly * stride);
-                        let dst_s2 = &mut cur_s2[..stride];
-                        dst_s2[0] = 0;
-                        let (mut rs, mut rs2) = (0u32, 0u64);
-                        if ly == 0 {
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.re = f32::from(g);
-                                slot.im = 0.;
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 += u64::from(gu * gu);
-                                dst_s[x + 1] = rs;
-                                dst_s2[x + 1] = rs2;
-                            }
-                        } else {
-                            let prev_row_s = &prev_s[(ly - 1) * stride..];
-                            let prev_row_s2 = &prev_s2[(ly - 1) * stride..];
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.re = f32::from(g);
-                                slot.im = 0.;
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 += u64::from(gu * gu);
-                                dst_s[x + 1] = prev_row_s[x + 1].wrapping_add(rs);
-                                dst_s2[x + 1] = prev_row_s2[x + 1] + rs2;
-                            }
-                        }
+                        let (prev_s2, cur_s2) = sum2_u64_slice.split_at_mut(ly * ist);
+                        let prev_s2_opt = (ly > 0).then(|| &prev_s2[(ly - 1) * ist..]);
+                        let dst_s2 = &mut cur_s2[..ist];
+                        integral_row_u64(g_row, prev_s_opt, dst_s, prev_s2_opt, dst_s2);
                     }
-                    if y_even + 1 < band.y1 {
-                        let row1 = &bgr[(y_even + 1) * row_bytes..(y_even + 2) * row_bytes];
-                        bgr_row_to_gray(row1, band.gray, false, avx2);
-                        let ly1 = ly + 1;
-                        let (prev_s, cur_s) = band.sum.split_at_mut(ly1 * stride);
-                        let prev_row_s = &prev_s[ly * stride..];
-                        let dst_s = &mut cur_s[..stride];
-                        dst_s[0] = 0;
-                        if use_u32_sq {
-                            let (prev_s2, cur_s2) = band.sum2_u32.split_at_mut(ly1 * stride);
-                            let prev_row_s2 = &prev_s2[ly * stride..];
-                            let dst_s2 = &mut cur_s2[..stride];
-                            dst_s2[0] = 0;
-                            let (mut rs, mut rs2) = (0u32, 0u32);
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.im = f32::from(g);
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 = rs2.wrapping_add(gu * gu);
-                                dst_s[x + 1] = prev_row_s[x + 1].wrapping_add(rs);
-                                dst_s2[x + 1] = prev_row_s2[x + 1].wrapping_add(rs2);
-                            }
-                        } else {
-                            let (prev_s2, cur_s2) = band.sum2_u64.split_at_mut(ly1 * stride);
-                            let prev_row_s2 = &prev_s2[ly * stride..];
-                            let dst_s2 = &mut cur_s2[..stride];
-                            dst_s2[0] = 0;
-                            let (mut rs, mut rs2) = (0u32, 0u64);
-                            for (x, (&g, slot)) in
-                                band.gray.iter().zip(fft_row[..w].iter_mut()).enumerate()
-                            {
-                                slot.im = f32::from(g);
-                                let gu = u32::from(g);
-                                rs = rs.wrapping_add(gu);
-                                rs2 += u64::from(gu * gu);
-                                dst_s[x + 1] = prev_row_s[x + 1].wrapping_add(rs);
-                                dst_s2[x + 1] = prev_row_s2[x + 1] + rs2;
-                            }
-                        }
+                };
+                for lr in 0..band.pairs {
+                    let lby = lr * 2;
+                    let ly0 = 2 * lby;
+                    process_row(
+                        ly0,
+                        band.gray,
+                        band.sum,
+                        band.sum2_u32,
+                        band.sum2_u64,
+                    );
+                    process_row(
+                        ly0 + 1,
+                        band.gray,
+                        band.sum,
+                        band.sum2_u32,
+                        band.sum2_u64,
+                    );
+                    let has_odd = band.by0 + lby + 1 < band.by1;
+                    if has_odd {
+                        process_row(
+                            ly0 + 2,
+                            band.gray,
+                            band.sum,
+                            band.sum2_u32,
+                            band.sum2_u64,
+                        );
+                        process_row(
+                            ly0 + 3,
+                            band.gray,
+                            band.sum,
+                            band.sum2_u32,
+                            band.sum2_u64,
+                        );
                     }
-                    fft_row[w..].fill(Complex32::default());
+                    let fft_row = &mut band.packed[lr * fw..(lr + 1) * fw];
+                    let g0 = &band.gray[ly0 * w..(ly0 + 1) * w];
+                    let g1 = &band.gray[(ly0 + 1) * w..(ly0 + 2) * w];
+                    let odd = has_odd.then(|| {
+                        (
+                            &band.gray[(ly0 + 2) * w..(ly0 + 3) * w],
+                            &band.gray[(ly0 + 3) * w..(ly0 + 4) * w],
+                        )
+                    });
+                    pack_2x2_pair(g0, g1, odd, &mut fft_row[..bw], avx2);
+                    fft_row[bw..].fill(Complex32::default());
                     row_fft.process_with_scratch(fft_row, band.scratch);
+                }
+                // Trailing odd image row (when h is odd) is absorbed into the last band.
+                let done_rows = (band.by1 - band.by0) * 2;
+                let total_rows = band.y1 - band.y0;
+                for ly in done_rows..total_rows {
+                    process_row(ly, band.gray, band.sum, band.sum2_u32, band.sum2_u64);
                 }
             };
             if n_threads > 1 {
@@ -1556,42 +2716,40 @@ impl ButtonSpectra {
             }
         }
 
-        // Phase 1B: Fold vertical band totals into integral rows for bands 1..n_threads.
+        // Phase 1B: Fold vertical band totals into full-res integral rows for bands 1..n_threads.
         if n_threads > 1 {
-            let y1_0 = (band_range(0, n_threads, n_pairs).end * 2).min(h);
-            self.band_sum_off[..stride]
-                .copy_from_slice(&self.int_sum[y1_0 * stride..(y1_0 + 1) * stride]);
+            let y1_0 = (band_range(0, n_threads, n_pairs).end * 2).min(bh) * 2;
+            self.band_sum_off[..ist]
+                .copy_from_slice(&self.int_sum[y1_0 * ist..(y1_0 + 1) * ist]);
             if self.use_u32_sq {
-                self.band_sum2_off_u32[..stride]
-                    .copy_from_slice(&self.int_sum2_u32[y1_0 * stride..(y1_0 + 1) * stride]);
+                self.band_sum2_off_u32[..ist]
+                    .copy_from_slice(&self.int_sum2_u32[y1_0 * ist..(y1_0 + 1) * ist]);
             } else {
-                self.band_sum2_off_u64[..stride]
-                    .copy_from_slice(&self.int_sum2_u64[y1_0 * stride..(y1_0 + 1) * stride]);
+                self.band_sum2_off_u64[..ist]
+                    .copy_from_slice(&self.int_sum2_u64[y1_0 * ist..(y1_0 + 1) * ist]);
             }
             for b in 2..n_threads {
-                let prev_end_y = (band_range(b - 1, n_threads, n_pairs).end * 2).min(h);
-                let prev_row_s = &self.int_sum[prev_end_y * stride..(prev_end_y + 1) * stride];
-                let (prev_off_s, cur_off_s) = self.band_sum_off.split_at_mut((b - 1) * stride);
-                let prev_off_s = &prev_off_s[(b - 2) * stride..];
-                for x in 1..stride {
+                let prev_end = (band_range(b - 1, n_threads, n_pairs).end * 2).min(bh) * 2;
+                let prev_row_s = &self.int_sum[prev_end * ist..(prev_end + 1) * ist];
+                let (prev_off_s, cur_off_s) = self.band_sum_off.split_at_mut((b - 1) * ist);
+                let prev_off_s = &prev_off_s[(b - 2) * ist..];
+                for x in 1..ist {
                     cur_off_s[x] = prev_off_s[x].wrapping_add(prev_row_s[x]);
                 }
                 if self.use_u32_sq {
-                    let prev_row_s2 =
-                        &self.int_sum2_u32[prev_end_y * stride..(prev_end_y + 1) * stride];
+                    let prev_row_s2 = &self.int_sum2_u32[prev_end * ist..(prev_end + 1) * ist];
                     let (prev_off_s2, cur_off_s2) =
-                        self.band_sum2_off_u32.split_at_mut((b - 1) * stride);
-                    let prev_off_s2 = &prev_off_s2[(b - 2) * stride..];
-                    for x in 1..stride {
+                        self.band_sum2_off_u32.split_at_mut((b - 1) * ist);
+                    let prev_off_s2 = &prev_off_s2[(b - 2) * ist..];
+                    for x in 1..ist {
                         cur_off_s2[x] = prev_off_s2[x].wrapping_add(prev_row_s2[x]);
                     }
                 } else {
-                    let prev_row_s2 =
-                        &self.int_sum2_u64[prev_end_y * stride..(prev_end_y + 1) * stride];
+                    let prev_row_s2 = &self.int_sum2_u64[prev_end * ist..(prev_end + 1) * ist];
                     let (prev_off_s2, cur_off_s2) =
-                        self.band_sum2_off_u64.split_at_mut((b - 1) * stride);
-                    let prev_off_s2 = &prev_off_s2[(b - 2) * stride..];
-                    for x in 1..stride {
+                        self.band_sum2_off_u64.split_at_mut((b - 1) * ist);
+                    let prev_off_s2 = &prev_off_s2[(b - 2) * ist..];
+                    for x in 1..ist {
                         cur_off_s2[x] = prev_off_s2[x] + prev_row_s2[x];
                     }
                 }
@@ -1605,24 +2763,30 @@ impl ButtonSpectra {
                 off_s2_u64: &'a [u64],
             }
             let mut bands = Vec::with_capacity(n_threads - 1);
-            let mut rem_sum = &mut self.int_sum[(y1_0 + 1) * stride..];
+            let mut rem_sum = &mut self.int_sum[(y1_0 + 1) * ist..];
             let mut rem_sum2_u32 = if self.use_u32_sq {
-                &mut self.int_sum2_u32[(y1_0 + 1) * stride..]
+                &mut self.int_sum2_u32[(y1_0 + 1) * ist..]
             } else {
                 &mut [][..]
             };
             let mut rem_sum2_u64 = if self.use_u32_sq {
                 &mut [][..]
             } else {
-                &mut self.int_sum2_u64[(y1_0 + 1) * stride..]
+                &mut self.int_sum2_u64[(y1_0 + 1) * ist..]
             };
             for b in 1..n_threads {
                 let pr = band_range(b, n_threads, n_pairs);
-                let rows = (pr.end * 2).min(h) - pr.start * 2;
-                let (sum, rest_s) = rem_sum.split_at_mut(rows * stride);
+                let y0 = pr.start * 2 * 2;
+                let y1 = if b + 1 == n_threads {
+                    h
+                } else {
+                    (pr.end * 2).min(bh) * 2
+                };
+                let rows = y1 - y0;
+                let (sum, rest_s) = rem_sum.split_at_mut(rows * ist);
                 rem_sum = rest_s;
                 let (sum2_u32, rest_s2_32) = if self.use_u32_sq {
-                    rem_sum2_u32.split_at_mut(rows * stride)
+                    rem_sum2_u32.split_at_mut(rows * ist)
                 } else {
                     (&mut [][..], &mut [][..])
                 };
@@ -1630,19 +2794,19 @@ impl ButtonSpectra {
                 let (sum2_u64, rest_s2_64) = if self.use_u32_sq {
                     (&mut [][..], &mut [][..])
                 } else {
-                    rem_sum2_u64.split_at_mut(rows * stride)
+                    rem_sum2_u64.split_at_mut(rows * ist)
                 };
                 rem_sum2_u64 = rest_s2_64;
-                let off_s = &self.band_sum_off[(b - 1) * stride..b * stride];
+                let off_s = &self.band_sum_off[(b - 1) * ist..b * ist];
                 let off_s2_u32 = if self.use_u32_sq {
-                    &self.band_sum2_off_u32[(b - 1) * stride..b * stride]
+                    &self.band_sum2_off_u32[(b - 1) * ist..b * ist]
                 } else {
                     &[][..]
                 };
                 let off_s2_u64 = if self.use_u32_sq {
                     &[][..]
                 } else {
-                    &self.band_sum2_off_u64[(b - 1) * stride..b * stride]
+                    &self.band_sum2_off_u64[(b - 1) * ist..b * ist]
                 };
                 bands.push(Band1B {
                     sum,
@@ -1655,7 +2819,7 @@ impl ButtonSpectra {
             }
             let use_u32_sq = self.use_u32_sq;
             let phase1b = |_, band: &mut Band1B<'_>| {
-                for row in band.sum.chunks_exact_mut(stride) {
+                for row in band.sum.chunks_exact_mut(ist) {
                     #[cfg(target_arch = "x86_64")]
                     if avx2 {
                         unsafe { add_assign_u32_avx2(&mut row[1..], &band.off_s[1..]) };
@@ -1666,7 +2830,7 @@ impl ButtonSpectra {
                     }
                 }
                 if use_u32_sq {
-                    for row in band.sum2_u32.chunks_exact_mut(stride) {
+                    for row in band.sum2_u32.chunks_exact_mut(ist) {
                         #[cfg(target_arch = "x86_64")]
                         if avx2 {
                             unsafe { add_assign_u32_avx2(&mut row[1..], &band.off_s2_u32[1..]) };
@@ -1677,7 +2841,7 @@ impl ButtonSpectra {
                         }
                     }
                 } else {
-                    for row in band.sum2_u64.chunks_exact_mut(stride) {
+                    for row in band.sum2_u64.chunks_exact_mut(ist) {
                         for (dst, &off) in row[1..].iter_mut().zip(&band.off_s2_u64[1..]) {
                             *dst += off;
                         }
@@ -1693,7 +2857,7 @@ impl ButtonSpectra {
             }
         }
 
-        // Phase 2: Blocked unpack-transpose for columns 0..half_w + forward column FFT.
+        // Phase 2: Blocked unpack-transpose for columns 0..half_fw + forward column FFT (coarse grid).
         {
             struct Band2<'a> {
                 c0: usize,
@@ -1705,7 +2869,7 @@ impl ButtonSpectra {
             let mut rem_spec = self.spec_half.as_mut_slice();
             let mut rem_scratch = self.thread_scratch.as_mut_slice();
             for b in 0..n_threads {
-                let cr = band_range(b, n_threads, half_w);
+                let cr = band_range(b, n_threads, half_fw);
                 let (spec, rest_sp) = rem_spec.split_at_mut(cr.len() * fh);
                 rem_spec = rest_sp;
                 let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
@@ -1718,7 +2882,7 @@ impl ButtonSpectra {
                 });
             }
             let row_packed = &self.row_packed;
-            let col_fft = &self.grid.columns[0];
+            let col_fft = &grid.columns[0];
             let phase2 = |_, band: &mut Band2<'_>| {
                 for r0 in (0..n_pairs).step_by(16) {
                     let r1 = (r0 + 16).min(n_pairs);
@@ -1732,7 +2896,7 @@ impl ButtonSpectra {
                                 let b = row_packed[r * fw + k_neg];
                                 col[2 * r] =
                                     Complex32::new(0.5 * (a.re + b.re), 0.5 * (a.im - b.im));
-                                if 2 * r + 1 < h {
+                                if 2 * r + 1 < bh {
                                     col[2 * r + 1] =
                                         Complex32::new(0.5 * (a.im + b.im), 0.5 * (b.re - a.re));
                                 }
@@ -1741,7 +2905,7 @@ impl ButtonSpectra {
                     }
                 }
                 for col in band.spec.chunks_exact_mut(fh) {
-                    col[h..fh].fill(Complex32::default());
+                    col[bh..fh].fill(Complex32::default());
                 }
                 col_fft.process_with_scratch(band.spec, band.scratch);
             };
@@ -1756,7 +2920,7 @@ impl ButtonSpectra {
             }
         }
 
-        // Phase 3: Conjugate-mirrored multiply against T0* + i*T1* and inverse column FFT.
+        // Phase 3: Conjugate-mirrored multiply against M0* + i*M1* and inverse column FFT.
         {
             struct Band3<'a> {
                 c0: usize,
@@ -1782,12 +2946,12 @@ impl ButtonSpectra {
             }
             let spec_half = &self.spec_half;
             let combined = &self.combined;
-            let col_fft_inv = &self.grid.columns[1];
+            let col_fft_inv = &grid.columns[1];
             let phase3 = |_, band: &mut Band3<'_>| {
                 for k in band.c0..band.c1 {
                     let dst = &mut band.corr[(k - band.c0) * fh..(k - band.c0 + 1) * fh];
                     let comb = &combined[k * fh..(k + 1) * fh];
-                    if k < half_w {
+                    if k < half_fw {
                         let src = &spec_half[k * fh..(k + 1) * fh];
                         for ((d, &s), &c) in dst.iter_mut().zip(src).zip(comb) {
                             *d = s * c;
@@ -1814,80 +2978,90 @@ impl ButtonSpectra {
             }
         }
 
-        // Phase 4: 32-row L2-tiled transpose, inverse row FFT, and fused NCC search across active templates.
+        // Phase 4: Round-robin 16-row strips for tiled transpose, inverse row FFT, and AVX2 pruning.
         let mut acc = [BandBest::default(); 2];
         {
+            const STRIP: usize = 16;
+            let n_strips = self.valid_by.div_ceil(STRIP);
+            let p4_threads = n_threads.min(n_strips.max(1));
             struct Band4<'a> {
-                y0: usize,
-                y1: usize,
+                tid: usize,
                 tile: &'a mut [Complex32],
                 scratch: &'a mut [Complex32],
                 best: [BandBest; 2],
             }
-            let mut bands = Vec::with_capacity(n_threads);
+            let mut bands = Vec::with_capacity(p4_threads);
             let mut rem_tiles = self.thread_tiles.as_mut_slice();
             let mut rem_scratch = self.thread_scratch.as_mut_slice();
-            for b in 0..n_threads {
-                let yr = band_range(b, n_threads, self.valid_h);
+            for b in 0..p4_threads {
                 let (tile_slot, rest_t) = rem_tiles.split_at_mut(1);
                 rem_tiles = rest_t;
                 let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
                 rem_scratch = rest_sc;
                 bands.push(Band4 {
-                    y0: yr.start,
-                    y1: yr.end,
+                    tid: b,
                     tile: &mut tile_slot[0],
                     scratch: &mut scratch_slot[0],
                     best: [BandBest::default(); 2],
                 });
             }
-            let scale = 1. / (fw * fh) as f64;
-            let scans = [
-                self.active[0].then(|| ScanTemplate {
-                    tpl: &buttons[0],
-                    max_y: h - buttons[0].h,
-                    use_imag: false,
-                    scale,
-                    stride,
-                    w,
-                    int_sum: &self.int_sum,
-                    int_sum2_u32: &self.int_sum2_u32,
-                    int_sum2_u64: &self.int_sum2_u64,
-                    use_u32_sq: self.use_u32_sq,
-                }),
-                self.active[1].then(|| ScanTemplate {
-                    tpl: &buttons[1],
-                    max_y: h - buttons[1].h,
-                    use_imag: true,
-                    scale,
-                    stride,
-                    w,
-                    int_sum: &self.int_sum,
-                    int_sum2_u32: &self.int_sum2_u32,
-                    int_sum2_u64: &self.int_sum2_u64,
-                    use_u32_sq: self.use_u32_sq,
-                }),
-            ];
+            let scale = 1.0 / (fw * fh) as f64;
+            let make_scan = |id: usize, use_imag: bool| {
+                self.coarse_ok[id].then(|| {
+                    let tpl = &buttons[id];
+                    let c = tpl.coarse.as_ref().unwrap();
+                    (
+                        (h - tpl.h) / 2,
+                        CoarseScan {
+                            tpl,
+                            coarse: c,
+                            use_imag,
+                            scale,
+                            w,
+                            h,
+                            ist,
+                            t_bx: (w - tpl.w).div_ceil(2),
+                            t_by: (h - tpl.h).div_ceil(2),
+                            inv_area: 1.0 / (tpl.w * tpl.h) as f64,
+                            inv_core: 1.0 / ((tpl.w - 1) * (tpl.h - 1)) as f64,
+                            inv_union: 1.0 / ((tpl.w + 1) * (tpl.h + 1)) as f64,
+                            gray: &self.gray,
+                            int_sum: &self.int_sum,
+                            int_sum2_u32: &self.int_sum2_u32,
+                            int_sum2_u64: &self.int_sum2_u64,
+                            use_u32_sq: self.use_u32_sq,
+                            avx2,
+                        },
+                    )
+                })
+            };
+            let scans = [make_scan(0, false), make_scan(1, true)];
             let corr_col = &self.corr_col;
-            let row_fft_inv = &self.grid.rows[1];
+            let row_fft_inv = &grid.rows[1];
+            let valid_by = self.valid_by;
             let phase4 = |_, band: &mut Band4<'_>| {
                 let mut min_needed = [0.70f64; 2];
                 let mut min_factor = [
                     scans[0]
                         .as_ref()
-                        .map_or(0., |s| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
+                        .map_or(0., |(_, s)| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
                     scans[1]
                         .as_ref()
-                        .map_or(0., |s| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
+                        .map_or(0., |(_, s)| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
                 ];
-                for ry0 in (band.y0..band.y1).step_by(32) {
-                    let ry1 = (ry0 + 32).min(band.y1);
+                // Row by corresponds to correlation row by + 1 (since core starts at cy0 = 1).
+                let mut strip = band.tid;
+                while strip < n_strips {
+                    let ry0 = strip * STRIP;
+                    let ry1 = (ry0 + STRIP).min(valid_by);
                     let strip_h = ry1 - ry0;
+                    let src_y0 = ry0 + 1;
+                    let src_y1 = ry1 + 1;
                     let tile = &mut band.tile[..strip_h * fw];
                     for k0 in (0..fw).step_by(32) {
                         let k1 = (k0 + 32).min(fw);
                         for k in k0..k1 {
-                            let col = &corr_col[k * fh + ry0..k * fh + ry1];
+                            let col = &corr_col[k * fh + src_y0..k * fh + src_y1];
                             for (dy, &val) in col.iter().enumerate() {
                                 tile[dy * fw + k] = val;
                             }
@@ -1895,14 +3069,22 @@ impl ButtonSpectra {
                     }
                     row_fft_inv.process_with_scratch(tile, band.scratch);
                     for dy in 0..strip_h {
-                        let y = ry0 + dy;
-                        let corr_row = &tile[dy * fw..dy * fw + w];
+                        let by = ry0 + dy;
+                        let corr_row = &tile[dy * fw..dy * fw + bw];
                         for (id, scan) in scans.iter().enumerate() {
-                            if let Some(s) = scan {
-                                if y <= s.max_y {
-                                    s.scan_row(
+                            if let Some((max_by, s)) = scan {
+                                if by < s.t_by {
+                                    s.scan_coarse_row(
                                         corr_row,
-                                        y,
+                                        by,
+                                        &mut band.best[id],
+                                        &mut min_needed[id],
+                                        &mut min_factor[id],
+                                    );
+                                } else if by <= *max_by {
+                                    s.scan_bottom_tail_row(
+                                        corr_row,
+                                        by,
                                         &mut band.best[id],
                                         &mut min_needed[id],
                                         &mut min_factor[id],
@@ -1911,9 +3093,10 @@ impl ButtonSpectra {
                             }
                         }
                     }
+                    strip += p4_threads;
                 }
             };
-            if n_threads > 1 {
+            if p4_threads > 1 {
                 if let Some(p) = pool {
                     p.for_each_mut(&mut bands, phase4);
                 } else {
@@ -1924,10 +3107,20 @@ impl ButtonSpectra {
             }
             for band in bands {
                 for id in 0..2 {
-                    if band.best[id].score > acc[id].score {
-                        acc[id] = band.best[id];
+                    let cand = band.best[id];
+                    let better = cand.score > acc[id].score
+                        || (cand.score == acc[id].score
+                            && (cand.at.1, cand.at.0) < (acc[id].at.1, acc[id].at.0));
+                    if better {
+                        acc[id] = cand;
                     }
                 }
+            }
+        }
+        // Handle any active template that didn't qualify for 2x2 coarse path (e.g. tiny or high-freq custom template).
+        for id in 0..2 {
+            if self.active[id] && !self.coarse_ok[id] {
+                acc[id] = direct_ncc_fallback(&self.gray, w, h, &buttons[id], avx2);
             }
         }
         acc
@@ -1937,7 +3130,7 @@ impl ButtonSpectra {
 #[derive(Default)]
 struct ButtonCache {
     pool: Option<WorkPool>,
-    spectra: Option<ButtonSpectra>,
+    workspace: Option<ButtonWorkspace>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2579,15 +3772,15 @@ impl Screen {
         }
         let pool_threads = cache.pool.as_ref().map_or(1, WorkPool::max_threads);
         if cache
-            .spectra
+            .workspace
             .as_ref()
-            .is_none_or(|s| s.size != (w, h) || s.thread_scratch.len() < pool_threads)
+            .is_none_or(|s| s.size != (w, h) || s.max_threads < pool_threads)
         {
-            cache.spectra = Some(ButtonSpectra::new(&self.buttons, w, h, pool_threads));
+            cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, pool_threads));
         }
-        let spectra = cache.spectra.as_mut().unwrap();
-        let band_best = (spectra.active[0] || spectra.active[1])
-            .then(|| spectra.run_fft_ncc(f, &self.buttons, cache.pool.as_ref(), avx2));
+        let workspace = cache.workspace.as_mut().unwrap();
+        let band_best = (workspace.active[0] || workspace.active[1])
+            .then(|| workspace.run_ncc(f, &self.buttons, cache.pool.as_ref(), avx2));
         let mut best = None;
         let mut best_score = 0.70f64;
         for (id, tpl) in self.buttons.iter().enumerate() {
@@ -3162,6 +4355,123 @@ mod tests {
                 max_diff <= 1 && mean_diff < 0.05,
                 "{name}: max_diff={max_diff}, mean_diff={mean_diff}"
             );
+        }
+    }
+
+    #[test]
+    fn button_matches_corners_and_low_contrast_1lsb() {
+        let dir = crate::asset_dir().join("templates");
+        let screen = Screen::new(&dir, &Config::default()).unwrap();
+        let start = Frame::read(&dir.join("ui_start.png")).unwrap();
+        let restart = Frame::read(&dir.join("ui_restart.png")).unwrap();
+
+        // Test all four extreme corners on both even and odd >=65_536 px frame sizes.
+        for (w, h) in [(553usize, 1050usize), (552, 1049)] {
+            for (tpl, is_restart) in [(&start, false), (&restart, true)] {
+                let max_x = w - tpl.width;
+                let max_y = h - tpl.height;
+                for (ox, oy) in [(0, 0), (max_x, 0), (0, max_y), (max_x, max_y)] {
+                    let mut frame = Frame {
+                        width: w,
+                        height: h,
+                        bgr: (0..w * h)
+                            .flat_map(|i| {
+                                let v = ((i * 23 + (i / w) * 13) % 140 + 40) as u8;
+                                [v, v, v]
+                            })
+                            .collect(),
+                    };
+                    for (y, row) in tpl.bgr.chunks_exact(tpl.width * 3).enumerate() {
+                        let off = ((oy + y) * w + ox) * 3;
+                        frame.bgr[off..off + row.len()].copy_from_slice(row);
+                    }
+                    assert_eq!(
+                        screen.button(&frame).unwrap(),
+                        Some((
+                            is_restart,
+                            [
+                                ox as f64 + tpl.width as f64 * 0.5,
+                                oy as f64 + tpl.height as f64 * 0.5,
+                            ]
+                        )),
+                        "corner ({ox},{oy}) on {w}x{h} restart={is_restart}"
+                    );
+                }
+            }
+        }
+
+        // Low-contrast 1-LSB button pasted onto a uniform mid-gray canvas (variance ~ 1000 << normal, and 1-LSB binary).
+        let (w, h) = (320usize, 260usize);
+        let (ox, oy) = (37usize, 91usize);
+        let mut frame = Frame {
+            width: w,
+            height: h,
+            bgr: vec![128u8; w * h * 3],
+        };
+        for y in 0..start.height {
+            for x in 0..start.width {
+                let src = &start.bgr[(y * start.width + x) * 3..];
+                let g = gray(src);
+                let v = if g >= 200 { 129u8 } else { 128u8 };
+                let off = ((oy + y) * w + ox + x) * 3;
+                frame.bgr[off..off + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        assert_eq!(
+            screen.button(&frame).unwrap(),
+            Some((
+                false,
+                [
+                    ox as f64 + start.width as f64 * 0.5,
+                    oy as f64 + start.height as f64 * 0.5,
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn motion_sample_matches_opencv_on_boundary_and_wide_sizes() {
+        let cfg = Config::default();
+        for (w, h) in [(96usize, 200usize), (97, 201), (552, 1049), (1200, 900)] {
+            let f = Frame {
+                width: w,
+                height: h,
+                bgr: (0..w * h)
+                    .flat_map(|i| {
+                        let x = i % w;
+                        let y = i / w;
+                        let b = ((x * 7 + y * 3) % 251) as u8;
+                        let g = ((x * 5 + y * 11 + 40) % 251) as u8;
+                        let r = ((x * 13 + y * 2 + 90) % 251) as u8;
+                        [b, g, r]
+                    })
+                    .collect(),
+            };
+            let got = f.motion_sample(&cfg).unwrap();
+            let top = (cfg.f("top_bar_ratio") * f.height as f64).round_ties_even() as i32;
+            let src = crate::template::bgr(&f).unwrap();
+            let roi = Mat::roi(&src, Rect::new(0, top, src.cols(), src.rows() - top)).unwrap();
+            let mut mono = Mat::default();
+            imgproc::cvt_color_def(&roi, &mut mono, imgproc::COLOR_BGR2GRAY).unwrap();
+            let mut small = Mat::default();
+            imgproc::resize(
+                &mono,
+                &mut small,
+                Size::new(96, 176),
+                0.,
+                0.,
+                imgproc::INTER_AREA,
+            )
+            .unwrap();
+            let exp = small.data_bytes().unwrap();
+            assert_eq!(got.len(), exp.len());
+            let max_diff = got
+                .iter()
+                .zip(exp)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "{w}x{h}: max_diff={max_diff}");
         }
     }
 }

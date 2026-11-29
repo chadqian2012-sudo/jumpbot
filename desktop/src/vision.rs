@@ -24,6 +24,7 @@ pub struct Block {
     pub dot: Option<(f64, f64, i32)>,
 }
 
+#[derive(Clone)]
 pub struct Detection {
     pub piece: Option<Piece>,
     pub target: Option<Block>,
@@ -32,7 +33,7 @@ pub struct Detection {
     pub block_mask: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Aim {
     pub piece: (f64, f64),
     pub target: (f64, f64),
@@ -1022,6 +1023,7 @@ pub struct Vision {
     region_scratch: RegionScratch,
     face_mask: Vec<u8>,
     dot_mask: Vec<u8>,
+    outline_frame: Frame,
     skin_scratch: crate::skin::SkinScratch,
 }
 
@@ -1035,6 +1037,11 @@ impl Vision {
             region_scratch: RegionScratch::default(),
             face_mask: Vec::new(),
             dot_mask: Vec::new(),
+            outline_frame: Frame {
+                width: 0,
+                height: 0,
+                bgr: Vec::new(),
+            },
             skin_scratch: crate::skin::SkinScratch::default(),
         })
     }
@@ -1048,19 +1055,47 @@ impl Vision {
     }
 
     pub fn detect(&mut self, frame: &Frame) -> Result<Detection, String> {
-        self.detect_frame(frame, true)
+        self.detect_frame(frame, true, false)
     }
 
     pub fn detect_piece_only(&mut self, frame: &Frame) -> Result<Detection, String> {
-        self.detect_frame(frame, false)
+        self.detect_frame(frame, false, false)
     }
 
-    fn detect_frame(&mut self, frame: &Frame, want_target: bool) -> Result<Detection, String> {
+    pub(crate) fn detect_with_outline_cleaned(
+        &mut self,
+        frame: &Frame,
+        outline_cleaned: bool,
+    ) -> Result<Detection, String> {
+        self.detect_frame(frame, true, outline_cleaned)
+    }
+
+    pub(crate) fn detect_piece_only_with_outline_cleaned(
+        &mut self,
+        frame: &Frame,
+        outline_cleaned: bool,
+    ) -> Result<Detection, String> {
+        self.detect_frame(frame, false, outline_cleaned)
+    }
+
+    fn detect_frame(
+        &mut self,
+        frame: &Frame,
+        want_target: bool,
+        outline_cleaned: bool,
+    ) -> Result<Detection, String> {
         check_frame(frame)?;
         // Direct callers also supply native-size frames that never enter the resizer.
-        let cleaned = frame.without_capture_outline();
-        let (mut piece_mask, mut block_mask) =
-            self.masks.compute(cleaned.as_ref().unwrap_or(frame))?;
+        let (mut piece_mask, mut block_mask) = if !outline_cleaned {
+            if let Some(outline) = frame.capture_outline() {
+                frame.clean_capture_outline_into(outline, &mut self.outline_frame);
+                self.masks.compute(&self.outline_frame)?
+            } else {
+                self.masks.compute(frame)?
+            }
+        } else {
+            self.masks.compute(frame)?
+        };
         let expected = frame.width * frame.height;
         if piece_mask.len() != expected || block_mask.len() != expected {
             return Err("Mask dimensions differ from the BGR frame".into());

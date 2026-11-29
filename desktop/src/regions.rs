@@ -1,5 +1,5 @@
 //! Binary masks stored in horizontal words. The morphology kernels visit 64 pixels at once.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Mask {
     width: usize,
     height: usize,
@@ -160,6 +160,9 @@ impl Mask {
 
     /// Grow a square by Chebyshev distance, doubling the covered interval at each pass.
     fn grow_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if self.is_empty() {
+            return;
+        }
         scratch.resize(self.bits.len(), 0);
         let mut covered = 0;
         while covered < radius {
@@ -244,6 +247,9 @@ impl Mask {
     }
 
     fn erode_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if self.is_empty() {
+            return;
+        }
         self.invert();
         self.grow_with(radius, scratch);
         self.invert();
@@ -308,7 +314,19 @@ impl Mask {
     }
 
     pub(crate) fn piece_with(mut self, scratch: &mut RegionScratch) -> PieceRegions {
+        if self.is_empty() {
+            return PieceRegions {
+                mask: self,
+                stats: vec![[0; 5]],
+            };
+        }
         self.erode_with(2, &mut scratch.morph);
+        if self.is_empty() {
+            return PieceRegions {
+                mask: self,
+                stats: vec![[0; 5]],
+            };
+        }
         self.grow_with(4, &mut scratch.morph);
         self.erode_with(2, &mut scratch.morph);
         let stats = self.stats_only_with(true, scratch);
