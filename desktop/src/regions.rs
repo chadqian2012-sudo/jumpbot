@@ -401,11 +401,11 @@ impl Mask {
                 scratch.exterior[root(&mut scratch.parents, span.id)] = true;
             }
         }
-        self.bits.fill(u64::MAX);
-        self.trim();
+        // Restore the foreground and fill only enclosed background spans.
+        self.invert();
         for span in &scratch.spans {
-            if scratch.exterior[root(&mut scratch.parents, span.id)] {
-                self.paint_span(span.y, span.x, span.end, false);
+            if !scratch.exterior[root(&mut scratch.parents, span.id)] {
+                self.paint_span(span.y, span.x, span.end, true);
             }
         }
     }
@@ -478,9 +478,6 @@ impl Mask {
         if spans.capacity() < min_cap {
             spans.reserve(min_cap - spans.len());
         }
-        if parents.capacity() < min_cap {
-            parents.reserve(min_cap - parents.len());
-        }
         let mut previous = 0..0;
         for (y, row) in self.bits.chunks_exact(self.stride).enumerate() {
             let begin = spans.len();
@@ -502,20 +499,27 @@ impl Mask {
                         break;
                     }
                 }
-                let id = parents.len();
-                parents.push(id);
                 let margin = usize::from(diagonal);
                 while next < previous.end && spans[next].end + margin <= start {
                     next += 1;
                 }
-                for old in &spans[next..previous.end] {
-                    if old.x >= x + margin {
-                        break;
+                let mut neighbors = spans[next..previous.end]
+                    .iter()
+                    .take_while(|old| old.x < x + margin);
+                let id = if let Some(first) = neighbors.next() {
+                    // A continuing run inherits its label. Only bridges need a union.
+                    let mut label = root(parents, first.id);
+                    for old in neighbors {
+                        let other = root(parents, old.id);
+                        parents[label.max(other)] = label.min(other);
+                        label = label.min(other);
                     }
-                    let a = root(parents, id);
-                    let b = root(parents, old.id);
-                    parents[a.max(b)] = a.min(b);
-                }
+                    label
+                } else {
+                    let label = parents.len();
+                    parents.push(label);
+                    label
+                };
                 spans.push(Span {
                     x: start,
                     end: x,
