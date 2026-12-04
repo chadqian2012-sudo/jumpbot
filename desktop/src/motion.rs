@@ -172,6 +172,7 @@ impl Roller {
         }
 
         let is_rate = text.ends_with('%');
+        let is_countdown = text.ends_with(" s");
         let decreasing = match (self.last_numeric, next_numeric) {
             (Some(prev), Some(next)) => next < prev,
             _ => false,
@@ -192,11 +193,12 @@ impl Roller {
                         let mut spring = *prev_spring;
                         let old_d = (spring.target.round() as i32).rem_euclid(10);
                         if new_d != old_d {
-                            let target = if is_rate {
+                            let back_step = (old_d - new_d).rem_euclid(10);
+                            let target = if is_rate || (is_countdown && back_step > 5) {
                                 let shortest = (new_d - old_d + 4).rem_euclid(10) - 4;
                                 spring.target + shortest as f32
                             } else if decreasing {
-                                spring.target - (old_d - new_d).rem_euclid(10) as f32
+                                spring.target - back_step as f32
                             } else {
                                 spring.target + (new_d - old_d).rem_euclid(10) as f32
                             };
@@ -204,8 +206,9 @@ impl Roller {
                         }
                         next_slots.push(Slot::Digit(spring));
                     } else {
-                        let mut spring = Spring::roll(0.0);
-                        if new_d != 0 {
+                        let start = (new_d - 1).max(0) as f32;
+                        let mut spring = Spring::roll(start);
+                        if new_d as f32 != start {
                             spring.set_target(new_d as f32);
                         }
                         next_slots.push(Slot::Digit(spring));

@@ -32,8 +32,8 @@ use windows_sys::{
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{
             Controls::{
-                SetWindowTheme, BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_LISTBOX,
-                ODT_STATIC, WM_MOUSELEAVE,
+                SetWindowTheme, BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_COMBOBOX,
+                ODT_LISTBOX, ODT_STATIC, WM_MOUSELEAVE,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
@@ -190,7 +190,8 @@ unsafe fn frame_interval(hwnd: HWND) -> Duration {
         ReleaseDC(hwnd, dc);
         hz
     };
-    let hz = if hz > 1 { hz.clamp(50, 240) } else { 60 };
+    // Cap at 120 Hz: exact 2:1 divisor on 240 Hz panels (zero judder, half the CPU).
+    let hz = if hz > 1 { hz.clamp(50, 120) } else { 60 };
     Duration::from_secs_f64(1.0 / hz as f64)
 }
 
@@ -247,7 +248,7 @@ impl Default for UiPrefs {
             dark: None,
             manual_theme: false,
             ratios: DEFAULT_RATIOS,
-            log_size: 13,
+            log_size: 12,
             width: 1200,
             height: 830,
         }
@@ -331,7 +332,8 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
     if msg == WM_PAINT && matches!(id, Some(Phase | Notice | Daemon | Backend)) {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(h, &mut ps);
-        let focused = GetFocus() == h;
+        let ui_state = SendMessageW(h, 0x0129 /* WM_QUERYUISTATE */, 0, 0);
+        let focused = GetFocus() == h && (ui_state & 0x1 /* UISF_HIDEFOCUS */ == 0);
         let disabled = IsWindowEnabled(h) == 0;
         match id {
             Some(Phase) => painting::phase_badge(h, dc),
@@ -345,6 +347,10 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
     }
     let mut wake = false;
     if let Some(id) = id.filter(|id| !matches!(id, Phase | Notice)) {
+        if msg == WM_SETCURSOR && IsWindowEnabled(h) != 0 {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            return 1;
+        }
         match msg {
             WM_MOUSEMOVE => {
                 let first = HOVERED_CONTROLS.with_borrow_mut(|m| {
@@ -534,13 +540,21 @@ unsafe fn divider_cursor(d: Divider) {
 }
 
 unsafe fn end_drag(hwnd: HWND) {
-    let band = SCENE.with_borrow_mut(|s| {
+    let settled = SCENE.with_borrow_mut(|s| {
         let s = s.as_mut()?;
         let (d, _) = s.drag.take()?;
-        Some(s.layout.pixels(s.layout.band(d)))
+        let was_fast = std::mem::replace(&mut s.fast_resize, false);
+        Some((
+            s.layout.pixels(s.layout.band(d)),
+            was_fast.then(|| s.layout.diagram_pixels()),
+        ))
     });
-    if let Some(rect) = band {
+    if let Some((rect, board)) = settled {
         InvalidateRect(hwnd, &rect, 0);
+        if let Some(board) = board {
+            KillTimer(hwnd, 2);
+            InvalidateRect(hwnd, &board, 0);
+        }
         // ReleaseCapture synchronously sends WM_CAPTURECHANGED back into this procedure.
         if GetCapture() == hwnd {
             ReleaseCapture();
@@ -574,6 +588,16 @@ unsafe fn place_controls(
     previous: Option<Layout>,
     fonts_changed: bool,
 ) {
+    place_controls_region(hwnd, layout, previous, fonts_changed, None);
+}
+
+unsafe fn place_controls_region(
+    hwnd: HWND,
+    layout: Layout,
+    previous: Option<Layout>,
+    fonts_changed: bool,
+    parent_dirty: Option<RECT>,
+) {
     let mut moved: Vec<(Id, HWND, RECT)> = Vec::with_capacity(IDS.len());
     for &(id, _) in IDS {
         let child = GetDlgItem(hwnd, id as i32);
@@ -581,7 +605,7 @@ unsafe fn place_controls(
             let font = SCENE.with_borrow(|s| s.as_ref().unwrap().fonts.control(id));
             SendMessageW(child, WM_SETFONT, font as usize, 0);
             if id == Backend {
-                SendMessageW(child, CB_SETITEMHEIGHT, usize::MAX, layout.px(28) as isize);
+                SendMessageW(child, CB_SETITEMHEIGHT, usize::MAX, layout.px(26) as isize);
                 SendMessageW(
                     child,
                     CB_SETITEMHEIGHT,
@@ -652,8 +676,11 @@ unsafe fn place_controls(
         return;
     }
     // Children that kept their rectangle stay valid thanks to WS_CLIPCHILDREN, so only
-    // the parent surface and the moved controls need a new frame.
-    RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_NOCHILDREN);
+    // the dirty parent region and the moved controls need a new frame.
+    let dirty_ptr = parent_dirty
+        .as_ref()
+        .map_or(null(), |r| r as *const RECT);
+    RedrawWindow(hwnd, dirty_ptr, null_mut(), RDW_INVALIDATE | RDW_NOCHILDREN);
     for &(_, child, _) in &moved {
         RedrawWindow(
             child,
@@ -757,13 +784,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                     let s = s.as_mut()?;
                     let (d, offset) = s.drag?;
                     let old = s.layout;
-                    s.layout
-                        .move_to(d, old.logical_axis(d, x, y) - offset, s.motion)
-                        .then_some((d, old, s.layout))
+                    if s.layout.move_to(d, old.logical_axis(d, x, y) - offset, s.motion) {
+                        if d != Divider::RightRow && old.position(d) != s.layout.position(d) {
+                            s.fast_resize = true;
+                        }
+                        Some((d, old, s.layout))
+                    } else {
+                        None
+                    }
                 });
                 if let Some((d, old, layout)) = changed {
                     if old.position(d) != layout.position(d) {
-                        place_controls(h, layout, Some(old), false);
+                        let dirty = layout.divider_dirty_pixels(d);
+                        place_controls_region(h, layout, Some(old), false, Some(dirty));
+                        RedrawWindow(h, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+                        if d != Divider::RightRow {
+                            SetTimer(h, 2, 65, None);
+                        }
                     } else if old.stretch != layout.stretch {
                         InvalidateRect(h, &layout.pixels(layout.band(d)), 0);
                     }
@@ -814,7 +851,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
         WM_ERASEBKGND => 1,
         WM_MEASUREITEM if lp != 0 => {
             let m = &mut *(lp as *mut MEASUREITEMSTRUCT);
-            if m.CtlID == Ledger as u32 {
+            if m.CtlID == Backend as u32 {
+                m.itemHeight = SCENE.with_borrow(|s| {
+                    s.as_ref().map_or(24, |sc| sc.layout.px(26).max(18))
+                }) as u32;
+                1
+            } else if m.CtlID == Ledger as u32 {
                 m.itemHeight = 20;
                 1
             } else {
@@ -825,6 +867,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             let d = &*(lp as *const DRAWITEMSTRUCT);
             match d.CtlType {
                 ODT_STATIC => painting::roller(d),
+                ODT_COMBOBOX => painting::combo_item(d),
                 ODT_LISTBOX => painting::ledger_item(d),
                 _ => painting::button(d),
             }
@@ -832,17 +875,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            let id = Id::from_raw(GetDlgCtrlID(lp as HWND) as usize);
+            let ctrl = lp as HWND;
+            let id = Id::from_raw(GetDlgCtrlID(ctrl) as usize);
             SCENE.with_borrow(|s| {
                 if let Some(s) = s {
                     let bg = s.bg(id);
                     SetBkColor(dc, bg);
                     SetDCBrushColor(dc, bg);
+                    let muted_placeholder = matches!(id, Some(Window | ActualBackend | Kernel)) && {
+                        let mut buf = [0u16; 16];
+                        let n = GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
+                        let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                        t == "—" || t == "窗口未连接"
+                    };
                     SetTextColor(
                         dc,
                         if matches!(id, Some(Phase | Notice)) {
                             0x151818
-                        } else if id == Some(Empty) {
+                        } else if id == Some(Empty) || muted_placeholder {
                             s.colors.muted
                         } else {
                             s.colors.ink
@@ -856,12 +906,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_COMMAND => {
             let id = wp & 0xffff;
-            if wp >> 16 == BN_CLICKED as usize
+            let code = wp >> 16;
+            if code == BN_CLICKED as usize
                 && lp != 0
                 && GetDlgItem(h, id as i32) == lp as HWND
                 && IsWindowEnabled(lp as HWND) != 0
             {
                 PostMessageW(h, ACTION, id, lp);
+            } else if id == Backend as usize && matches!(code, 7 | 8) && lp != 0 {
+                // CBN_DROPDOWN (7) / CBN_CLOSEUP (8): flip chevron & active border immediately.
+                InvalidateRect(lp as HWND, null(), 0);
             }
             0
         }
@@ -895,23 +949,27 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                                 old.ratios,
                                 [0; 3],
                             );
-                            if next.scale != old.scale {
+                            // Avoid destroying/recreating 8 GDI fonts + WM_SETFONT x24 on
+                            // every single pixel during a live drag; snap exact on settle.
+                            if (next.scale - s.font_scale).abs() >= 0.08 {
                                 old_fonts = Some(std::mem::replace(
                                     &mut s.fonts,
                                     Fonts::new(next, s.log_size),
                                 ));
+                                s.font_scale = next.scale;
                             }
                             s.layout = next;
+                            s.fast_resize = true;
                             live = Some((old, next));
                         }
                     });
                     if let Some((old, next)) = live {
                         place_controls(h, next, Some(old), old_fonts.is_some());
-                        UpdateWindow(h);
+                        RedrawWindow(h, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+                        SetTimer(h, 2, 70, None);
                     }
                     drop(old_fonts);
                 }
-                PostMessageW(h, RESIZE, 0, 0);
             }
             0
         }
@@ -977,6 +1035,13 @@ fn system_motion() -> bool {
             && enabled != 0
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimateMode {
+    Idle,
+    Pulse,
+    Active,
+}
+
 struct Fade {
     overlay: HWND,
     start: Instant,
@@ -1012,6 +1077,7 @@ struct View {
     copied_until: Option<Instant>,
     fade: Option<Fade>,
     last_frame: Instant,
+    last_charge_paint: Instant,
     prefs_saved: bool,
     last_elapsed_sec: Option<Option<u64>>,
     last_caption_colors: Option<(u32, u32)>,
@@ -1057,6 +1123,7 @@ impl View {
             copied_until: None,
             fade: None,
             last_frame: now,
+            last_charge_paint: now,
             prefs_saved: false,
             last_elapsed_sec: None,
             last_caption_colors: None,
@@ -1083,7 +1150,11 @@ impl View {
                 ),
                 Backend => (
                     w!("COMBOBOX"),
-                    WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32,
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | CBS_DROPDOWNLIST as u32
+                        | CBS_OWNERDRAWFIXED as u32
+                        | CBS_HASSTRINGS as u32,
                     "",
                 ),
                 Ledger => (
@@ -1472,13 +1543,16 @@ impl View {
             let layout = Layout::new(r.right, r.bottom, dpi, top_px, ratios, stretch);
             let colors = Colors::new(self.dark);
             let old_fonts = if let Some(s) = slot {
-                let changed = s.layout.scale != layout.scale;
+                let changed = (s.font_scale - layout.scale).abs() > 1e-4;
                 s.layout = layout;
                 s.colors = colors;
                 s.log_size = self.log_size;
                 s.notice = notice;
                 s.motion = self.motion;
                 s.transition = self.transition;
+                if changed {
+                    s.font_scale = layout.scale;
+                }
                 let tone_cols = s.phase_tone.colors(colors);
                 s.phase_prev_colors = tone_cols;
                 s.phase_target_colors = tone_cols;
@@ -1530,6 +1604,8 @@ impl View {
                     phase_slide: Spring::snappy(1.0),
                     countdown_ratio: None,
                     log_items: std::collections::VecDeque::new(),
+                    fast_resize: false,
+                    font_scale: layout.scale,
                 });
                 None
             };
@@ -1622,7 +1698,8 @@ impl View {
         let old = SelectObject(dc, font as HGDIOBJ);
         let mut tm = TEXTMETRICW::default();
         if GetTextMetricsW(dc, &mut tm) != 0 {
-            let height = (tm.tmHeight + 1).clamp(1, 255);
+            let pad = if self.last_scale >= 1.45 { 2 } else { 1 };
+            let height = (tm.tmHeight + pad).clamp(1, 255);
             if SendMessageW(list, LB_GETITEMHEIGHT, 0, 0) != height as isize {
                 SendMessageW(list, LB_SETITEMHEIGHT, 0, height as isize);
             }
@@ -1634,8 +1711,19 @@ impl View {
         SelectObject(dc, old);
         ReleaseDC(list, dc);
         self.log_extent = extent;
-        let pad_x = (22.0 * self.last_scale.max(1.0)).round() as usize;
-        SendMessageW(list, LB_SETHORIZONTALEXTENT, extent as usize + pad_x, 0);
+        self.apply_log_extent(list);
+    }
+    unsafe fn apply_log_extent(&self, list: HWND) {
+        let mut lr = RECT::default();
+        GetClientRect(list, &mut lr);
+        let pad_x = (14.0 * self.last_scale.max(1.0)).round() as i32;
+        let needed = self.log_extent + pad_x;
+        let horizontal = if needed > (lr.right - lr.left) {
+            needed as usize
+        } else {
+            0
+        };
+        SendMessageW(list, LB_SETHORIZONTALEXTENT, horizontal, 0);
     }
     unsafe fn extend_log_metrics(&mut self, s: &Console, delta: usize) {
         if delta == 0 {
@@ -1656,8 +1744,7 @@ impl View {
         ReleaseDC(list, dc);
         if added_max > self.log_extent {
             self.log_extent = added_max;
-            let pad_x = (22.0 * self.last_scale.max(1.0)).round() as usize;
-            SendMessageW(list, LB_SETHORIZONTALEXTENT, added_max as usize + pad_x, 0);
+            self.apply_log_extent(list);
         }
     }
     unsafe fn zoom_log(&mut self, delta: i32, ui: &Console) {
@@ -1696,7 +1783,7 @@ impl View {
             self.enabled(LogLarger, false);
         }
     }
-    unsafe fn sync(&mut self, s: &Console) -> bool {
+    unsafe fn sync(&mut self, s: &Console) -> AnimateMode {
         let notice = !s.notice.is_empty();
         if !SCENE.with_borrow(|scene| scene.as_ref().is_some_and(|v| v.notice == notice)) {
             self.layout(s);
@@ -1792,11 +1879,12 @@ impl View {
                             next_ratios,
                             next_stretch,
                         );
-                        if next.scale != old.scale {
+                        if (next.scale - sc.font_scale).abs() > 1e-4 {
                             old_fonts = Some(std::mem::replace(
                                 &mut sc.fonts,
                                 Fonts::new(next, self.log_size),
                             ));
+                            sc.font_scale = next.scale;
                         }
                         sc.layout = next;
                         layout_pair = Some((old, next));
@@ -1874,8 +1962,9 @@ impl View {
                     scene.charging.snap(charging_target);
                 }
             }
-            let charge_active = !scene.charging.settled() || (scene.motion && s.is_charging());
-            if !scene.charging.settled() {
+            let charge_settling = !scene.charging.settled();
+            let charge_pulsing = scene.motion && s.is_charging() && !charge_settling;
+            if charge_settling {
                 if scene.motion {
                     scene.charging.step(dt);
                 } else {
@@ -1885,11 +1974,18 @@ impl View {
             charging_moving = scene.motion && (!scene.charging.settled() || s.is_charging());
 
             // Include the first tick past the deadline so the resting frame is painted.
+            // Throttle pure steady-state charging pulse to ~60 Hz so live play uses minimal CPU.
             if scene.motion && previous < entry_end {
                 dirty_entry_bars = Some(scene.layout.entry_bar_pixels());
                 dirty_diagram = Some(scene.layout.diagram_pixels());
-            } else if changed || charge_active || (scene.motion && previous < end) {
+            } else if changed || charge_settling || (scene.motion && previous < end) {
                 dirty_diagram = Some(scene.layout.diagram_pixels());
+            } else if charge_pulsing
+                && now.saturating_duration_since(self.last_charge_paint)
+                    >= Duration::from_millis(16)
+            {
+                dirty_diagram = Some(scene.layout.diagram_pixels());
+                self.last_charge_paint = now;
             }
 
             let d_target = if daemon_checked { 1.0 } else { 0.0 };
@@ -2256,8 +2352,7 @@ impl View {
                 sc.as_ref()
                     .is_some_and(|sc| sc.buttons.values().any(|b| b.active()))
             });
-        let animate = scene_moving
-            || charging_moving
+        let active_motion = scene_moving
             || daemon_moving
             || phase_moving
             || dividers_moving
@@ -2269,7 +2364,18 @@ impl View {
             || self.divider_springs.iter().any(Option::is_some)
             || self.ratio_springs.iter().any(Option::is_some)
             || self.fade.is_some();
-        let interval = if animate {
+        let charge_settling = SCENE.with_borrow(|sc| {
+            sc.as_ref()
+                .is_some_and(|sc| sc.motion && !sc.charging.settled())
+        });
+        let anim_mode = if active_motion || charge_settling {
+            AnimateMode::Active
+        } else if charging_moving {
+            AnimateMode::Pulse
+        } else {
+            AnimateMode::Idle
+        };
+        let interval = if anim_mode != AnimateMode::Idle {
             0
         } else if s.mode != Mode::Idle {
             80
@@ -2285,7 +2391,7 @@ impl View {
             }
             self.timer = interval;
         }
-        animate
+        anim_mode
     }
 }
 impl Drop for View {
@@ -2532,6 +2638,37 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     );
                     true
                 }
+                (true, WM_TIMER) if msg.wParam == 2 => {
+                    KillTimer(hwnd, 2);
+                    let mut need_font_snap = false;
+                    let mut scaled_to = None;
+                    let board = SCENE.with_borrow_mut(|slot| {
+                        let s = slot.as_mut()?;
+                        need_font_snap = (s.font_scale - s.layout.scale).abs() > 1e-4;
+                        if (v.last_scale - s.layout.scale).abs() > 1e-4 {
+                            scaled_to = Some(s.layout.scale);
+                        }
+                        let was_fast = s.fast_resize;
+                        s.fast_resize = false;
+                        was_fast.then(|| s.layout.diagram_pixels())
+                    });
+                    if need_font_snap {
+                        v.layout(&host.ui);
+                        RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    } else {
+                        if let Some(scale) = scaled_to {
+                            v.last_scale = scale;
+                            v.log_metrics(&host.ui);
+                        } else {
+                            v.apply_log_extent(v.child(Ledger));
+                        }
+                        if let Some(board) = board {
+                            InvalidateRect(hwnd, &board, 0);
+                            RedrawWindow(hwnd, &board, null_mut(), RDW_UPDATENOW);
+                        }
+                    }
+                    false
+                }
                 (true, WM_TIMER) => {
                     if last_poll.elapsed() >= Duration::from_millis(80) {
                         host.poll();
@@ -2548,12 +2685,18 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
-        let frame = frame_interval(hwnd);
+        let active_frame = frame_interval(hwnd);
+        let pulse_frame = Duration::from_millis(20);
         let mut hires = HiResTimer(false);
-        let mut next_frame = Instant::now() + frame;
+        let mut next_frame = Instant::now() + active_frame;
         loop {
-            hires.set(animating);
-            if animating {
+            hires.set(animating == AnimateMode::Active);
+            if animating != AnimateMode::Idle {
+                let frame = if animating == AnimateMode::Active {
+                    active_frame
+                } else {
+                    pulse_frame
+                };
                 let mut quit = false;
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_QUIT {
@@ -2613,7 +2756,12 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     {
                         last_poll = Instant::now();
                     }
-                    if animating {
+                    if animating != AnimateMode::Idle {
+                        let frame = if animating == AnimateMode::Active {
+                            active_frame
+                        } else {
+                            pulse_frame
+                        };
                         next_frame = Instant::now() + frame;
                     }
                 }

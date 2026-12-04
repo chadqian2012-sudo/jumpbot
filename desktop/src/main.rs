@@ -170,7 +170,7 @@ impl Host {
                 self.ui.started(selftest);
                 if !selftest {
                     self.ui.log(format!(
-                        "已启动。请求后端：{}；窗口重开后{}。",
+                        "已启动 · 后端：{} · 窗口重开后{}",
                         BACKENDS[index].0,
                         if daemon { "继续" } else { "结束本轮" }
                     ));
