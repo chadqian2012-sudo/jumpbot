@@ -1239,13 +1239,19 @@ struct PoolState {
     panic: Option<Box<dyn Any + Send>>,
 }
 
-struct PoolShared {
-    /// Written solely under `WorkPool::dispatch_lock` while `remaining == 0`, published via
-    /// `ready_gen` (`SeqCst`), and read by workers strictly before `remaining.fetch_sub(1, SeqCst)`.
-    dispatch: UnsafeCell<Option<Dispatch>>,
+#[repr(align(64))]
+struct WorkerSlot {
     ready_gen: AtomicU64,
+    sleeping: AtomicBool,
+    dispatch: UnsafeCell<Option<Dispatch>>,
+}
+
+struct PoolShared {
+    /// Each slot is written solely under `WorkPool::dispatch_lock` while the worker is idle
+    /// (`remaining == 0`), published via `slot.ready_gen` (`SeqCst`), and read strictly before
+    /// `remaining.fetch_sub(1, SeqCst)`.
+    slots: Vec<WorkerSlot>,
     remaining: AtomicUsize,
-    sleeping: AtomicUsize,
     main_waiting: AtomicBool,
     has_panic: AtomicBool,
     shutdown_flag: AtomicBool,
@@ -1254,8 +1260,8 @@ struct PoolShared {
     cvar_done: Condvar,
 }
 
-// SAFETY: `dispatch` follows strict single-writer / multi-reader phase separation enforced by
-// `dispatch_lock` and the `ready_gen` -> `remaining` happens-before barrier.
+// SAFETY: Each `WorkerSlot::dispatch` follows strict single-writer / single-reader phase
+// separation enforced by `dispatch_lock` and the `ready_gen` -> `remaining` happens-before barrier.
 unsafe impl Sync for PoolShared {}
 
 /// Persistent lock-free-fast-path thread pool shared by `Screen`, `Masks`, and `Skin`
@@ -1268,11 +1274,16 @@ pub(crate) struct WorkPool {
 
 impl WorkPool {
     pub(crate) fn new(n_workers: usize) -> Self {
+        let slots = (0..n_workers)
+            .map(|_| WorkerSlot {
+                ready_gen: AtomicU64::new(0),
+                sleeping: AtomicBool::new(false),
+                dispatch: UnsafeCell::new(None),
+            })
+            .collect();
         let shared = Arc::new(PoolShared {
-            dispatch: UnsafeCell::new(None),
-            ready_gen: AtomicU64::new(0),
+            slots,
             remaining: AtomicUsize::new(0),
-            sleeping: AtomicUsize::new(0),
             main_waiting: AtomicBool::new(false),
             has_panic: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
@@ -1287,15 +1298,16 @@ impl WorkPool {
         for worker_idx in 0..n_workers {
             let shared = Arc::clone(&shared);
             let worker = thread::Builder::new().spawn(move || {
+                let slot = &shared.slots[worker_idx];
                 let mut seen_gen = 0u64;
                 loop {
-                    // Brief spin bridges back-to-back phases without mutex locks or kernel wakeups,
-                    // while keeping idle CPU at 0%.
-                    let mut gen = shared.ready_gen.load(Ordering::Acquire);
+                    // Brief spin (~80 us) bridges back-to-back phases (including button -> detect)
+                    // without mutex locks or kernel wakeups, while keeping idle CPU at 0%.
+                    let mut gen = slot.ready_gen.load(Ordering::Acquire);
                     if gen == seen_gen && !shared.shutdown_flag.load(Ordering::Acquire) {
-                        for _ in 0..4000 {
+                        for _ in 0..2000 {
                             std::hint::spin_loop();
-                            gen = shared.ready_gen.load(Ordering::Acquire);
+                            gen = slot.ready_gen.load(Ordering::Acquire);
                             if gen != seen_gen || shared.shutdown_flag.load(Ordering::Acquire) {
                                 break;
                             }
@@ -1306,9 +1318,9 @@ impl WorkPool {
                             return;
                         }
                         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                        shared.sleeping.fetch_add(1, Ordering::SeqCst);
+                        slot.sleeping.store(true, Ordering::SeqCst);
                         while !st.shutdown {
-                            gen = shared.ready_gen.load(Ordering::SeqCst);
+                            gen = slot.ready_gen.load(Ordering::SeqCst);
                             if gen != seen_gen {
                                 break;
                             }
@@ -1317,7 +1329,7 @@ impl WorkPool {
                                 .wait(st)
                                 .unwrap_or_else(|e| e.into_inner());
                         }
-                        shared.sleeping.fetch_sub(1, Ordering::SeqCst);
+                        slot.sleeping.store(false, Ordering::SeqCst);
                         if st.shutdown {
                             return;
                         }
@@ -1325,9 +1337,9 @@ impl WorkPool {
                         return;
                     }
                     seen_gen = gen;
-                    // SAFETY: `ready_gen` Acquire/SeqCst synchronizes-with writer's SeqCst publish;
-                    // writer will not mutate `dispatch` until every worker decrements `remaining`.
-                    let dispatch = unsafe { *shared.dispatch.get() };
+                    // SAFETY: `slot.ready_gen` Acquire/SeqCst synchronizes-with writer's SeqCst store;
+                    // writer will not mutate this slot until `remaining` reaches 0 below.
+                    let dispatch = unsafe { *slot.dispatch.get() };
                     if let Some(d) = dispatch {
                         let idx = worker_idx + 1;
                         if idx < d.count {
@@ -1412,27 +1424,34 @@ impl WorkPool {
             let item = unsafe { &mut *(items as *mut T).add(idx) };
             (env.f)(env.base + idx, item);
         }
-        let n_workers = self.workers.len();
-        // SAFETY: `dispatch_lock` serializes callers and previous batch completed with `remaining == 0`.
-        unsafe {
-            *self.shared.dispatch.get() = Some(Dispatch {
-                func: (&env as *const Env<'_, F>) as *const (),
-                items: items.as_mut_ptr() as *mut u8,
-                count: items.len(),
-                call: invoke::<T, F>,
-            });
-        }
+        let active_workers = items.len() - 1;
+        let dispatch = Dispatch {
+            func: (&env as *const Env<'_, F>) as *const (),
+            items: items.as_mut_ptr() as *mut u8,
+            count: items.len(),
+            call: invoke::<T, F>,
+        };
         self.shared.has_panic.store(false, Ordering::Relaxed);
-        self.shared.remaining.store(n_workers, Ordering::Relaxed);
-        let next_gen = self.shared.ready_gen.load(Ordering::Relaxed).wrapping_add(1);
-        self.shared.ready_gen.store(next_gen, Ordering::SeqCst);
-        if self.shared.sleeping.load(Ordering::SeqCst) > 0 {
+        self.shared.remaining.store(active_workers, Ordering::Relaxed);
+        let mut any_sleeping = false;
+        for slot in &self.shared.slots[..active_workers] {
+            // SAFETY: `dispatch_lock` serializes callers and previous batch completed with `remaining == 0`.
+            unsafe {
+                *slot.dispatch.get() = Some(dispatch);
+            }
+            let next_gen = slot.ready_gen.load(Ordering::Relaxed).wrapping_add(1);
+            slot.ready_gen.store(next_gen, Ordering::SeqCst);
+            if slot.sleeping.load(Ordering::SeqCst) {
+                any_sleeping = true;
+            }
+        }
+        if any_sleeping {
             let _st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cvar_work.notify_all();
         }
         let main_res = catch_unwind(AssertUnwindSafe(|| f(base, &mut items[0])));
         if self.shared.remaining.load(Ordering::Acquire) > 0 {
-            for _ in 0..4000 {
+            for _ in 0..64 {
                 std::hint::spin_loop();
                 if self.shared.remaining.load(Ordering::Acquire) == 0 {
                     break;
@@ -1451,9 +1470,11 @@ impl WorkPool {
                 self.shared.main_waiting.store(false, Ordering::Relaxed);
             }
         }
-        // SAFETY: `remaining == 0` (Acquire/SeqCst) guarantees all workers finished reading `dispatch`.
-        unsafe {
-            *self.shared.dispatch.get() = None;
+        // SAFETY: `remaining == 0` (Acquire/SeqCst) guarantees all active workers finished reading `dispatch`.
+        for slot in &self.shared.slots[..active_workers] {
+            unsafe {
+                *slot.dispatch.get() = None;
+            }
         }
         let worker_panic = if self.shared.has_panic.load(Ordering::Acquire) {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
