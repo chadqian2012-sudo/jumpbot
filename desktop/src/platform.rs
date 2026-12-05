@@ -343,18 +343,46 @@ impl Window {
     /// Screen reads visible desktop pixels. PrintWindow requests client pixels
     /// from the target itself and can be used when the desktop is occluded.
     pub fn capture(&self, mode: CaptureMode) -> Result<Option<Frame>> {
-        self.capture_with(mode, |w, h, clear, draw| {
-            ReusableSurface::new(w, h)?.capture(clear, draw)
-        })
+        let mut frame = Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        };
+        let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
+            ReusableSurface::new(w, h)?.capture_into(clear, draw, out)
+        })?;
+        Ok(ok.then_some(frame))
     }
 
+    #[cfg(test)]
     fn capture_with<F>(&self, mode: CaptureMode, mut render: F) -> Result<Option<Frame>>
     where
         F: FnMut(i32, i32, bool, &mut dyn FnMut(HDC) -> Result<()>) -> Result<Frame>,
     {
+        let mut frame = Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        };
+        let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
+            *out = render(w, h, clear, draw)?;
+            Ok(())
+        })?;
+        Ok(ok.then_some(frame))
+    }
+
+    fn capture_into_with<F>(
+        &self,
+        mode: CaptureMode,
+        out: &mut Frame,
+        mut render: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(i32, i32, bool, &mut dyn FnMut(HDC) -> Result<()>, &mut Frame) -> Result<()>,
+    {
         let _dpi = PhysicalPixels::enter()?;
         if !self.still_current()? {
-            return Ok(None);
+            return Ok(false);
         }
         if mode == CaptureMode::Screen {
             self.check_screen()?;
@@ -362,15 +390,15 @@ impl Window {
         let width = self.width() as i32;
         let height = self.height() as i32;
         let mut capture = |clear, draw: &mut dyn FnMut(HDC) -> Result<()>| {
-            let frame = render(width, height, clear, draw)?;
-            if frame.is_solid_color()
+            render(width, height, clear, draw, out)?;
+            if out.is_solid_color()
                 && (mode != CaptureMode::Screen || self.overlap(self.client_rect).is_none())
             {
                 return Err("截图只有单一颜色，等待窗口显示内容".into());
             }
-            Ok(frame)
+            Ok(())
         };
-        let frame = match mode {
+        let result = match mode {
             CaptureMode::Screen => capture(false, &mut |dc| unsafe {
                 let screen = GetDC(null_mut());
                 if screen.is_null() {
@@ -410,12 +438,12 @@ impl Window {
             }
         };
         if !self.still_current()? {
-            return Ok(None);
+            return Ok(false);
         }
         if mode == CaptureMode::Screen {
             self.check_screen()?;
         }
-        frame.map(Some)
+        result.map(|()| true)
     }
 
     /// Only jump holds can move to another point. The caller admits each press separately.
@@ -736,7 +764,12 @@ impl ReusableSurface {
         }
     }
 
-    fn capture(&self, clear: bool, draw: impl FnOnce(HDC) -> Result<()>) -> Result<Frame> {
+    fn capture_into(
+        &self,
+        clear: bool,
+        draw: impl FnOnce(HDC) -> Result<()>,
+        out: &mut Frame,
+    ) -> Result<()> {
         unsafe {
             if clear {
                 std::ptr::write_bytes(self.bits, 0, self.bytes);
@@ -748,21 +781,29 @@ impl ReusableSurface {
             let w = self.width as usize;
             let h = self.height as usize;
             let raw = std::slice::from_raw_parts(self.bits, self.bytes);
-            let bgr = if self.stride == self.row {
-                raw.to_vec()
+            out.width = w;
+            out.height = h;
+            out.bgr.clear();
+            if self.stride == self.row {
+                out.bgr.extend_from_slice(raw);
             } else {
-                let mut bgr = Vec::with_capacity(self.row * h);
+                out.bgr.reserve(self.row * h);
                 for line in raw.chunks_exact(self.stride) {
-                    bgr.extend_from_slice(&line[..self.row]);
+                    out.bgr.extend_from_slice(&line[..self.row]);
                 }
-                bgr
-            };
-            Ok(Frame {
-                width: w,
-                height: h,
-                bgr,
-            })
+            }
+            Ok(())
         }
+    }
+
+    fn capture(&self, clear: bool, draw: impl FnOnce(HDC) -> Result<()>) -> Result<Frame> {
+        let mut frame = Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        };
+        self.capture_into(clear, draw, &mut frame)?;
+        Ok(frame)
     }
 }
 
@@ -834,13 +875,14 @@ impl Capturer {
         }
     }
 
-    fn draw(
+    fn draw_into(
         &mut self,
         width: i32,
         height: i32,
         clear: bool,
         draw: impl FnOnce(HDC) -> Result<()>,
-    ) -> Result<Frame> {
+        out: &mut Frame,
+    ) -> Result<()> {
         let reuse = self
             .surface
             .as_ref()
@@ -849,11 +891,45 @@ impl Capturer {
             self.surface = None;
             self.surface = Some(ReusableSurface::new(width, height)?);
         }
-        self.surface.as_ref().unwrap().capture(clear, draw)
+        self.surface.as_ref().unwrap().capture_into(clear, draw, out)
+    }
+
+    #[cfg(test)]
+    fn draw(
+        &mut self,
+        width: i32,
+        height: i32,
+        clear: bool,
+        draw: impl FnOnce(HDC) -> Result<()>,
+    ) -> Result<Frame> {
+        let mut frame = Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        };
+        self.draw_into(width, height, clear, draw, &mut frame)?;
+        Ok(frame)
+    }
+
+    pub(crate) fn capture_into(
+        &mut self,
+        window: &Window,
+        mode: CaptureMode,
+        out: &mut Frame,
+    ) -> Result<bool> {
+        window.capture_into_with(mode, out, |w, h, clear, draw, dst| {
+            self.draw_into(w, h, clear, draw, dst)
+        })
     }
 
     pub(crate) fn capture(&mut self, window: &Window, mode: CaptureMode) -> Result<Option<Frame>> {
-        window.capture_with(mode, |w, h, clear, draw| self.draw(w, h, clear, draw))
+        let mut frame = Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        };
+        let ok = self.capture_into(window, mode, &mut frame)?;
+        Ok(ok.then_some(frame))
     }
 }
 

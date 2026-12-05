@@ -481,6 +481,12 @@ impl Masks {
         ))
     }
 
+    pub(crate) fn set_shared_pool(&mut self, pool: Option<Arc<crate::screen::WorkPool>>) {
+        if self.pool.is_none() {
+            self.pool = pool;
+        }
+    }
+
     pub(crate) fn is_cpu_only_path(&self) -> bool {
         #[cfg(any(feature = "cuda", feature = "opencl"))]
         {

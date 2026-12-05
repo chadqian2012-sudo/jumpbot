@@ -92,6 +92,36 @@ unsafe fn pack_pixels_avx2(pixels: &[u8], width: usize, bits: &mut Vec<u64>) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_le_threshold_avx2(pixels: &[u8], width: usize, thresh: u8, bits: &mut Vec<u64>) {
+    use std::arch::x86_64::*;
+    let vt256 = _mm256_set1_epi8(thresh as i8);
+    let vt128 = _mm_set1_epi8(thresh as i8);
+    for row in pixels.chunks_exact(width) {
+        for word in row.chunks(64) {
+            let mut value = 0u64;
+            let mut start = 0usize;
+            for lane in word.as_chunks::<32>().0 {
+                let v = _mm256_loadu_si256(lane.as_ptr().cast());
+                let le = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v, vt256), v)) as u32;
+                value |= u64::from(le) << start;
+                start += 32;
+            }
+            for lane in word[start..].as_chunks::<16>().0 {
+                let v = _mm_loadu_si128(lane.as_ptr().cast());
+                let le = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(v, vt128), v)) as u16;
+                value |= u64::from(le) << start;
+                start += 16;
+            }
+            for (i, &p) in word[start..].iter().enumerate() {
+                value |= u64::from(p <= thresh) << (start + i);
+            }
+            bits.push(value);
+        }
+    }
+}
+
 impl Mask {
     pub(crate) fn zeros(width: usize, height: usize) -> Self {
         let stride = width.div_ceil(64);
@@ -120,6 +150,58 @@ impl Mask {
     #[inline]
     pub(crate) fn row_words_mut(&mut self, y: usize) -> &mut [u64] {
         &mut self.bits[y * self.stride..(y + 1) * self.stride]
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, x: usize, y: usize) -> bool {
+        (self.bits[y * self.stride + (x >> 6)] >> (x & 63)) & 1 != 0
+    }
+
+    pub(crate) fn from_le_threshold_into(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        thresh: u8,
+        buf: &mut Vec<u64>,
+    ) -> Self {
+        let stride = width.div_ceil(64);
+        let mut bits = std::mem::take(buf);
+        bits.clear();
+        bits.reserve(stride * height);
+        if width == 0 || height == 0 {
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            unsafe { pack_le_threshold_avx2(pixels, width, thresh, &mut bits) };
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
+        for row in pixels.chunks_exact(width) {
+            for word in row.chunks(64) {
+                let mut value = 0u64;
+                for (i, &p) in word.iter().enumerate() {
+                    value |= u64::from(p <= thresh) << i;
+                }
+                bits.push(value);
+            }
+        }
+        Self {
+            width,
+            height,
+            stride,
+            bits,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {

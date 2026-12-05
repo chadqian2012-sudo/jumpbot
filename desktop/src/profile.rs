@@ -52,6 +52,10 @@ pub fn run() -> Result<()> {
     let mut masks = Masks::new(&cfg, &opt.backend);
     let mut cpu = Masks::new(&cfg, "cpu");
     let mut vision = Vision::new(&cfg, &opt.backend)?;
+    let pool = vision.shared_pool();
+    screen.set_shared_pool(pool.clone());
+    masks.set_shared_pool(pool.clone());
+    cpu.set_shared_pool(pool);
     for pattern in opt.image {
         let paths: Vec<_> = if std::path::Path::new(&pattern).is_file() {
             vec![PathBuf::from(&pattern)]

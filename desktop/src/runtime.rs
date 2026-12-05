@@ -55,6 +55,7 @@ pub fn run() -> Result<()> {
     }
     let screen = Screen::new(&root.join("templates"), &cfg)?;
     let mut vision = Vision::new(&cfg, cfg.s("masks_backend"))?;
+    screen.set_shared_pool(vision.shared_pool());
     if o.selftest {
         return selftest(&cfg, &mut vision);
     }

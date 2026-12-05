@@ -1196,6 +1196,10 @@ impl Vision {
         self.masks.backend()
     }
 
+    pub(crate) fn shared_pool(&mut self) -> Option<std::sync::Arc<crate::screen::WorkPool>> {
+        self.masks.shared_pool()
+    }
+
     pub fn reset_prior(&mut self) {
         self.prior = None;
     }

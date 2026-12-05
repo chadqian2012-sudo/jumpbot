@@ -67,6 +67,9 @@ struct Game<'a> {
     screen: &'a Screen,
     vision: &'a mut Vision,
     capturer: crate::platform::Capturer,
+    raw_scratch: Frame,
+    clean_scratch: Frame,
+    settle_scratch: Frame,
     mode: CaptureMode,
     frame_period: Duration,
     round_start: Option<Duration>,
@@ -174,11 +177,26 @@ impl Game<'_> {
             self.ctl.sleep(g, poll);
         }
     }
-    fn recognition_frame(&mut self, w: &Window) -> Result<Option<(Frame, CaptureRows)>> {
-        self.capturer
-            .capture(w, self.mode)?
-            .map(|raw| raw.mapped_for_recognition(self.c))
-            .transpose()
+    fn recycle_frame(&mut self, frame: Frame) {
+        if frame.bgr.capacity() > self.settle_scratch.bgr.capacity() {
+            self.settle_scratch = frame;
+        }
+    }
+    fn recognition_frame_into(
+        &mut self,
+        w: &Window,
+        out: &mut Frame,
+    ) -> Result<Option<CaptureRows>> {
+        if !self.capturer.capture_into(w, self.mode, &mut self.raw_scratch)? {
+            return Ok(None);
+        }
+        let (resized, rows) =
+            self.raw_scratch
+                .resized_for_recognition_into(self.c, &mut self.clean_scratch, out)?;
+        if !resized {
+            std::mem::swap(out, &mut self.raw_scratch);
+        }
+        Ok(Some(rows))
     }
     // Only consult the window's own pixels after repeated failed screen reads.
     // They can explain a missing pawn, but must never supply a jump target.
@@ -293,10 +311,24 @@ impl Game<'_> {
                 .min(until.saturating_duration_since(start));
         }
         let mut last_score = None;
+        let mut frame = std::mem::replace(
+            &mut self.settle_scratch,
+            Frame {
+                width: 0,
+                height: 0,
+                bgr: Vec::new(),
+            },
+        );
+        let mut has_frame = false;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
             if self.ctl.state().stopped {
                 outcome.result = "stopped";
+                if has_frame {
+                    outcome.frame = Some(frame);
+                } else {
+                    self.recycle_frame(frame);
+                }
                 return Ok(Some(outcome));
             }
             if self.ctl.generation() != g {
@@ -304,12 +336,23 @@ impl Game<'_> {
                     self.report("pausing", json!({}))
                 }
                 if reference_deadline.is_some() || retry || !w.is_foreground() {
+                    if has_frame {
+                        outcome.frame = Some(frame);
+                    } else {
+                        self.recycle_frame(frame);
+                    }
                     return Ok(Some(outcome));
                 }
             }
-            let (frame, rows) = match self.recognition_frame(w) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => return Ok(None),
+            let rows = match self.recognition_frame_into(w, &mut frame) {
+                Ok(Some(rows)) => {
+                    has_frame = true;
+                    rows
+                }
+                Ok(None) => {
+                    self.recycle_frame(frame);
+                    return Ok(None);
+                }
                 Err(reason) => {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
                     outcome.error = Some(reason);
@@ -375,7 +418,6 @@ impl Game<'_> {
                 outcome.settled = supported && outcome.result == "landed";
                 outcome.score_ms += t.elapsed().as_secs_f64() * 1000.;
             }
-            outcome.frame = Some(frame);
             if outcome.result != "unknown" {
                 break;
             }
@@ -390,8 +432,18 @@ impl Game<'_> {
                     .min(deadline.saturating_sub(start.elapsed())),
             );
         }
+        if has_frame {
+            outcome.frame = Some(frame);
+        } else {
+            self.recycle_frame(frame);
+        }
         let t = Instant::now();
         if outcome.result == "landed" && previous.is_some() {
+            let mut reread = Frame {
+                width: 0,
+                height: 0,
+                bgr: Vec::new(),
+            };
             for delay in [self.c.f("score_reread_first_ms"), 250., 250.] {
                 if outcome.score.is_some() && outcome.score != previous {
                     break;
@@ -404,12 +456,12 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                let (f, rows) = match self.recognition_frame(w) {
-                    Ok(Some(f)) => f,
+                let rows = match self.recognition_frame_into(w, &mut reread) {
+                    Ok(Some(rows)) => rows,
                     _ => break,
                 };
                 match self.landing_readout(
-                    &f,
+                    &reread,
                     rows.outline_cleaned(),
                     scores.last_known_score,
                     None,
@@ -418,7 +470,9 @@ impl Game<'_> {
                         outcome.result = "dead";
                         outcome.settled = false;
                         outcome.score = None;
-                        outcome.frame = Some(f);
+                        if let Some(old) = outcome.frame.replace(reread) {
+                            self.recycle_frame(old);
+                        }
                         outcome.detect = None;
                         break;
                     }
@@ -815,6 +869,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
     let limit = cfg.0["max_jumps"].as_u64().unwrap();
+    let mut f = Frame {
+        width: 0,
+        height: 0,
+        bgr: Vec::new(),
+    };
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
@@ -867,8 +926,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             eprintln!("已有 90 秒未完成一跳，请检查窗口");
             warned = true;
         }
-        let (f, rows) = match game.recognition_frame(&w) {
-            Ok(Some(frame)) => frame,
+        let rows = match game.recognition_frame_into(&w, &mut f) {
+            Ok(Some(rows)) => rows,
             Ok(None) => continue,
             Err(reason) => {
                 missing_under_overlay = None;
@@ -1362,6 +1421,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         {
             previous_aim = settled_aim_seed(game.vision, &mut landed)?;
         }
+        if let Some(used) = landed.frame.take() {
+            game.recycle_frame(used);
+        }
         window = Some((w, g));
     };
     if o.calibrate {
@@ -1392,6 +1454,21 @@ pub(crate) fn run(
         screen,
         vision,
         capturer: Default::default(),
+        raw_scratch: Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        },
+        clean_scratch: Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        },
+        settle_scratch: Frame {
+            width: 0,
+            height: 0,
+            bgr: Vec::new(),
+        },
         mode,
         frame_period: refresh_period(),
         round_start: None,
