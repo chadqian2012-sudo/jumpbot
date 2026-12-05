@@ -1301,11 +1301,11 @@ impl WorkPool {
                 let slot = &shared.slots[worker_idx];
                 let mut seen_gen = 0u64;
                 loop {
-                    // Brief spin (~80 us) bridges back-to-back phases (including button -> detect)
-                    // without mutex locks or kernel wakeups, while keeping idle CPU at 0%.
+                    // Short spin (~5 us) bridges immediate phase transitions without triggering
+                    // hybrid-CPU low-IPC E-core demotion, while keeping idle CPU at 0%.
                     let mut gen = slot.ready_gen.load(Ordering::Acquire);
                     if gen == seen_gen && !shared.shutdown_flag.load(Ordering::Acquire) {
-                        for _ in 0..2000 {
+                        for _ in 0..128 {
                             std::hint::spin_loop();
                             gen = slot.ready_gen.load(Ordering::Acquire);
                             if gen != seen_gen || shared.shutdown_flag.load(Ordering::Acquire) {
@@ -1451,7 +1451,7 @@ impl WorkPool {
         }
         let main_res = catch_unwind(AssertUnwindSafe(|| f(base, &mut items[0])));
         if self.shared.remaining.load(Ordering::Acquire) > 0 {
-            for _ in 0..64 {
+            for _ in 0..32 {
                 std::hint::spin_loop();
                 if self.shared.remaining.load(Ordering::Acquire) == 0 {
                     break;

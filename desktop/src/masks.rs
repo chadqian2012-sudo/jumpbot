@@ -1,7 +1,10 @@
 use crate::{Config, Frame};
 use std::{
     mem::MaybeUninit,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
 };
 #[cfg(any(feature = "cuda", feature = "opencl"))]
 use std::{
@@ -284,48 +287,53 @@ fn cpu_with_pool_into(
             scalar_row_uninit(row, color, base, table, piece, block);
         }
     } else {
-        struct Band<'a> {
-            y0: usize,
-            y1: usize,
-            piece: &'a mut [MaybeUninit<u8>],
-            block: &'a mut [MaybeUninit<u8>],
-        }
-        let mut bands = Vec::with_capacity(n_threads);
-        let mut rem_piece = &mut piece_buf[head..tail_start];
-        let mut rem_block = &mut block_buf[head..tail_start];
-        for b in 0..n_threads {
-            let y0 = rows[0] + b * active_rows / n_threads;
-            let y1 = rows[0] + (b + 1) * active_rows / n_threads;
-            let span = (y1 - y0) * w;
-            let (piece, rest_p) = rem_piece.split_at_mut(span);
-            rem_piece = rest_p;
-            let (block, rest_b) = rem_block.split_at_mut(span);
-            rem_block = rest_b;
-            bands.push(Band {
-                y0,
-                y1,
-                piece,
-                block,
-            });
-        }
+        const STRIP: usize = 32;
+        let n_strips = active_rows.div_ceil(STRIP);
+        let run_threads = n_threads.min(n_strips).max(1);
+        #[derive(Clone, Copy)]
+        struct SendMutPtr(*mut MaybeUninit<u8>);
+        // SAFETY: Each dynamically claimed strip `s` owns a strictly disjoint row range
+        // `[s * STRIP .. min((s + 1) * STRIP, active_rows))`, and `for_each_mut` joins before return.
+        unsafe impl Send for SendMutPtr {}
+        unsafe impl Sync for SendMutPtr {}
+        let piece_ptr = SendMutPtr(piece_buf.as_mut_ptr());
+        let block_ptr = SendMutPtr(block_buf.as_mut_ptr());
+        let next_strip = AtomicUsize::new(0);
         let bgr = &frame.bgr;
-        pool.unwrap().for_each_mut(&mut bands, |_, band| {
-            for (ly, y) in (band.y0..band.y1).enumerate() {
-                let src_y = y.clamp(min_src_y, max_src_y);
-                let row = &bgr[3 * w * src_y..3 * w * (src_y + 1)];
-                let color = &bg[3 * y..3 * y + 3];
-                let base = hsv(color, table);
-                let piece = &mut band.piece[w * ly..w * (ly + 1)];
-                let block = &mut band.block[w * ly..w * (ly + 1)];
-                #[cfg(target_arch = "x86_64")]
-                if simd {
-                    // SAFETY: simd is only enabled after AVX2 runtime detection; row/mask lengths match `w`.
-                    unsafe {
-                        avx2::row(row, color, base, table, piece, block);
-                    }
-                    continue;
+        let mut slots = [(); 8];
+        let worker_slots = &mut slots[..run_threads.min(8)];
+        pool.unwrap().for_each_mut(worker_slots, |_, _| {
+            let p_base = piece_ptr;
+            let b_base = block_ptr;
+            loop {
+                let s = next_strip.fetch_add(1, Ordering::Relaxed);
+                if s >= n_strips {
+                    break;
                 }
-                scalar_row_uninit(row, color, base, table, piece, block);
+                let y0 = rows[0] + s * STRIP;
+                let y1 = (y0 + STRIP).min(rows[1]);
+                for y in y0..y1 {
+                    let src_y = y.clamp(min_src_y, max_src_y);
+                    let row = &bgr[3 * w * src_y..3 * w * (src_y + 1)];
+                    let color = &bg[3 * y..3 * y + 3];
+                    let base = hsv(color, table);
+                    // SAFETY: `y` lies in `rows[0]..rows[1] <= h` and is uniquely owned by this strip.
+                    let (piece, block) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(p_base.0.add(w * y), w),
+                            std::slice::from_raw_parts_mut(b_base.0.add(w * y), w),
+                        )
+                    };
+                    #[cfg(target_arch = "x86_64")]
+                    if simd {
+                        // SAFETY: simd is only enabled after AVX2 runtime detection; row/mask lengths match `w`.
+                        unsafe {
+                            avx2::row(row, color, base, table, piece, block);
+                        }
+                        continue;
+                    }
+                    scalar_row_uninit(row, color, base, table, piece, block);
+                }
             }
         });
     }
