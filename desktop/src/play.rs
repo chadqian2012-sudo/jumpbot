@@ -311,24 +311,10 @@ impl Game<'_> {
                 .min(until.saturating_duration_since(start));
         }
         let mut last_score = None;
-        let mut frame = std::mem::replace(
-            &mut self.settle_scratch,
-            Frame {
-                width: 0,
-                height: 0,
-                bgr: Vec::new(),
-            },
-        );
-        let mut has_frame = false;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
             if self.ctl.state().stopped {
                 outcome.result = "stopped";
-                if has_frame {
-                    outcome.frame = Some(frame);
-                } else {
-                    self.recycle_frame(frame);
-                }
                 return Ok(Some(outcome));
             }
             if self.ctl.generation() != g {
@@ -336,25 +322,23 @@ impl Game<'_> {
                     self.report("pausing", json!({}))
                 }
                 if reference_deadline.is_some() || retry || !w.is_foreground() {
-                    if has_frame {
-                        outcome.frame = Some(frame);
-                    } else {
-                        self.recycle_frame(frame);
-                    }
                     return Ok(Some(outcome));
                 }
             }
+            let mut frame = outcome
+                .frame
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut self.settle_scratch));
+            outcome.detect = None;
             let rows = match self.recognition_frame_into(w, &mut frame) {
-                Ok(Some(rows)) => {
-                    has_frame = true;
-                    rows
-                }
+                Ok(Some(rows)) => rows,
                 Ok(None) => {
                     self.recycle_frame(frame);
                     return Ok(None);
                 }
                 Err(reason) => {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
+                    self.recycle_frame(frame);
                     outcome.error = Some(reason);
                     has_prev = false;
                     anchor = None;
@@ -368,6 +352,7 @@ impl Game<'_> {
                 }
             };
             outcome.error = None;
+            let frame = outcome.frame.insert(frame);
             frame.motion_sample_into(self.c, &mut curr_sample)?;
             let mean_diff = |a: &[u8], b: &[u8]| {
                 a.iter()
@@ -385,15 +370,14 @@ impl Game<'_> {
             };
             std::mem::swap(&mut prev_sample, &mut curr_sample);
             has_prev = true;
-            outcome.detect = None;
             if departed && diff < self.c.f("settle_diff_threshold") {
                 let d = self
                     .vision
-                    .detect_piece_only_with_outline_cleaned(&frame, rows.outline_cleaned())?;
+                    .detect_piece_only_with_outline_cleaned(frame, rows.outline_cleaned())?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
                 let tol = self.c.f("settle_anchor_tol_px");
                 let close = p.zip(anchor).is_some_and(|(a, b)| points_close(a, b, tol));
-                stable = if close && landing::foot(&frame, &d) {
+                stable = if close && landing::foot(frame, &d) {
                     stable + 1
                 } else {
                     0
@@ -408,7 +392,7 @@ impl Game<'_> {
             if supported || retry {
                 let t = Instant::now();
                 let reading = self.landing_readout(
-                    &frame,
+                    frame,
                     rows.outline_cleaned(),
                     scores.last_known_score,
                     outcome.detect.as_mut(),
@@ -432,18 +416,9 @@ impl Game<'_> {
                     .min(deadline.saturating_sub(start.elapsed())),
             );
         }
-        if has_frame {
-            outcome.frame = Some(frame);
-        } else {
-            self.recycle_frame(frame);
-        }
         let t = Instant::now();
         if outcome.result == "landed" && previous.is_some() {
-            let mut reread = Frame {
-                width: 0,
-                height: 0,
-                bgr: Vec::new(),
-            };
+            let mut reread = Frame::default();
             for delay in [self.c.f("score_reread_first_ms"), 250., 250.] {
                 if outcome.score.is_some() && outcome.score != previous {
                     break;
@@ -869,11 +844,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
     let limit = cfg.0["max_jumps"].as_u64().unwrap();
-    let mut f = Frame {
-        width: 0,
-        height: 0,
-        bgr: Vec::new(),
-    };
+    let mut f = Frame::default();
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
@@ -1140,13 +1111,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if d.piece.is_none() && cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
             }
-            let Some((hold, used)) = blind
-                .as_mut()
-                .filter(|(_, n)| *n < cfg.i("blind_jump_limit"))
-            else {
+            let Some((hold, _)) = blind.filter(|(_, n)| *n < cfg.i("blind_jump_limit")) else {
                 return Err("识别重试次数已用尽".into());
             };
-            *used += 1;
             attempts = 0;
             (
                 None,
@@ -1217,6 +1184,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     }
                 }
             }
+            if let Some(frame) = landing.frame.take() {
+                game.recycle_frame(frame);
+            }
             observation = game.settle(&w, g, &records, &f, reference_deadline);
         }
         let changed = matches!(observation, Ok(None));
@@ -1273,7 +1243,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         blind = match (landed.result, dist) {
             ("landed", Some(_)) => Some((hold, 0)),
-            ("landed", None) => blind,
+            ("landed", None) => blind.map(|(hold, used)| (hold, used + 1)),
             _ => None,
         };
         if landed.result == "landed" {
@@ -1454,21 +1424,9 @@ pub(crate) fn run(
         screen,
         vision,
         capturer: Default::default(),
-        raw_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
-        clean_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
-        settle_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
+        raw_scratch: Frame::default(),
+        clean_scratch: Frame::default(),
+        settle_scratch: Frame::default(),
         mode,
         frame_period: refresh_period(),
         round_start: None,

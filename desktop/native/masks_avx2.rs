@@ -1,4 +1,4 @@
-use super::{scalar_row_uninit, Tables};
+use super::{pixel_masks, scalar_row_uninit, Tables};
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
@@ -46,23 +46,7 @@ pub(super) unsafe fn row(
     let all_ones = splat(-1);
     let invert = |a| _mm256_xor_si256(a, all_ones);
     // Exact outputs for pixels identical to the row background color (`p == bg`).
-    let [base_h, base_s, base_v] = base;
-    let bg_piece_byte = 255u8
-        * u8::from(
-            ((base_s > threshold[9] && base_v < threshold[10]) || (base_v < 110 && base_s > 25))
-                && base_h >= threshold[11]
-                && base_h <= threshold[12],
-        );
-    let bg_block_byte = 255u8
-        * u8::from(
-            0 > threshold[1]
-                || (0 > threshold[2] && base_s > threshold[3])
-                || 0 > threshold[4]
-                || 0 > threshold[5]
-                || (base_s < threshold[6] && base_v > threshold[7])
-                || 0 > threshold[0]
-                || (has_bright && 0 > threshold[8]),
-        );
+    let (bg_piece_byte, bg_block_byte) = pixel_masks(base, base, 0, table);
     let bg_piece_u64 = u64::from_ne_bytes([bg_piece_byte; 8]);
     let bg_block_u64 = u64::from_ne_bytes([bg_block_byte; 8]);
     let (b0, g0, r0) = (bg[0] as i8, bg[1] as i8, bg[2] as i8);

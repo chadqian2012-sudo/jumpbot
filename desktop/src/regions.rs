@@ -136,9 +136,8 @@ impl Mask {
     pub(crate) fn zeros_into(width: usize, height: usize, buf: &mut Vec<u64>) -> Self {
         let stride = width.div_ceil(64);
         let mut bits = std::mem::take(buf);
-        let len = stride * height;
-        bits.resize(len, 0);
-        bits[..len].fill(0);
+        bits.clear();
+        bits.resize(stride * height, 0);
         Self {
             width,
             height,
@@ -499,8 +498,8 @@ impl Mask {
         out: &mut Vec<i8>,
     ) {
         let stride = w + 2;
+        out.clear();
         out.resize(stride * (h + 2), 0);
-        out.fill(0);
         if w == 0 || h == 0 {
             return;
         }
@@ -825,8 +824,8 @@ impl Mask {
         scratch.ids.resize(scratch.parents.len(), 0);
         let mut stats = vec![[0; 5]];
         let needed = self.width * self.height;
+        scratch.labels.clear();
         scratch.labels.resize(needed, 0);
-        scratch.labels[..needed].fill(0);
         for span in &scratch.spans {
             let parent = root(&mut scratch.parents, span.id);
             let id = if scratch.ids[parent] == 0 {

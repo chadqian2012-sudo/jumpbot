@@ -183,6 +183,20 @@ fn hsv(p: &[u8], table: &Tables) -> [i32; 3] {
     ]
 }
 
+#[inline]
+fn pixel_masks([h, s, v]: [i32; 3], [bh, bs, bv]: [i32; 3], diff: i32, table: &Tables) -> (u8, u8) {
+    let t = &table[512..];
+    let piece = ((s > t[9] && v < t[10]) || (v < 110 && s > 25)) && h >= t[11] && h <= t[12];
+    let block = bv - v > t[1]
+        || ((h - bh).abs() > t[2] && s > t[3])
+        || s - bs > t[4]
+        || bs - s > t[5]
+        || (s < t[6] && v > t[7])
+        || diff > t[0]
+        || (t[13] != 0 && v - bv > t[8] && s <= bs);
+    (255 * u8::from(piece), 255 * u8::from(block))
+}
+
 fn scalar_row_uninit(
     row: &[u8],
     bg: &[u8],
@@ -191,27 +205,11 @@ fn scalar_row_uninit(
     piece: &mut [MaybeUninit<u8>],
     block: &mut [MaybeUninit<u8>],
 ) {
-    let t = &table[512..];
-    let [bh, bs, bv] = base;
     for ((p, piece), block) in row.as_chunks::<3>().0.iter().zip(piece).zip(block) {
-        let [h, s, v] = hsv(p, table);
         let diff = (0..3).map(|c| i32::from(p[c].abs_diff(bg[c]))).sum::<i32>();
-        piece.write(
-            255 * u8::from(
-                ((s > t[9] && v < t[10]) || (v < 110 && s > 25)) && h >= t[11] && h <= t[12],
-            ),
-        );
-        block.write(
-            255 * u8::from(
-                bv - v > t[1]
-                    || ((h - bh).abs() > t[2] && s > t[3])
-                    || s - bs > t[4]
-                    || bs - s > t[5]
-                    || (s < t[6] && v > t[7])
-                    || diff > t[0]
-                    || (t[13] != 0 && v - bv > t[8] && s <= bs),
-            ),
-        );
+        let (p_mask, b_mask) = pixel_masks(hsv(p, table), base, diff, table);
+        piece.write(p_mask);
+        block.write(b_mask);
     }
 }
 
@@ -384,6 +382,16 @@ enum Mode {
     Unknown,
 }
 
+#[cfg(any(feature = "cuda", feature = "opencl"))]
+impl Mode {
+    fn selects_gpu(self, known_devices: Option<usize>, calls: u64) -> bool {
+        match known_devices {
+            None => matches!(self, Self::Auto | Self::Cuda | Self::Opencl),
+            Some(n) => n > 0 && self == Self::Auto && calls.is_multiple_of(300),
+        }
+    }
+}
+
 pub struct Masks {
     mode: Mode,
     simd: bool,
@@ -498,13 +506,17 @@ impl Masks {
     pub(crate) fn is_cpu_only_path(&self) -> bool {
         #[cfg(any(feature = "cuda", feature = "opencl"))]
         {
-            matches!(self.mode, Mode::Cpu | Mode::Simd)
-                || (self.gpu.devices.is_some() && self.gpu.chosen.is_none())
+            self.gpu.chosen.is_none() && !self.selects_gpu_this_frame()
         }
         #[cfg(not(any(feature = "cuda", feature = "opencl")))]
         {
             true
         }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "opencl"))]
+    fn selects_gpu_this_frame(&self) -> bool {
+        self.mode.selects_gpu(self.gpu.devices.as_ref().map(Vec::len), self.gpu.calls)
     }
 
     #[cfg(any(feature = "cuda", feature = "opencl"))]
@@ -618,10 +630,7 @@ impl Masks {
         });
         #[cfg(any(feature = "cuda", feature = "opencl"))]
         let start = {
-            if matches!(self.mode, Mode::Auto | Mode::Cuda | Mode::Opencl)
-                && (self.gpu.devices.is_none()
-                    || (self.mode == Mode::Auto && self.gpu.calls.is_multiple_of(300)))
-            {
+            if self.selects_gpu_this_frame() {
                 self.select(f, rows);
             }
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
@@ -729,6 +738,14 @@ pub fn opencl_probe(selector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "cuda", feature = "opencl"))]
+    #[test]
+    fn auto_can_switch_from_cpu_on_the_reselection_frame() {
+        assert!(!Mode::Auto.selects_gpu(Some(1), 299));
+        assert!(Mode::Auto.selects_gpu(Some(1), 300));
+        assert!(!Mode::Auto.selects_gpu(Some(0), 300));
+    }
 
     #[test]
     fn cpu_and_simd_match_original_masks_at_lane_and_threshold_boundaries() {

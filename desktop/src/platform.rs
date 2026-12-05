@@ -343,11 +343,7 @@ impl Window {
     /// Screen reads visible desktop pixels. PrintWindow requests client pixels
     /// from the target itself and can be used when the desktop is occluded.
     pub fn capture(&self, mode: CaptureMode) -> Result<Option<Frame>> {
-        let mut frame = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut frame = Frame::default();
         let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
             ReusableSurface::new(w, h)?.capture_into(clear, draw, out)
         })?;
@@ -359,11 +355,7 @@ impl Window {
     where
         F: FnMut(i32, i32, bool, &mut dyn FnMut(HDC) -> Result<()>) -> Result<Frame>,
     {
-        let mut frame = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut frame = Frame::default();
         let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
             *out = render(w, h, clear, draw)?;
             Ok(())
@@ -797,11 +789,7 @@ impl ReusableSurface {
     }
 
     fn capture(&self, clear: bool, draw: impl FnOnce(HDC) -> Result<()>) -> Result<Frame> {
-        let mut frame = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut frame = Frame::default();
         self.capture_into(clear, draw, &mut frame)?;
         Ok(frame)
     }
@@ -902,11 +890,7 @@ impl Capturer {
         clear: bool,
         draw: impl FnOnce(HDC) -> Result<()>,
     ) -> Result<Frame> {
-        let mut frame = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut frame = Frame::default();
         self.draw_into(width, height, clear, draw, &mut frame)?;
         Ok(frame)
     }
@@ -923,11 +907,7 @@ impl Capturer {
     }
 
     pub(crate) fn capture(&mut self, window: &Window, mode: CaptureMode) -> Result<Option<Frame>> {
-        let mut frame = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut frame = Frame::default();
         let ok = self.capture_into(window, mode, &mut frame)?;
         Ok(ok.then_some(frame))
     }
