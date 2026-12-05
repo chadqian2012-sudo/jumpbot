@@ -6,7 +6,10 @@ use opencv::core::Size;
 #[derive(Default)]
 pub(super) struct MaterialScratch {
     raw_plane: Vec<u8>,
-    plane_bytes: Vec<u8>,
+    contour_padded: Vec<i8>,
+    contour_pts: Vec<Point>,
+    fill_scratch: contours::FillScratch,
+    fill_buf: Vec<u8>,
     detail_ring: [Vec<u16>; 3],
     head_detail: Vec<u8>,
     body_detail: Vec<u8>,
@@ -17,7 +20,6 @@ pub(super) struct MaterialScratch {
     horiz_u32: Vec<u32>,
     col_sum_u32: Vec<u32>,
     mask_bits: Vec<u64>,
-    cropped: Vec<u8>,
     remaining: Vec<u8>,
     border_colors: Vec<u32>,
     bg_colors: Vec<[u8; 3]>,
@@ -100,15 +102,13 @@ pub(super) fn sample_head(
     head: &[Point],
     b: Rect,
     morph_scratch: &mut Vec<u64>,
-) -> CvResult<Option<Material>> {
-    let mask_mat = filled(head, b)?;
+    fill_scratch: &mut contours::FillScratch,
+) -> Option<Material> {
     let (w, h) = (b.width as usize, b.height as usize);
-    let mask = mask_mat.data_bytes()?.to_vec();
+    let mut mask = Vec::with_capacity(w * h);
+    contours::fill_poly_into(head, b, fill_scratch, &mut mask);
     let core = erode_bytes(&mask, w, h, morph_scratch);
-    let Some(colour) = median_colour_roi_slice(lab, b, &core, w, Rect::new(0, 0, b.width, b.height))
-    else {
-        return Ok(None);
-    };
+    let colour = median_colour_roi_slice(lab, b, &core, w, Rect::new(0, 0, b.width, b.height))?;
     let mut chroma = Vec::with_capacity(w * h);
     let (lab_cols, ox, oy) = (lab.cols, b.x as usize, b.y as usize);
     for dy in 0..h {
@@ -135,13 +135,13 @@ pub(super) fn sample_head(
         upper.iter().copied().fold(f32::INFINITY, f32::min)
     };
     let spread = f64::from(lo) + rank.fract() * f64::from(hi - lo);
-    Ok(Some(Material {
+    Some(Material {
         mask,
         core,
         core_count,
         colour,
         tolerance: (spread + 6.).clamp(12., 20.),
-    }))
+    })
 }
 
 fn material_plane_roi_into(lab: LabView<'_>, roi: Rect, sample: &Material, plane: &mut Vec<u8>) {
@@ -253,9 +253,10 @@ pub(super) fn recover_heads(
     morph_scratch: &mut Vec<u64>,
     region_scratch: &mut RegionScratch,
     mat_scratch: &mut MaterialScratch,
-) -> CvResult<Vec<Contour>> {
-    let Some(sample) = sample_head(lab, fragment, b, morph_scratch)? else {
-        return Ok(Vec::new());
+) -> Vec<Contour> {
+    let Some(sample) = sample_head(lab, fragment, b, morph_scratch, &mut mat_scratch.fill_scratch)
+    else {
+        return Vec::new();
     };
     let pad = (f64::from(b.width.max(b.height)) * 0.4).ceil() as i32;
     let roi = Rect::new(b.x - pad, b.y - pad, b.width + 2 * pad, b.height + 2 * pad)
@@ -271,7 +272,7 @@ pub(super) fn recover_heads(
     mask.close_rect(1, morph_scratch);
     if mask.is_empty() {
         mask.recycle(&mut mat_scratch.mask_bits);
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let (sub_x, sub_y, b_w, b_h) = (
         (b.x - roi.x) as usize,
@@ -295,47 +296,54 @@ pub(super) fn recover_heads(
     };
     if !has_interior_candidate {
         mask.recycle(&mut mat_scratch.mask_bits);
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    mat_scratch.plane_bytes.resize(roi_w * roi_h, 0);
-    mask.write_bytes(&mut mat_scratch.plane_bytes);
+    contours::mask_to_padded_i8(&mask, &mut mat_scratch.contour_padded);
     mask.recycle(&mut mat_scratch.mask_bits);
-    let plane_mat =
-        Mat::new_rows_cols_with_bytes::<u8>(roi.height, roi.width, &mat_scratch.plane_bytes)?;
     let core_total = sample.core_count as f64;
     let min_hits = 0.6 * core_total;
     let mut heads = Vec::new();
-    for c in contours_raw(&plane_mat, imgproc::RETR_EXTERNAL, roi.tl())? {
-        let pts = c.as_slice();
-        if pts.is_empty() {
-            continue;
-        }
-        let cb = bounds_of(pts);
-        if !inside(cb - roi.tl(), roi.size()) {
-            continue;
-        }
-        let ix = (cb.br().x.min(b.br().x) - cb.x.max(b.x)).max(0) as usize;
-        let iy = (cb.br().y.min(b.br().y) - cb.y.max(b.y)).max(0) as usize;
-        if ((ix * iy) as f64) < min_hits {
-            continue;
-        }
-        let component = filled(pts, roi)?;
-        let comp_bytes = component.data_bytes()?;
-        let mut hits = 0usize;
-        for dy in 0..b_h {
-            let comp_start = (sub_y + dy) * roi_w + sub_x;
-            let core_start = dy * b_w;
-            hits += comp_bytes[comp_start..comp_start + b_w]
-                .iter()
-                .zip(&sample.core[core_start..core_start + b_w])
-                .filter(|(&a, &b)| a != 0 && b != 0)
-                .count();
-        }
-        if (hits as f64) >= min_hits {
-            heads.push(pts.to_vec());
-        }
-    }
-    Ok(heads)
+    let MaterialScratch {
+        contour_padded,
+        contour_pts,
+        fill_scratch,
+        fill_buf,
+        ..
+    } = mat_scratch;
+    contours::find_contours_padded_i8(
+        contour_padded,
+        roi_w,
+        roi_h,
+        true,
+        roi.tl(),
+        contour_pts,
+        |pts, cb| {
+            if pts.is_empty() || !inside(cb - roi.tl(), roi.size()) {
+                return;
+            }
+            let ix = (cb.br().x.min(b.br().x) - cb.x.max(b.x)).max(0) as usize;
+            let iy = (cb.br().y.min(b.br().y) - cb.y.max(b.y)).max(0) as usize;
+            if ((ix * iy) as f64) < min_hits {
+                return;
+            }
+            contours::fill_poly_into(pts, roi, fill_scratch, fill_buf);
+            let mut hits = 0usize;
+            for dy in 0..b_h {
+                let comp_start = (sub_y + dy) * roi_w + sub_x;
+                let core_start = dy * b_w;
+                hits += fill_buf[comp_start..comp_start + b_w]
+                    .iter()
+                    .zip(&sample.core[core_start..core_start + b_w])
+                    .filter(|(&a, &b)| a != 0 && b != 0)
+                    .count();
+            }
+            if (hits as f64) >= min_hits {
+                heads.push(pts.to_vec());
+            }
+        },
+    );
+    heads.reverse();
+    heads
 }
 
 // Repair each component independently. Padding prevents a close from filling
@@ -351,7 +359,7 @@ fn repaired_contours(
     region_scratch: &mut RegionScratch,
     mat_scratch: &mut MaterialScratch,
     accept_bounds: &impl Fn(Rect) -> bool,
-) -> CvResult<Vec<Contour>> {
+) -> Vec<Contour> {
     let regions = plane.spans_with(region_scratch);
     let size = Size::new(w as i32, h as i32);
     let pad = width as usize;
@@ -367,15 +375,23 @@ fn repaired_contours(
         let mut m = Mask::zeros_into(pw, ph, &mut mat_scratch.mask_bits);
         regions.paint_component_into_mask(i, bx as usize, by as usize, pad, &mut m);
         m.close_rect(radius, morph_scratch);
-        mat_scratch.cropped.resize(bw_u * bh_u, 0);
-        m.write_subrect_bytes(pad, pad, bw_u, bh_u, &mut mat_scratch.cropped);
+        m.write_subrect_padded_i8(pad, pad, bw_u, bh_u, &mut mat_scratch.contour_padded);
         m.recycle(&mut mat_scratch.mask_bits);
-        let cropped_mat = Mat::new_rows_cols_with_bytes::<u8>(bh, bw, &mat_scratch.cropped)?;
-        for c in contours_raw(&cropped_mat, imgproc::RETR_EXTERNAL, b.tl() + origin)? {
-            out.push(c.to_vec());
-        }
+        let start_len = out.len();
+        contours::find_contours_padded_i8(
+            &mut mat_scratch.contour_padded,
+            bw_u,
+            bh_u,
+            true,
+            b.tl() + origin,
+            &mut mat_scratch.contour_pts,
+            |pts, _| {
+                out.push(pts.to_vec());
+            },
+        );
+        out[start_len..].reverse();
     }
-    Ok(out)
+    out
 }
 
 #[inline]
@@ -1150,8 +1166,8 @@ pub(super) fn visit_bodies(
     mat_scratch: &mut MaterialScratch,
     hull_scratch: &mut HullScratch,
     accept_bounds: impl Fn(Rect) -> bool,
-    mut measure: impl FnMut(&Shape, &mut Vec<u64>) -> CvResult<bool>,
-) -> CvResult<()> {
+    mut measure: impl FnMut(&Shape, &mut Vec<u64>) -> bool,
+) {
     let d = diameter(head);
     let cx = center_x(head);
     let left = ((cx - d * 0.85).floor() as i32 - 2).max(0);
@@ -1159,7 +1175,7 @@ pub(super) fn visit_bodies(
     let top = head.br().y;
     let bottom = ((f64::from(top) + d * 4.15).ceil() as i32 + 2).min(lab.rows as i32);
     if top >= bottom || left >= right {
-        return Ok(());
+        return;
     }
     let roi = Rect::new(left, top, right - left, bottom - top);
     let (rw, rh) = (roi.width as usize, roi.height as usize);
@@ -1170,10 +1186,10 @@ pub(super) fn visit_bodies(
     let mut material_count = 0;
     if backdrop {
         let Some(cache) = cached_mat.as_ref() else {
-            return Ok(());
+            return;
         };
         if !cache.can_have_substantial {
-            return Ok(());
+            return;
         }
         let mat = cache.mat.as_slice();
         let edge_has_fg = (0..rh).any(|dy| {
@@ -1181,7 +1197,7 @@ pub(super) fn visit_bodies(
             row[0] != 0 || row[1] != 0 || row[rw - 2] != 0 || row[rw - 1] != 0
         });
         if !edge_has_fg {
-            return Ok(());
+            return;
         }
         planes.push(without_backdrop_mask(
             lab,
@@ -1205,7 +1221,7 @@ pub(super) fn visit_bodies(
         let base_mask = Mask::from_pixels(mat, rw, rh);
         if base_mask.is_empty() {
             cache.can_have_substantial = false;
-            return Ok(());
+            return;
         }
         let mut m3 = base_mask.clone();
         m3.close_rect(1, morph_scratch);
@@ -1253,11 +1269,10 @@ pub(super) fn visit_bodies(
             );
         }
     }
-    let mut visit = |pts: &[Point], ms: &mut Vec<u64>, hs: &mut HullScratch| -> CvResult<bool> {
+    let mut visit = |pts: &[Point], b: Rect, ms: &mut Vec<u64>, hs: &mut HullScratch| -> bool {
         if pts.is_empty() {
-            return Ok(false);
+            return false;
         }
-        let b = bounds_of(pts);
         if inside(b - roi.tl(), roi.size()) && accept_bounds(b) {
             let area = hull_area_with(pts, hs);
             if area >= 20. {
@@ -1272,9 +1287,8 @@ pub(super) fn visit_bodies(
                 );
             }
         }
-        Ok(false)
+        false
     };
-    mat_scratch.plane_bytes.resize(rw * rh, 0);
     for (idx, plane) in planes.iter().enumerate() {
         if plane.is_empty() || planes[..idx].iter().any(|prev| prev == plane) {
             continue;
@@ -1289,11 +1303,23 @@ pub(super) fn visit_bodies(
         if !has_candidate {
             continue;
         }
-        plane.write_bytes(&mut mat_scratch.plane_bytes);
-        let plane_mat =
-            Mat::new_rows_cols_with_bytes::<u8>(roi.height, roi.width, &mat_scratch.plane_bytes)?;
-        for c in contours_raw(&plane_mat, imgproc::RETR_EXTERNAL, roi.tl())? {
-            original_found |= visit(c.as_slice(), morph_scratch, hull_scratch)?;
+        contours::mask_to_padded_i8(plane, &mut mat_scratch.contour_padded);
+        let mut accepted: Vec<(Contour, Rect)> = Vec::new();
+        contours::find_contours_padded_i8(
+            &mut mat_scratch.contour_padded,
+            rw,
+            rh,
+            true,
+            roi.tl(),
+            &mut mat_scratch.contour_pts,
+            |pts, b| {
+                if !pts.is_empty() && inside(b - roi.tl(), roi.size()) && accept_bounds(b) {
+                    accepted.push((pts.to_vec(), b));
+                }
+            },
+        );
+        for (pts, b) in accepted.into_iter().rev() {
+            original_found |= visit(&pts, b, morph_scratch, hull_scratch);
         }
     }
     // An accepted original rules out all repairs for this head. Still visit
@@ -1317,17 +1343,23 @@ pub(super) fn visit_bodies(
                 region_scratch,
                 mat_scratch,
                 &accept_bounds,
-            )? {
-                visit(&c, morph_scratch, hull_scratch)?;
+            ) {
+                if !c.is_empty() {
+                    let b = bounds_of(&c);
+                    visit(&c, b, morph_scratch, hull_scratch);
+                }
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencv::{
+        core::{self, Scalar, ToInputArray},
+        prelude::*,
+    };
     use std::collections::BTreeMap;
 
     fn reference_morph(src: &impl ToInputArray, op: i32, width: i32) -> CvResult<Mat> {

@@ -1,11 +1,10 @@
 use crate::Frame;
 use opencv::{
-    core::{self, Mat, Point, Rect, Scalar, ToInputArray, Vec3b, Vector},
-    imgproc,
-    prelude::*,
-    Result as CvResult,
+    core::{Mat, Point, Rect, Vec3b},
+    imgproc, Result as CvResult,
 };
 
+mod contours;
 mod material;
 type Contour = Vec<Point>;
 
@@ -207,6 +206,9 @@ pub(crate) struct WorkerScratch {
     mat_scratch: material::MaterialScratch,
     hull_scratch: HullScratch,
     canny_row: CannyRowScratch,
+    fill_scratch: contours::FillScratch,
+    fill_buf: Vec<u8>,
+    contour_pts: Vec<Point>,
 }
 
 #[derive(Default)]
@@ -214,7 +216,9 @@ pub(crate) struct SkinScratch {
     lab_buf: Vec<u8>,
     gray_buf: Vec<u8>,
     ch_bufs: [Vec<u8>; 3],
-    edge_bufs: [Vec<u8>; 1],
+    edge_padded: Vec<i8>,
+    #[cfg(test)]
+    edge_snapshot: Vec<u8>,
     canny_scratch: [CannyScratch; 4],
     pool: Option<std::sync::Arc<crate::screen::WorkPool>>,
     workers: Vec<WorkerScratch>,
@@ -469,15 +473,16 @@ unsafe fn canny_nms_row_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn finalize_or4_row_avx2(
+unsafe fn finalize_or4_row_i8_avx2(
     m0: &[u8],
     m1: &[u8],
     m2: &[u8],
     m3: &[u8],
-    dst_row: &mut [u8],
+    dst_row: &mut [i8],
 ) {
     use std::arch::x86_64::*;
     let two = _mm256_set1_epi8(2);
+    let one = _mm256_set1_epi8(1);
     let w = dst_row.len();
     let mut x = 0usize;
     while x + 32 <= w {
@@ -486,15 +491,11 @@ unsafe fn finalize_or4_row_avx2(
         let e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m2.as_ptr().add(x).cast()), two);
         let e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m3.as_ptr().add(x).cast()), two);
         let merged = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
-        _mm256_storeu_si256(dst_row.as_mut_ptr().add(x).cast(), merged);
+        _mm256_storeu_si256(dst_row.as_mut_ptr().add(x).cast(), _mm256_and_si256(merged, one));
         x += 32;
     }
     while x < w {
-        dst_row[x] = if m0[x] == 2 || m1[x] == 2 || m2[x] == 2 || m3[x] == 2 {
-            255
-        } else {
-            0
-        };
+        dst_row[x] = i8::from(m0[x] == 2 || m1[x] == 2 || m2[x] == 2 || m3[x] == 2);
         x += 1;
     }
 }
@@ -902,12 +903,6 @@ pub(crate) fn detect_skin_with(
     selection.matches.pop().map(|(_, m)| m)
 }
 
-fn contours_raw(src: &impl ToInputArray, mode: i32, offset: Point) -> CvResult<Vector<Vector<Point>>> {
-    let mut found = Vector::new();
-    imgproc::find_contours(src, &mut found, mode, imgproc::CHAIN_APPROX_SIMPLE, offset)?;
-    Ok(found)
-}
-
 #[inline]
 fn bounds_of(pts: &[Point]) -> Rect {
     let (mut min_x, mut max_x) = (pts[0].x, pts[0].x);
@@ -1024,22 +1019,6 @@ fn point_in_convex_polygon(hull: &[Point], px: i32, py: i32) -> bool {
     true
 }
 
-fn filled(c: &[Point], bounds: Rect) -> CvResult<Mat> {
-    let mut mask = Mat::zeros(bounds.height, bounds.width, core::CV_8U)?.to_mat()?;
-    imgproc::draw_contours(
-        &mut mask,
-        &Vector::<Vector<Point>>::from_iter([Vector::<Point>::from_slice(c)]),
-        0,
-        Scalar::all(255.),
-        imgproc::FILLED,
-        imgproc::LINE_8,
-        &core::no_array(),
-        0,
-        Point::new(-bounds.x, -bounds.y),
-    )?;
-    Ok(mask)
-}
-
 fn erode_bytes(mask: &[u8], w: usize, h: usize, scratch: &mut Vec<u64>) -> Vec<u8> {
     let mut m = crate::regions::Mask::from_pixels(mask, w, h);
     m.erode_rect(1, scratch);
@@ -1127,17 +1106,19 @@ impl Scene<'_> {
         widths: &mut Vec<i32>,
         median_buf: &mut Vec<i32>,
         morph_scratch: &mut Vec<u64>,
-    ) -> CvResult<bool> {
+        fill_scratch: &mut contours::FillScratch,
+        fill_buf: &mut Vec<u8>,
+    ) -> bool {
         let origin = Point::new(0, self.top);
         let b = body.bounds;
         let h = head.bounds;
         if body.solidity < 0.86
             || !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin)
         {
-            return Ok(false);
+            return false;
         }
-        let mask = filled(&body.contour, b)?;
-        let mask_bytes = mask.data_bytes()?;
+        contours::fill_poly_into(&body.contour, b, fill_scratch, fill_buf);
+        let mask_bytes = fill_buf.as_slice();
         widths.clear();
         widths.extend(
             mask_bytes
@@ -1145,7 +1126,7 @@ impl Scene<'_> {
                 .map(|row| count_nonzero_bytes(row) as i32),
         );
         if !has_waist(widths, median_buf) {
-            return Ok(false);
+            return false;
         }
         let core = erode_bytes(mask_bytes, b.width as usize, b.height as usize, morph_scratch);
         let Some(colour) = material::median_colour_roi_slice(
@@ -1156,10 +1137,10 @@ impl Scene<'_> {
             Rect::new(0, 0, b.width, b.height),
         )
         else {
-            return Ok(false);
+            return false;
         };
         if material::distance(colour, sample.colour) > 35. {
-            return Ok(false);
+            return false;
         }
         let rows = (round(diameter(h) * 0.25).max(3)).min(b.height);
         let Some(base) = material::median_colour_roi_slice(
@@ -1170,16 +1151,16 @@ impl Scene<'_> {
             Rect::new(0, b.height - rows, b.width, rows),
         )
         else {
-            return Ok(false);
+            return false;
         };
         if material::distance(base, sample.colour) > 35.
             && (base[1] - sample.colour[1]).hypot(base[2] - sample.colour[2]) > sample.tolerance
         {
-            return Ok(false);
+            return false;
         }
         let foot_y = b.br().y + self.top;
         let Some(points) = self.support_under(round(center_x(b)), foot_y, diameter(h)) else {
-            return Ok(false);
+            return false;
         };
         let bounds = h | b;
         let mut silhouette = vec![0; bounds.area() as usize];
@@ -1208,7 +1189,7 @@ impl Scene<'_> {
                 support_points: points,
             },
         ));
-        Ok(true)
+        true
     }
 }
 
@@ -1237,7 +1218,8 @@ fn visit(
     for ch in &mut scratch.ch_bufs {
         ch.resize(crop_len, 0);
     }
-    scratch.edge_bufs[0].resize(crop_len, 0);
+    let mapstep = crop_cols_u + 2;
+    scratch.edge_padded.resize(mapstep * (crop_rows_u + 2), 0);
     let bgr_crop =
         &frame.bgr[top as usize * crop_cols_u * 3..height as usize * crop_cols_u * 3];
     let use_pool = crop_len >= 32_768;
@@ -1465,21 +1447,27 @@ fn visit(
         let m1 = scratch.canny_scratch[1].map.as_slice();
         let m2 = scratch.canny_scratch[2].map.as_slice();
         let m3 = scratch.canny_scratch[3].map.as_slice();
+        scratch.edge_padded[..mapstep].fill(0);
+        scratch.edge_padded[(crop_rows_u + 1) * mapstep..].fill(0);
         struct MergeBand<'a> {
             y0: usize,
             rows: usize,
-            dst: &'a mut [u8],
+            dst_padded: &'a mut [i8],
         }
         let n_bands = pool_threads.min(crop_rows_u).max(1);
         let mut bands = Vec::with_capacity(n_bands);
-        let mut rem_dst = scratch.edge_bufs[0].as_mut_slice();
+        let mut rem_dst = &mut scratch.edge_padded[mapstep..(crop_rows_u + 1) * mapstep];
         for b in 0..n_bands {
             let y0 = b * crop_rows_u / n_bands;
             let y1 = (b + 1) * crop_rows_u / n_bands;
             let rows = y1 - y0;
-            let (dst, rest) = rem_dst.split_at_mut(rows * crop_cols_u);
+            let (dst_padded, rest) = rem_dst.split_at_mut(rows * mapstep);
             rem_dst = rest;
-            bands.push(MergeBand { y0, rows, dst });
+            bands.push(MergeBand {
+                y0,
+                rows,
+                dst_padded,
+            });
         }
         let run_merge = |_i: usize, band: &mut MergeBand<'_>| {
             for dy in 0..band.rows {
@@ -1488,11 +1476,14 @@ fn visit(
                 let r1 = &m1[off..off + crop_cols_u];
                 let r2 = &m2[off..off + crop_cols_u];
                 let r3 = &m3[off..off + crop_cols_u];
-                let dst_row = &mut band.dst[dy * crop_cols_u..(dy + 1) * crop_cols_u];
+                let padded_row = &mut band.dst_padded[dy * mapstep..(dy + 1) * mapstep];
+                padded_row[0] = 0;
+                padded_row[crop_cols_u + 1] = 0;
+                let dst_row = &mut padded_row[1..1 + crop_cols_u];
                 #[cfg(target_arch = "x86_64")]
                 if avx2 {
                     // SAFETY: AVX2 support verified and slices have length `crop_cols_u`.
-                    unsafe { finalize_or4_row_avx2(r0, r1, r2, r3, dst_row) };
+                    unsafe { finalize_or4_row_i8_avx2(r0, r1, r2, r3, dst_row) };
                     continue;
                 }
                 for ((((d, &a), &b), &c), &e) in dst_row
@@ -1502,11 +1493,7 @@ fn visit(
                     .zip(r2)
                     .zip(r3)
                 {
-                    *d = if a == 2 || b == 2 || c == 2 || e == 2 {
-                        255
-                    } else {
-                        0
-                    };
+                    *d = i8::from(a == 2 || b == 2 || c == 2 || e == 2);
                 }
             }
         };
@@ -1515,8 +1502,18 @@ fn visit(
         } else {
             run_merge(0, &mut bands[0]);
         }
+        #[cfg(test)]
+        {
+            scratch.edge_snapshot.resize(crop_len, 0);
+            for y in 0..crop_rows_u {
+                let src_row = &scratch.edge_padded[(y + 1) * mapstep + 1..(y + 1) * mapstep + 1 + crop_cols_u];
+                let dst_row = &mut scratch.edge_snapshot[y * crop_cols_u..(y + 1) * crop_cols_u];
+                for (&s, d) in src_row.iter().zip(dst_row.iter_mut()) {
+                    *d = if s != 0 { 255 } else { 0 };
+                }
+            }
+        }
     }
-    let edges_mat = Mat::new_rows_cols_with_bytes::<u8>(crop_rows, crop_cols, &scratch.edge_bufs[0])?;
     let lab_view = material::LabView {
         pixels: scratch.lab_buf.as_chunks::<3>().0,
         cols: crop_cols_u,
@@ -1542,89 +1539,105 @@ fn visit(
     let origin = Point::new(0, top);
     let sel_height = selection.height;
     let sel_min_foot = selection.min_foot_ratio;
-    let hull_sc = &mut scratch.workers[0].hull_scratch;
-    for c in contours_raw(&edges_mat, imgproc::RETR_LIST, Point::default())? {
-        let pts = c.as_slice();
-        if pts.len() < 2 {
-            continue;
-        }
-        let b = bounds_of(pts);
-        if b.x <= 1
-            || b.br().x >= width - 1
-            || b.width < 5
-            || b.height < 5
-            || b.width * b.height < 20
-        {
-            continue;
-        }
-        let bw = f64::from(b.width);
-        let bh = f64::from(b.height);
-        let maybe_platform = bw >= min_platform_w && bw * bh >= min_platform_area;
-        let maybe_head =
-            (h_min..=h_max).contains(&bw) && (0.65..=1.55).contains(&(bw / bh));
-        let foot_y = b.br().y + top;
-        let maybe_body = bh >= 1.15 * bw
-            && f64::from(foot_y) >= min_foot_y
-            && foot_y < height - 2
-            && (0.54 * d_min..=1.66 * d_max).contains(&bw)
-            && (1.14 * d_min..=3.81 * d_max).contains(&bh);
-        if !(maybe_platform || maybe_head || maybe_body) {
-            continue;
-        }
-        let h = convex_hull_into(pts, hull_sc);
-        let area = contour_area_pts(h);
-        if area < 20. {
-            continue;
-        }
-        let solidity = contour_area_pts(pts) / area;
-        if maybe_body && solidity >= 0.86 {
-            shapes.push(Shape {
-                bounds: b,
-                contour: pts.to_vec(),
-                solidity,
-            });
-        }
-        if maybe_platform && area >= min_platform_area {
-            platforms.push(Platform {
-                bounds: b,
-                hull: h.to_vec(),
-                area,
-            });
-        }
-        if !maybe_head || solidity < 0.72 {
-            continue;
-        }
-        let roundness = circularity(h, area);
-        match head_kind(width, b, roundness, solidity) {
-            1 => {
-                if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
-                    head_slots.push(HeadSlot::Direct(Head {
-                        bounds: b,
-                        hull: h.to_vec(),
-                        roundness,
-                    }));
+    {
+        let WorkerScratch {
+            hull_scratch: hull_sc,
+            contour_pts,
+            ..
+        } = &mut scratch.workers[0];
+        contours::find_contours_padded_i8(
+            &mut scratch.edge_padded,
+            crop_cols_u,
+            crop_rows_u,
+            false,
+            Point::default(),
+            contour_pts,
+            |pts, b| {
+                if pts.len() < 2 {
+                    return;
                 }
-            }
-            2 => {
-                let dup = head_slots.iter().any(|slot| {
-                    matches!(
-                        slot,
-                        HeadSlot::Recover { bounds, fragment, .. }
-                            if *bounds == b && fragment.as_slice() == h
-                    )
-                });
-                if !dup {
-                    rec_count += 1;
-                    head_slots.push(HeadSlot::Recover {
-                        fragment: h.to_vec(),
+                if b.x <= 1
+                    || b.br().x >= width - 1
+                    || b.width < 5
+                    || b.height < 5
+                    || b.width * b.height < 20
+                {
+                    return;
+                }
+                let bw = f64::from(b.width);
+                let bh = f64::from(b.height);
+                let maybe_platform = bw >= min_platform_w && bw * bh >= min_platform_area;
+                let maybe_head =
+                    (h_min..=h_max).contains(&bw) && (0.65..=1.55).contains(&(bw / bh));
+                let foot_y = b.br().y + top;
+                let maybe_body = bh >= 1.15 * bw
+                    && f64::from(foot_y) >= min_foot_y
+                    && foot_y < height - 2
+                    && (0.54 * d_min..=1.66 * d_max).contains(&bw)
+                    && (1.14 * d_min..=3.81 * d_max).contains(&bh);
+                if !(maybe_platform || maybe_head || maybe_body) {
+                    return;
+                }
+                let h = convex_hull_into(pts, hull_sc);
+                let area = contour_area_pts(h);
+                if area < 20. {
+                    return;
+                }
+                let solidity = contour_area_pts(pts) / area;
+                if maybe_body && solidity >= 0.86 {
+                    shapes.push(Shape {
                         bounds: b,
-                        recovered: Vec::new(),
+                        contour: pts.to_vec(),
+                        solidity,
                     });
                 }
-            }
-            _ => {}
-        }
+                if maybe_platform && area >= min_platform_area {
+                    platforms.push(Platform {
+                        bounds: b,
+                        hull: h.to_vec(),
+                        area,
+                    });
+                }
+                if !maybe_head || solidity < 0.72 {
+                    return;
+                }
+                let roundness = circularity(h, area);
+                match head_kind(width, b, roundness, solidity) {
+                    1 => {
+                        if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
+                            head_slots.push(HeadSlot::Direct(Head {
+                                bounds: b,
+                                hull: h.to_vec(),
+                                roundness,
+                            }));
+                        }
+                    }
+                    2 => {
+                        let dup = head_slots.iter().any(|slot| {
+                            matches!(
+                                slot,
+                                HeadSlot::Recover { bounds, fragment, .. }
+                                    if *bounds == b && fragment.as_slice() == h
+                            )
+                        });
+                        if !dup {
+                            rec_count += 1;
+                            head_slots.push(HeadSlot::Recover {
+                                fragment: h.to_vec(),
+                                bounds: b,
+                                recovered: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
     }
+    // Match OpenCV `find_contours(RETR_LIST)` exact reverse discovery order for deterministic ties.
+    head_slots.reverse();
+    shapes.reverse();
+    platforms.reverse();
     if rec_count > 0 {
         let mut rec_items: Vec<(usize, Contour, Rect)> = Vec::with_capacity(rec_count);
         for (slot_idx, slot) in head_slots.iter_mut().enumerate() {
@@ -1646,7 +1659,6 @@ fn visit(
                 fragment: Contour,
                 bounds: Rect,
                 recovered: Vec<Head>,
-                err: Option<opencv::Error>,
             }
             let rec_slots: Vec<std::sync::Mutex<RecSlot>> = rec_items
                 .into_iter()
@@ -1656,7 +1668,6 @@ fn visit(
                         fragment,
                         bounds,
                         recovered: Vec::new(),
-                        err: None,
                     })
                 })
                 .collect();
@@ -1668,36 +1679,30 @@ fn visit(
                     break;
                 }
                 let mut item = rec_slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                match material::recover_heads(
+                let found = material::recover_heads(
                     lab_view,
                     &item.fragment,
                     item.bounds,
                     &mut worker.morph_scratch,
                     &mut worker.region_scratch,
                     &mut worker.mat_scratch,
-                ) {
-                    Ok(found) => {
-                        for rec in found {
-                            let h = convex_hull_into(&rec, &mut worker.hull_scratch);
-                            let area = contour_area_pts(h);
-                            if area < 20. {
-                                continue;
-                            }
-                            let r = bounds_of(&rec);
-                            let roundness = circularity(h, area);
-                            if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
-                                && can_have_upright_body(sel_height, sel_min_foot, r + origin)
-                            {
-                                item.recovered.push(Head {
-                                    bounds: r,
-                                    hull: h.to_vec(),
-                                    roundness,
-                                });
-                            }
-                        }
+                );
+                for rec in found {
+                    let h = convex_hull_into(&rec, &mut worker.hull_scratch);
+                    let area = contour_area_pts(h);
+                    if area < 20. {
+                        continue;
                     }
-                    Err(e) => {
-                        item.err = Some(e);
+                    let r = bounds_of(&rec);
+                    let roundness = circularity(h, area);
+                    if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
+                        && can_have_upright_body(sel_height, sel_min_foot, r + origin)
+                    {
+                        item.recovered.push(Head {
+                            bounds: r,
+                            hull: h.to_vec(),
+                            roundness,
+                        });
                     }
                 }
             };
@@ -1708,9 +1713,6 @@ fn visit(
                 .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
             for slot_mtx in rec_slots {
                 let item = slot_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
-                if let Some(e) = item.err {
-                    return Err(e);
-                }
                 if let HeadSlot::Recover { recovered, .. } = &mut head_slots[item.slot_idx] {
                     *recovered = item.recovered;
                 }
@@ -1726,7 +1728,7 @@ fn visit(
                         &mut worker.morph_scratch,
                         &mut worker.region_scratch,
                         &mut worker.mat_scratch,
-                    )? {
+                    ) {
                         let h = convex_hull_into(&rec, &mut worker.hull_scratch);
                         let area = contour_area_pts(h);
                         if area < 20. {
@@ -1789,7 +1791,6 @@ fn visit(
         sample: Option<material::Material>,
         cached_mat: Option<material::CachedMaterial>,
         matches: Vec<(Rect, SkinMatch)>,
-        err: Option<opencv::Error>,
     }
     let mut work: Vec<std::sync::Mutex<HeadWork>> = heads
         .into_iter()
@@ -1799,7 +1800,6 @@ fn visit(
                 sample: None,
                 cached_mat: None,
                 matches: Vec::new(),
-                err: None,
             })
         })
         .collect();
@@ -1813,7 +1813,7 @@ fn visit(
         } else {
             1
         };
-        let process_one = |item: &mut HeadWork, w: &mut WorkerScratch| -> CvResult<()> {
+        let process_one = |item: &mut HeadWork, w: &mut WorkerScratch| {
             item.matches.clear();
             if !backdrop {
                 item.sample = material::sample_head(
@@ -1821,10 +1821,11 @@ fn visit(
                     &item.head.hull,
                     item.head.bounds,
                     &mut w.morph_scratch,
-                )?;
+                    &mut w.fill_scratch,
+                );
             }
             let Some(sample) = item.sample.as_ref() else {
-                return Ok(());
+                return;
             };
             let mut original_found = false;
             if !backdrop {
@@ -1839,7 +1840,9 @@ fn visit(
                         &mut w.widths,
                         &mut w.median_buf,
                         &mut w.morph_scratch,
-                    )?;
+                        &mut w.fill_scratch,
+                        &mut w.fill_buf,
+                    );
                 }
             }
             let head_global = item.head.bounds + origin;
@@ -1872,9 +1875,11 @@ fn visit(
                         &mut w.widths,
                         &mut w.median_buf,
                         ms,
+                        &mut w.fill_scratch,
+                        &mut w.fill_buf,
                     )
                 },
-            )
+            );
         };
         if n_head_threads > 1 {
             let next_head = std::sync::atomic::AtomicUsize::new(0);
@@ -1885,18 +1890,13 @@ fn visit(
                     break;
                 }
                 let mut item = work[idx].lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = process_one(&mut item, worker) {
-                    item.err = Some(e);
-                }
+                process_one(&mut item, worker);
             };
             pool.as_ref()
                 .unwrap()
                 .for_each_mut(&mut workers[..n_head_threads], run_heads);
             for slot_mtx in &mut work {
                 let item = slot_mtx.get_mut().unwrap_or_else(|e| e.into_inner());
-                if let Some(e) = item.err.take() {
-                    return Err(e);
-                }
                 for m in item.matches.drain(..) {
                     consider(selection, m);
                 }
@@ -1905,7 +1905,7 @@ fn visit(
             let w = &mut workers[0];
             for slot_mtx in &mut work {
                 let item = slot_mtx.get_mut().unwrap_or_else(|e| e.into_inner());
-                process_one(item, w)?;
+                process_one(item, w);
                 for m in item.matches.drain(..) {
                     consider(selection, m);
                 }
@@ -1918,6 +1918,10 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencv::{
+        core::{self, Vector},
+        prelude::*,
+    };
     use std::path::Path;
 
     fn fixture(name: &str) -> Frame {
@@ -2217,7 +2221,7 @@ mod tests {
             );
             let seq_e = seq_edges.data_bytes().unwrap();
             let e_diffs: Vec<_> = scratch
-                .edge_bufs[0]
+                .edge_snapshot
                 .iter()
                 .zip(seq_e)
                 .enumerate()
@@ -2230,7 +2234,7 @@ mod tests {
                 "edge mismatch {}x{}: count={} first={e_diffs:?}",
                 frame.width,
                 frame.height,
-                scratch.edge_bufs[0].iter().zip(seq_e).filter(|(a, b)| a != b).count()
+                scratch.edge_snapshot.iter().zip(seq_e).filter(|(a, b)| a != b).count()
             );
         }
     }

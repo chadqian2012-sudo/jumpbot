@@ -379,15 +379,45 @@ impl Mask {
         }
     }
 
-    pub(crate) fn write_subrect_bytes(
+    #[inline]
+    pub(crate) fn dims(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn write_padded_i8_interior(&self, out: &mut [i8], stride: usize) {
+        debug_assert_eq!(stride, self.width + 2);
+        debug_assert_eq!(out.len(), stride * (self.height + 2));
+        for (y, row_bits) in self.bits.chunks_exact(self.stride).enumerate() {
+            let out_row = &mut out[(y + 1) * stride + 1..(y + 1) * stride + 1 + self.width];
+            for (wi, &word) in row_bits.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let base = wi * 64;
+                if word == u64::MAX && base + 64 <= self.width {
+                    out_row[base..base + 64].fill(1);
+                    continue;
+                }
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    out_row[base + tz] = 1;
+                    w &= w - 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_subrect_padded_i8(
         &self,
         ox: usize,
         oy: usize,
         w: usize,
         h: usize,
-        out: &mut [u8],
+        out: &mut Vec<i8>,
     ) {
-        debug_assert_eq!(out.len(), w * h);
+        let stride = w + 2;
+        out.resize(stride * (h + 2), 0);
         out.fill(0);
         if w == 0 || h == 0 {
             return;
@@ -397,7 +427,7 @@ impl Mask {
         let last_w = (end_x - 1) / 64;
         for dy in 0..h {
             let row_bits = &self.bits[(oy + dy) * self.stride..][..self.stride];
-            let out_row = &mut out[dy * w..(dy + 1) * w];
+            let out_row = &mut out[(dy + 1) * stride + 1..(dy + 1) * stride + 1 + w];
             for (wi, &raw) in row_bits.iter().enumerate().take(last_w + 1).skip(first_w) {
                 if raw == 0 {
                     continue;
@@ -410,13 +440,13 @@ impl Mask {
                 }
                 if word == u64::MAX && bit_lo == 0 && bit_hi == 64 {
                     let dst_off = wi * 64 - ox;
-                    out_row[dst_off..dst_off + 64].fill(255);
+                    out_row[dst_off..dst_off + 64].fill(1);
                     continue;
                 }
                 let base = wi * 64;
                 while word != 0 {
                     let tz = word.trailing_zeros() as usize;
-                    out_row[base + tz - ox] = 255;
+                    out_row[base + tz - ox] = 1;
                     word &= word - 1;
                 }
             }
