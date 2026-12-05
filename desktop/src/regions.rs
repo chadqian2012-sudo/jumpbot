@@ -93,6 +93,35 @@ unsafe fn pack_pixels_avx2(pixels: &[u8], width: usize, bits: &mut Vec<u64>) {
 }
 
 impl Mask {
+    pub(crate) fn zeros(width: usize, height: usize) -> Self {
+        let stride = width.div_ceil(64);
+        Self {
+            width,
+            height,
+            stride,
+            bits: vec![0u64; stride * height],
+        }
+    }
+
+    pub(crate) fn zeros_into(width: usize, height: usize, buf: &mut Vec<u64>) -> Self {
+        let stride = width.div_ceil(64);
+        let mut bits = std::mem::take(buf);
+        let len = stride * height;
+        bits.resize(len, 0);
+        bits[..len].fill(0);
+        Self {
+            width,
+            height,
+            stride,
+            bits,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn row_words_mut(&mut self, y: usize) -> &mut [u64] {
+        &mut self.bits[y * self.stride..(y + 1) * self.stride]
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.bits.iter().all(|&w| w == 0)
     }
@@ -350,6 +379,50 @@ impl Mask {
         }
     }
 
+    pub(crate) fn write_subrect_bytes(
+        &self,
+        ox: usize,
+        oy: usize,
+        w: usize,
+        h: usize,
+        out: &mut [u8],
+    ) {
+        debug_assert_eq!(out.len(), w * h);
+        out.fill(0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let end_x = ox + w;
+        let first_w = ox / 64;
+        let last_w = (end_x - 1) / 64;
+        for dy in 0..h {
+            let row_bits = &self.bits[(oy + dy) * self.stride..][..self.stride];
+            let out_row = &mut out[dy * w..(dy + 1) * w];
+            for (wi, &raw) in row_bits.iter().enumerate().take(last_w + 1).skip(first_w) {
+                if raw == 0 {
+                    continue;
+                }
+                let bit_lo = ox.saturating_sub(wi * 64);
+                let bit_hi = (end_x - wi * 64).min(64);
+                let mut word = raw & (u64::MAX << bit_lo) & (u64::MAX >> (64 - bit_hi));
+                if word == 0 {
+                    continue;
+                }
+                if word == u64::MAX && bit_lo == 0 && bit_hi == 64 {
+                    let dst_off = wi * 64 - ox;
+                    out_row[dst_off..dst_off + 64].fill(255);
+                    continue;
+                }
+                let base = wi * 64;
+                while word != 0 {
+                    let tz = word.trailing_zeros() as usize;
+                    out_row[base + tz - ox] = 255;
+                    word &= word - 1;
+                }
+            }
+        }
+    }
+
     pub(crate) fn write_bytes(&self, out: &mut [u8]) {
         debug_assert_eq!(out.len(), self.width * self.height);
         out.fill(0);
@@ -402,7 +475,7 @@ impl Mask {
         PieceRegions { mask: self, stats }
     }
 
-    fn paint_span(&mut self, y: usize, x: usize, end: usize, fill: bool) {
+    pub(crate) fn paint_span(&mut self, y: usize, x: usize, end: usize, fill: bool) {
         let row = &mut self.bits[y * self.stride..][..self.stride];
         let last = (end - 1) / 64;
         for (i, word) in row.iter_mut().enumerate().take(last + 1).skip(x / 64) {
@@ -730,6 +803,27 @@ impl BlockRegionsRef<'_> {
             let span = &self.spans[cur as usize];
             let base = (span.y - by) * self.width;
             mask[base + span.x..base + span.end].fill(value);
+            cur = self.span_next[cur as usize];
+        }
+    }
+
+    pub(crate) fn paint_component_into_mask(
+        &self,
+        id: usize,
+        bx: usize,
+        by: usize,
+        pad: usize,
+        dst: &mut Mask,
+    ) {
+        let mut cur = self.span_heads[id];
+        while cur != u32::MAX {
+            let span = &self.spans[cur as usize];
+            dst.paint_span(
+                span.y - by + pad,
+                span.x - bx + pad,
+                span.end - bx + pad,
+                true,
+            );
             cur = self.span_next[cur as usize];
         }
     }

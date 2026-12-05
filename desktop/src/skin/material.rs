@@ -2,23 +2,30 @@
 use super::*;
 use crate::regions::{Mask, RegionScratch};
 use opencv::core::Size;
-use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct MaterialScratch {
     raw_plane: Vec<u8>,
     plane_bytes: Vec<u8>,
-    detail_1ch_ring: [Vec<u16>; 3],
-    detail_3ch_ring: [Vec<[u16; 3]>; 3],
+    detail_ring: [Vec<u16>; 3],
     head_detail: Vec<u8>,
     body_detail: Vec<u8>,
     flecks: Vec<u8>,
     masked: Vec<u8>,
+    horiz_u16: Vec<u16>,
+    col_sum_u16: Vec<u16>,
     horiz_u32: Vec<u32>,
-    col_sum: Vec<u32>,
-    padded: Vec<u8>,
+    col_sum_u32: Vec<u32>,
+    mask_bits: Vec<u64>,
     cropped: Vec<u8>,
     remaining: Vec<u8>,
+    border_colors: Vec<u32>,
+    bg_colors: Vec<[u8; 3]>,
+}
+
+pub(super) struct CachedMaterial {
+    mat: Vec<u8>,
+    can_have_substantial: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -255,9 +262,15 @@ pub(super) fn recover_heads(
         & Rect::new(0, 0, lab.cols as i32, lab.rows as i32);
     let (roi_w, roi_h) = (roi.width as usize, roi.height as usize);
     material_plane_roi_into(lab, roi, &sample, &mut mat_scratch.raw_plane);
-    let mut mask = Mask::from_pixels(&mat_scratch.raw_plane, roi_w, roi_h);
+    let mut mask = Mask::from_pixels_into(
+        &mat_scratch.raw_plane,
+        roi_w,
+        roi_h,
+        &mut mat_scratch.mask_bits,
+    );
     mask.close_rect(1, morph_scratch);
     if mask.is_empty() {
+        mask.recycle(&mut mat_scratch.mask_bits);
         return Ok(Vec::new());
     }
     let (sub_x, sub_y, b_w, b_h) = (
@@ -281,17 +294,29 @@ pub(super) fn recover_heads(
         })
     };
     if !has_interior_candidate {
+        mask.recycle(&mut mat_scratch.mask_bits);
         return Ok(Vec::new());
     }
     mat_scratch.plane_bytes.resize(roi_w * roi_h, 0);
     mask.write_bytes(&mut mat_scratch.plane_bytes);
+    mask.recycle(&mut mat_scratch.mask_bits);
     let plane_mat =
         Mat::new_rows_cols_with_bytes::<u8>(roi.height, roi.width, &mat_scratch.plane_bytes)?;
     let core_total = sample.core_count as f64;
+    let min_hits = 0.6 * core_total;
     let mut heads = Vec::new();
     for c in contours_raw(&plane_mat, imgproc::RETR_EXTERNAL, roi.tl())? {
         let pts = c.as_slice();
-        if pts.is_empty() || !inside(bounds_of(pts) - roi.tl(), roi.size()) {
+        if pts.is_empty() {
+            continue;
+        }
+        let cb = bounds_of(pts);
+        if !inside(cb - roi.tl(), roi.size()) {
+            continue;
+        }
+        let ix = (cb.br().x.min(b.br().x) - cb.x.max(b.x)).max(0) as usize;
+        let iy = (cb.br().y.min(b.br().y) - cb.y.max(b.y)).max(0) as usize;
+        if ((ix * iy) as f64) < min_hits {
             continue;
         }
         let component = filled(pts, roi)?;
@@ -306,7 +331,7 @@ pub(super) fn recover_heads(
                 .filter(|(&a, &b)| a != 0 && b != 0)
                 .count();
         }
-        if (hits as f64) >= 0.6 * core_total {
+        if (hits as f64) >= min_hits {
             heads.push(pts.to_vec());
         }
     }
@@ -327,7 +352,7 @@ fn repaired_contours(
     mat_scratch: &mut MaterialScratch,
     accept_bounds: &impl Fn(Rect) -> bool,
 ) -> CvResult<Vec<Contour>> {
-    let regions = plane.regions_with(region_scratch);
+    let regions = plane.spans_with(region_scratch);
     let size = Size::new(w as i32, h as i32);
     let pad = width as usize;
     let radius = (width as usize) / 2;
@@ -339,30 +364,12 @@ fn repaired_contours(
         }
         let (bw_u, bh_u) = (bw as usize, bh as usize);
         let (pw, ph) = (bw_u + 2 * pad, bh_u + 2 * pad);
-        mat_scratch.padded.resize(pw * ph, 0);
-        mat_scratch.padded.fill(0);
-        let id = i as i32;
-        for dy in 0..bh_u {
-            let src_start = (by as usize + dy) * w + bx as usize;
-            let dst_start = (dy + pad) * pw + pad;
-            for (&lbl, dst) in regions.labels[src_start..src_start + bw_u]
-                .iter()
-                .zip(&mut mat_scratch.padded[dst_start..dst_start + bw_u])
-            {
-                if lbl == id {
-                    *dst = 255;
-                }
-            }
-        }
-        let mut m = Mask::from_pixels(&mat_scratch.padded, pw, ph);
+        let mut m = Mask::zeros_into(pw, ph, &mut mat_scratch.mask_bits);
+        regions.paint_component_into_mask(i, bx as usize, by as usize, pad, &mut m);
         m.close_rect(radius, morph_scratch);
-        m.write_bytes(&mut mat_scratch.padded);
         mat_scratch.cropped.resize(bw_u * bh_u, 0);
-        for dy in 0..bh_u {
-            let src_start = (dy + pad) * pw + pad;
-            mat_scratch.cropped[dy * bw_u..(dy + 1) * bw_u]
-                .copy_from_slice(&mat_scratch.padded[src_start..src_start + bw_u]);
-        }
+        m.write_subrect_bytes(pad, pad, bw_u, bh_u, &mut mat_scratch.cropped);
+        m.recycle(&mut mat_scratch.mask_bits);
         let cropped_mat = Mat::new_rows_cols_with_bytes::<u8>(bh, bw, &mat_scratch.cropped)?;
         for c in contours_raw(&cropped_mat, imgproc::RETR_EXTERNAL, b.tl() + origin)? {
             out.push(c.to_vec());
@@ -386,34 +393,124 @@ fn reflect101(mut i: isize, len: isize) -> usize {
     i as usize
 }
 
-/// Bit-exact 3x3 GaussianBlur(sigma=0, BORDER_REFLECT_101 | BORDER_ISOLATED) + absdiff for 1-channel u8 ROI.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detail_horiz_row_avx2(row: &[u8], dst: &mut [u16]) {
+    use std::arch::x86_64::*;
+    let w = row.len();
+    dst[0] = u16::from(row[0]) * 2 + u16::from(row[1]) * 2;
+    let mut x = 1usize;
+    while x + 16 < w {
+        let l = _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(x - 1).cast()));
+        let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(x).cast()));
+        let r = _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(x + 1).cast()));
+        let sum = _mm256_add_epi16(_mm256_add_epi16(l, r), _mm256_slli_epi16::<1>(c));
+        _mm256_storeu_si256(dst.as_mut_ptr().add(x).cast(), sum);
+        x += 16;
+    }
+    while x + 1 < w {
+        dst[x] = u16::from(row[x - 1]) + u16::from(row[x]) * 2 + u16::from(row[x + 1]);
+        x += 1;
+    }
+    dst[w - 1] = u16::from(row[w - 2]) * 2 + u16::from(row[w - 1]) * 2;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detail_vert_row_avx2(
+    r_u: &[u16],
+    r_c: &[u16],
+    r_d: &[u16],
+    s_row: &[u8],
+    o_row: &mut [u8],
+    max_into: bool,
+) {
+    use std::arch::x86_64::*;
+    let w = o_row.len();
+    let eight = _mm256_set1_epi16(8);
+    let mut x = 0usize;
+    while x + 16 <= w {
+        let u = _mm256_loadu_si256(r_u.as_ptr().add(x).cast());
+        let c = _mm256_loadu_si256(r_c.as_ptr().add(x).cast());
+        let d = _mm256_loadu_si256(r_d.as_ptr().add(x).cast());
+        let sum = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(u, d), _mm256_slli_epi16::<1>(c)),
+            eight,
+        );
+        let blur16 = _mm256_srli_epi16::<4>(sum);
+        let blur8 = _mm_packus_epi16(
+            _mm256_castsi256_si128(blur16),
+            _mm256_extracti128_si256::<1>(blur16),
+        );
+        let s8 = _mm_loadu_si128(s_row.as_ptr().add(x).cast());
+        let diff = _mm_or_si128(_mm_subs_epu8(s8, blur8), _mm_subs_epu8(blur8, s8));
+        if max_into {
+            let prev = _mm_loadu_si128(o_row.as_ptr().add(x).cast());
+            _mm_storeu_si128(o_row.as_mut_ptr().add(x).cast(), _mm_max_epu8(prev, diff));
+        } else {
+            _mm_storeu_si128(o_row.as_mut_ptr().add(x).cast(), diff);
+        }
+        x += 16;
+    }
+    if max_into {
+        while x < w {
+            let blur = ((r_u[x] + r_c[x] * 2 + r_d[x] + 8) >> 4) as u8;
+            o_row[x] = o_row[x].max(s_row[x].abs_diff(blur));
+            x += 1;
+        }
+    } else {
+        while x < w {
+            let blur = ((r_u[x] + r_c[x] * 2 + r_d[x] + 8) >> 4) as u8;
+            o_row[x] = s_row[x].abs_diff(blur);
+            x += 1;
+        }
+    }
+}
+
+/// Bit-exact 3x3 GaussianBlur(sigma=0, BORDER_REFLECT_101 | BORDER_ISOLATED) + absdiff
+/// for a 1-channel u8 ROI. When `max_into` is true, takes elementwise max with existing `out`.
 fn detail_1ch_roi_into(
     src: &[u8],
     src_stride: usize,
     roi: Rect,
     ring: &mut [Vec<u16>; 3],
     out: &mut Vec<u8>,
+    max_into: bool,
 ) {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let (ox, oy) = (roi.x as usize, roi.y as usize);
-    out.resize(w * h, 0);
+    if !max_into {
+        out.resize(w * h, 0);
+    } else {
+        debug_assert_eq!(out.len(), w * h);
+    }
     if w == 0 || h == 0 {
         return;
     }
     for r in ring.iter_mut() {
         r.resize(w, 0);
     }
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
     let horiz_row = |dy: usize, dst: &mut [u16]| {
         let row = &src[(oy + dy) * src_stride + ox..][..w];
         if w == 1 {
             dst[0] = u16::from(row[0]) * 4;
-        } else {
-            dst[0] = u16::from(row[0]) * 2 + u16::from(row[1]) * 2;
-            for x in 1..w - 1 {
-                dst[x] = u16::from(row[x - 1]) + u16::from(row[x]) * 2 + u16::from(row[x + 1]);
-            }
-            dst[w - 1] = u16::from(row[w - 2]) * 2 + u16::from(row[w - 1]) * 2;
+            return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && w >= 18 {
+            // SAFETY: AVX2 support verified and `row.len() == dst.len() == w >= 18`.
+            unsafe { detail_horiz_row_avx2(row, dst) };
+            return;
+        }
+        dst[0] = u16::from(row[0]) * 2 + u16::from(row[1]) * 2;
+        for x in 1..w - 1 {
+            dst[x] = u16::from(row[x - 1]) + u16::from(row[x]) * 2 + u16::from(row[x + 1]);
+        }
+        dst[w - 1] = u16::from(row[w - 2]) * 2 + u16::from(row[w - 1]) * 2;
     };
     horiz_row(0, &mut ring[0]);
     if h > 1 {
@@ -442,97 +539,22 @@ fn detail_1ch_roi_into(
         let r_d = ring[y_d % 3].as_slice();
         let s_row = &src[(oy + dy) * src_stride + ox..][..w];
         let o_row = &mut out[dy * w..][..w];
-        for x in 0..w {
-            let blur = ((r_u[x] + r_c[x] * 2 + r_d[x] + 8) >> 4) as u8;
-            o_row[x] = s_row[x].abs_diff(blur);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && w >= 16 {
+            // SAFETY: AVX2 support verified and all slices have length `w`.
+            unsafe { detail_vert_row_avx2(r_u, r_c, r_d, s_row, o_row, max_into) };
+            continue;
         }
-    }
-}
-
-/// Bit-exact 3x3 GaussianBlur(sigma=0, BORDER_REFLECT_101 | BORDER_ISOLATED) + absdiff + channel-max for 3-channel Lab ROI.
-fn detail_3ch_roi_into(
-    lab: LabView<'_>,
-    roi: Rect,
-    ring: &mut [Vec<[u16; 3]>; 3],
-    out: &mut Vec<u8>,
-) {
-    let (w, h) = (roi.width as usize, roi.height as usize);
-    out.resize(w * h, 0);
-    if w == 0 || h == 0 {
-        return;
-    }
-    for r in ring.iter_mut() {
-        r.resize(w, [0; 3]);
-    }
-    let (lab_cols, ox, oy) = (lab.cols, roi.x as usize, roi.y as usize);
-    let horiz_row = |dy: usize, dst: &mut [[u16; 3]]| {
-        let row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
-        if w == 1 {
-            let p = row[0];
-            dst[0] = [
-                u16::from(p[0]) * 4,
-                u16::from(p[1]) * 4,
-                u16::from(p[2]) * 4,
-            ];
-        } else {
-            let (p0, p1) = (row[0], row[1]);
-            dst[0] = [
-                u16::from(p0[0]) * 2 + u16::from(p1[0]) * 2,
-                u16::from(p0[1]) * 2 + u16::from(p1[1]) * 2,
-                u16::from(p0[2]) * 2 + u16::from(p1[2]) * 2,
-            ];
-            for x in 1..w - 1 {
-                let (pl, pc, pr) = (row[x - 1], row[x], row[x + 1]);
-                dst[x] = [
-                    u16::from(pl[0]) + u16::from(pc[0]) * 2 + u16::from(pr[0]),
-                    u16::from(pl[1]) + u16::from(pc[1]) * 2 + u16::from(pr[1]),
-                    u16::from(pl[2]) + u16::from(pc[2]) * 2 + u16::from(pr[2]),
-                ];
+        if max_into {
+            for x in 0..w {
+                let blur = ((r_u[x] + r_c[x] * 2 + r_d[x] + 8) >> 4) as u8;
+                o_row[x] = o_row[x].max(s_row[x].abs_diff(blur));
             }
-            let (pl, pr) = (row[w - 2], row[w - 1]);
-            dst[w - 1] = [
-                u16::from(pl[0]) * 2 + u16::from(pr[0]) * 2,
-                u16::from(pl[1]) * 2 + u16::from(pr[1]) * 2,
-                u16::from(pl[2]) * 2 + u16::from(pr[2]) * 2,
-            ];
-        }
-    };
-    horiz_row(0, &mut ring[0]);
-    if h > 1 {
-        horiz_row(1, &mut ring[1]);
-    }
-    for dy in 0..h {
-        if dy + 1 < h && dy + 1 >= 2 {
-            horiz_row(dy + 1, &mut ring[(dy + 1) % 3]);
-        }
-        let y_u = if h == 1 {
-            0
-        } else if dy == 0 {
-            1
         } else {
-            dy - 1
-        };
-        let y_d = if h == 1 {
-            0
-        } else if dy + 1 == h {
-            h - 2
-        } else {
-            dy + 1
-        };
-        let r_u = ring[y_u % 3].as_slice();
-        let r_c = ring[dy % 3].as_slice();
-        let r_d = ring[y_d % 3].as_slice();
-        let s_row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
-        let o_row = &mut out[dy * w..][..w];
-        for x in 0..w {
-            let p = s_row[x];
-            let b0 = ((r_u[x][0] + r_c[x][0] * 2 + r_d[x][0] + 8) >> 4) as u8;
-            let b1 = ((r_u[x][1] + r_c[x][1] * 2 + r_d[x][1] + 8) >> 4) as u8;
-            let b2 = ((r_u[x][2] + r_c[x][2] * 2 + r_d[x][2] + 8) >> 4) as u8;
-            o_row[x] = p[0]
-                .abs_diff(b0)
-                .max(p[1].abs_diff(b1))
-                .max(p[2].abs_diff(b2));
+            for x in 0..w {
+                let blur = ((r_u[x] + r_c[x] * 2 + r_d[x] + 8) >> 4) as u8;
+                o_row[x] = s_row[x].abs_diff(blur);
+            }
         }
     }
 }
@@ -541,16 +563,108 @@ fn detail_3ch_roi_into(
 fn detail_1ch_roi(src: &[u8], src_stride: usize, roi: Rect) -> Vec<u8> {
     let mut ring = Default::default();
     let mut out = Vec::new();
-    detail_1ch_roi_into(src, src_stride, roi, &mut ring, &mut out);
+    detail_1ch_roi_into(src, src_stride, roi, &mut ring, &mut out, false);
     out
 }
 
 #[cfg(test)]
-fn detail_3ch_roi(lab: LabView<'_>, roi: Rect) -> Vec<u8> {
+fn detail_3ch_planar_roi(
+    lab_l: &[u8],
+    lab_a: &[u8],
+    lab_b: &[u8],
+    src_stride: usize,
+    roi: Rect,
+) -> Vec<u8> {
     let mut ring = Default::default();
     let mut out = Vec::new();
-    detail_3ch_roi_into(lab, roi, &mut ring, &mut out);
+    detail_1ch_roi_into(lab_l, src_stride, roi, &mut ring, &mut out, false);
+    detail_1ch_roi_into(lab_a, src_stride, roi, &mut ring, &mut out, true);
+    detail_1ch_roi_into(lab_b, src_stride, roi, &mut ring, &mut out, true);
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_u16_row_avx2(acc: &mut [u16], src: &[u16]) {
+    use std::arch::x86_64::*;
+    let w = acc.len();
+    let mut x = 0usize;
+    while x + 16 <= w {
+        let a = _mm256_loadu_si256(acc.as_ptr().add(x).cast());
+        let b = _mm256_loadu_si256(src.as_ptr().add(x).cast());
+        _mm256_storeu_si256(acc.as_mut_ptr().add(x).cast(), _mm256_add_epi16(a, b));
+        x += 16;
+    }
+    while x < w {
+        acc[x] += src[x];
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn density_pack_and_step_u16_avx2(
+    mat_row: &[u8],
+    col_sum: &mut [u16],
+    row_words: &mut [u64],
+    min_sum: u16,
+    next_rows: Option<(&[u16], &[u16])>,
+) {
+    use std::arch::x86_64::*;
+    let w = mat_row.len();
+    let v_thresh_m1 = _mm256_set1_epi16((min_sum - 1) as i16);
+    let zero128 = _mm_setzero_si128();
+    let mut x = 0usize;
+    if let Some((row_out, row_in)) = next_rows {
+        while x + 16 <= w {
+            let vsum = _mm256_loadu_si256(col_sum.as_ptr().add(x).cast());
+            let ge16 = _mm256_cmpgt_epi16(vsum, v_thresh_m1);
+            let ge8 = _mm_packs_epi16(
+                _mm256_castsi256_si128(ge16),
+                _mm256_extracti128_si256::<1>(ge16),
+            );
+            let vm = _mm_loadu_si128(mat_row.as_ptr().add(x).cast());
+            let kept = _mm_andnot_si128(_mm_cmpeq_epi8(vm, zero128), ge8);
+            let bits16 = _mm_movemask_epi8(kept) as u16;
+            if bits16 != 0 {
+                row_words[x / 64] |= u64::from(bits16) << (x % 64);
+            }
+            let vout = _mm256_loadu_si256(row_out.as_ptr().add(x).cast());
+            let vin = _mm256_loadu_si256(row_in.as_ptr().add(x).cast());
+            let updated = _mm256_sub_epi16(_mm256_add_epi16(vsum, vin), vout);
+            _mm256_storeu_si256(col_sum.as_mut_ptr().add(x).cast(), updated);
+            x += 16;
+        }
+        while x < w {
+            if mat_row[x] != 0 && col_sum[x] >= min_sum {
+                row_words[x / 64] |= 1u64 << (x % 64);
+            }
+            col_sum[x] = col_sum[x] + row_in[x] - row_out[x];
+            x += 1;
+        }
+    } else {
+        while x + 16 <= w {
+            let vsum = _mm256_loadu_si256(col_sum.as_ptr().add(x).cast());
+            let ge16 = _mm256_cmpgt_epi16(vsum, v_thresh_m1);
+            let ge8 = _mm_packs_epi16(
+                _mm256_castsi256_si128(ge16),
+                _mm256_extracti128_si256::<1>(ge16),
+            );
+            let vm = _mm_loadu_si128(mat_row.as_ptr().add(x).cast());
+            let kept = _mm_andnot_si128(_mm_cmpeq_epi8(vm, zero128), ge8);
+            let bits16 = _mm_movemask_epi8(kept) as u16;
+            if bits16 != 0 {
+                row_words[x / 64] |= u64::from(bits16) << (x % 64);
+            }
+            x += 16;
+        }
+        while x < w {
+            if mat_row[x] != 0 && col_sum[x] >= min_sum {
+                row_words[x / 64] |= 1u64 << (x % 64);
+            }
+            x += 1;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,81 +676,193 @@ fn density_region_mask(
     coverage: f64,
     width: i32,
     morph_scratch: &mut Vec<u64>,
-    horiz: &mut Vec<u32>,
-    col_sum: &mut Vec<u32>,
-    masked: &mut Vec<u8>,
+    mat_scratch: &mut MaterialScratch,
 ) -> Mask {
     let r = (width as isize) / 2;
     let ru = r as usize;
     let wi = w as isize;
     let hi = h as isize;
-    horiz.resize(w * h, 0);
-    for y in 0..h {
-        let row = &flecks[y * w..][..w];
-        let dst = &mut horiz[y * w..][..w];
-        if w > 2 * ru + 1 {
-            for (x, slot) in dst.iter_mut().enumerate().take(ru + 1) {
-                let xi = x as isize;
-                let mut sum = 0u32;
-                for dx in -r..=r {
-                    sum += u32::from(row[reflect101(xi + dx, wi)] != 0);
+    let ww = (width as u32) * (width as u32);
+    let scale = 1.0f32 / ww as f32;
+    let threshold = (coverage * 0.6).clamp(0.25, 0.5) as f32;
+    // Exact integer threshold matching `(sum as f32) * scale >= threshold` for all `sum in 0..=ww`.
+    let mut min_sum = (threshold * ww as f32).floor().max(0.0) as u32;
+    while min_sum > 0 && ((min_sum - 1) as f32) * scale >= threshold {
+        min_sum -= 1;
+    }
+    while min_sum <= ww && (min_sum as f32) * scale < threshold {
+        min_sum += 1;
+    }
+    if min_sum > ww || w == 0 || h == 0 {
+        return Mask::zeros(w, h);
+    }
+    if width <= 181 && min_sum > 0 {
+        let min_sum_u16 = min_sum as u16;
+        mat_scratch.horiz_u16.resize(w * h, 0);
+        for y in 0..h {
+            let row = &flecks[y * w..][..w];
+            let dst = &mut mat_scratch.horiz_u16[y * w..][..w];
+            if w > 2 * ru + 1 {
+                for (x, slot) in dst.iter_mut().enumerate().take(ru + 1) {
+                    let xi = x as isize;
+                    let mut sum = 0u16;
+                    for dx in -r..=r {
+                        sum += u16::from(row[reflect101(xi + dx, wi)] != 0);
+                    }
+                    *slot = sum;
                 }
-                *slot = sum;
-            }
-            let mut sum = dst[ru];
-            for x in (ru + 1)..(w - ru) {
-                sum = sum + u32::from(row[x + ru] != 0) - u32::from(row[x - ru - 1] != 0);
-                dst[x] = sum;
-            }
-            for (x, slot) in dst.iter_mut().enumerate().skip(w - ru) {
-                let xi = x as isize;
-                let mut sum = 0u32;
-                for dx in -r..=r {
-                    sum += u32::from(row[reflect101(xi + dx, wi)] != 0);
+                let mut sum = dst[ru];
+                for x in (ru + 1)..(w - ru) {
+                    sum = sum + u16::from(row[x + ru] != 0) - u16::from(row[x - ru - 1] != 0);
+                    dst[x] = sum;
                 }
-                *slot = sum;
-            }
-        } else {
-            for (x, slot) in dst.iter_mut().enumerate() {
-                let xi = x as isize;
-                let mut sum = 0u32;
-                for dx in -r..=r {
-                    sum += u32::from(row[reflect101(xi + dx, wi)] != 0);
+                for (x, slot) in dst.iter_mut().enumerate().skip(w - ru) {
+                    let xi = x as isize;
+                    let mut sum = 0u16;
+                    for dx in -r..=r {
+                        sum += u16::from(row[reflect101(xi + dx, wi)] != 0);
+                    }
+                    *slot = sum;
                 }
-                *slot = sum;
+            } else {
+                for (x, slot) in dst.iter_mut().enumerate() {
+                    let xi = x as isize;
+                    let mut sum = 0u16;
+                    for dx in -r..=r {
+                        sum += u16::from(row[reflect101(xi + dx, wi)] != 0);
+                    }
+                    *slot = sum;
+                }
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
+        mat_scratch.col_sum_u16.resize(w, 0);
+        mat_scratch.col_sum_u16.fill(0);
+        for dy in -r..=r {
+            let row = &mat_scratch.horiz_u16[reflect101(dy, hi) * w..][..w];
+            #[cfg(target_arch = "x86_64")]
+            if avx2 && w >= 16 {
+                // SAFETY: AVX2 support verified and slices have length `w`.
+                unsafe { add_u16_row_avx2(&mut mat_scratch.col_sum_u16, row) };
+                continue;
+            }
+            for (acc, &v) in mat_scratch.col_sum_u16.iter_mut().zip(row) {
+                *acc += v;
+            }
+        }
+        let mut mask = Mask::zeros(w, h);
+        for y in 0..h {
+            let mat_row = &material[y * w..][..w];
+            let row_words = mask.row_words_mut(y);
+            let next_rows = if y + 1 < h {
+                let yi = y as isize;
+                let row_out = &mat_scratch.horiz_u16[reflect101(yi - r, hi) * w..][..w];
+                let row_in = &mat_scratch.horiz_u16[reflect101(yi + r + 1, hi) * w..][..w];
+                Some((row_out, row_in))
+            } else {
+                None
+            };
+            #[cfg(target_arch = "x86_64")]
+            if avx2 && w >= 16 {
+                // SAFETY: AVX2 support verified, slices have length `w`, `min_sum_u16 >= 1`,
+                // and `width <= 181` guarantees `col_sum <= 32761 < i16::MAX`.
+                unsafe {
+                    density_pack_and_step_u16_avx2(
+                        mat_row,
+                        &mut mat_scratch.col_sum_u16,
+                        row_words,
+                        min_sum_u16,
+                        next_rows,
+                    );
+                }
+                continue;
+            }
+            for (x, (&m, &sum)) in mat_row
+                .iter()
+                .zip(mat_scratch.col_sum_u16.iter())
+                .enumerate()
+            {
+                if m != 0 && sum >= min_sum_u16 {
+                    row_words[x / 64] |= 1u64 << (x % 64);
+                }
+            }
+            if let Some((row_out, row_in)) = next_rows {
+                for ((acc, &vo), &vi) in mat_scratch
+                    .col_sum_u16
+                    .iter_mut()
+                    .zip(row_out)
+                    .zip(row_in)
+                {
+                    *acc = *acc + vi - vo;
+                }
+            }
+        }
+        if !mask.is_empty() {
+            mask.close_rect(1, morph_scratch);
+            mask.open_rect(ru, morph_scratch);
+            mask.close_rect(ru, morph_scratch);
+        }
+        return mask;
     }
-    let scale = 1.0f32 / (width * width) as f32;
-    let threshold = (coverage * 0.6).clamp(0.25, 0.5) as f32;
-    col_sum.resize(w, 0);
-    col_sum.fill(0);
+
+    // Large-kernel fallback (`width > 181`).
+    mat_scratch.horiz_u32.resize(w * h, 0);
+    for y in 0..h {
+        let row = &flecks[y * w..][..w];
+        let dst = &mut mat_scratch.horiz_u32[y * w..][..w];
+        for (x, slot) in dst.iter_mut().enumerate() {
+            let xi = x as isize;
+            let mut sum = 0u32;
+            for dx in -r..=r {
+                sum += u32::from(row[reflect101(xi + dx, wi)] != 0);
+            }
+            *slot = sum;
+        }
+    }
+    mat_scratch.col_sum_u32.resize(w, 0);
+    mat_scratch.col_sum_u32.fill(0);
     for dy in -r..=r {
-        let row = &horiz[reflect101(dy, hi) * w..][..w];
-        for (acc, &v) in col_sum.iter_mut().zip(row) {
+        let row = &mat_scratch.horiz_u32[reflect101(dy, hi) * w..][..w];
+        for (acc, &v) in mat_scratch.col_sum_u32.iter_mut().zip(row) {
             *acc += v;
         }
     }
-    masked.resize(w * h, 0);
-    masked.fill(0);
+    let mut mask = Mask::zeros(w, h);
     for y in 0..h {
         let mat_row = &material[y * w..][..w];
-        let out_row = &mut masked[y * w..][..w];
-        for ((&m, &sum), dst) in mat_row.iter().zip(col_sum.iter()).zip(out_row.iter_mut()) {
-            if m != 0 && (sum as f32) * scale >= threshold {
-                *dst = 255;
+        let row_words = mask.row_words_mut(y);
+        for (x, (&m, &sum)) in mat_row
+            .iter()
+            .zip(mat_scratch.col_sum_u32.iter())
+            .enumerate()
+        {
+            if m != 0 && sum >= min_sum {
+                row_words[x / 64] |= 1u64 << (x % 64);
             }
         }
         if y + 1 < h {
             let yi = y as isize;
-            let row_out = &horiz[reflect101(yi - r, hi) * w..][..w];
-            let row_in = &horiz[reflect101(yi + r + 1, hi) * w..][..w];
-            for ((acc, &vo), &vi) in col_sum.iter_mut().zip(row_out).zip(row_in) {
+            let row_out = &mat_scratch.horiz_u32[reflect101(yi - r, hi) * w..][..w];
+            let row_in = &mat_scratch.horiz_u32[reflect101(yi + r + 1, hi) * w..][..w];
+            for ((acc, &vo), &vi) in mat_scratch
+                .col_sum_u32
+                .iter_mut()
+                .zip(row_out)
+                .zip(row_in)
+            {
                 *acc = *acc + vi - vo;
             }
         }
     }
-    substantial_mask(masked, w, h, width, morph_scratch)
+    if !mask.is_empty() {
+        mask.close_rect(1, morph_scratch);
+        mask.open_rect(ru, morph_scratch);
+        mask.close_rect(ru, morph_scratch);
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -649,9 +875,7 @@ fn density_region_bytes(
     width: i32,
     morph_scratch: &mut Vec<u64>,
 ) -> Vec<u8> {
-    let mut horiz = Vec::new();
-    let mut col_sum = Vec::new();
-    let mut masked = Vec::new();
+    let mut ms = MaterialScratch::default();
     let m = density_region_mask(
         material,
         flecks,
@@ -660,9 +884,7 @@ fn density_region_bytes(
         coverage,
         width,
         morph_scratch,
-        &mut horiz,
-        &mut col_sum,
-        &mut masked,
+        &mut ms,
     );
     let mut out = vec![0u8; w * h];
     m.write_bytes(&mut out);
@@ -671,8 +893,10 @@ fn density_region_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn texture_planes(
-    lab: LabView<'_>,
+    lab_cols: usize,
     lab_l: &[u8],
+    lab_a: &[u8],
+    lab_b: &[u8],
     head: Rect,
     roi: Rect,
     sample: &Material,
@@ -682,14 +906,14 @@ fn texture_planes(
     mat_scratch: &mut MaterialScratch,
     planes: &mut Vec<Mask>,
 ) {
-    let lab_cols = lab.cols;
     let (rw, rh) = (roi.width as usize, roi.height as usize);
     detail_1ch_roi_into(
         lab_l,
         lab_cols,
         head,
-        &mut mat_scratch.detail_1ch_ring,
+        &mut mat_scratch.detail_ring,
         &mut mat_scratch.head_detail,
+        false,
     );
     let mut bins = [0; 256];
     for (&v, &selected) in mat_scratch.head_detail.iter().zip(&sample.core) {
@@ -707,6 +931,7 @@ fn texture_planes(
         hits as f64 / core_size
     };
     let grain = median_bin(&bins, sample.core_count as i32);
+    let mut computed_roi_l = false;
     if grain >= 1. {
         let threshold_f = (grain * 0.5).clamp(2., 4.);
         let threshold_u8 = threshold_f.ceil() as u8;
@@ -715,9 +940,11 @@ fn texture_planes(
             lab_l,
             lab_cols,
             roi,
-            &mut mat_scratch.detail_1ch_ring,
+            &mut mat_scratch.detail_ring,
             &mut mat_scratch.body_detail,
+            false,
         );
+        computed_roi_l = true;
         mat_scratch.flecks.resize(rw * rh, 0);
         mat_scratch.masked.resize(rw * rh, 0);
         for ((&d, &m), (fl, mk)) in mat_scratch
@@ -746,32 +973,64 @@ fn texture_planes(
             width,
             morph_scratch,
         ));
-        planes.push(density_region_mask(
+        let flecks = std::mem::take(&mut mat_scratch.flecks);
+        let density_mask = density_region_mask(
             mat,
-            &mat_scratch.flecks,
+            &flecks,
             rw,
             rh,
             cov,
             width,
             morph_scratch,
-            &mut mat_scratch.horiz_u32,
-            &mut mat_scratch.col_sum,
-            &mut mat_scratch.masked,
-        ));
+            mat_scratch,
+        );
+        mat_scratch.flecks = flecks;
+        planes.push(density_mask);
     }
-    detail_3ch_roi_into(
-        lab,
+    // `head_detail` already contains L-channel detail; accumulate a and b via elementwise max.
+    detail_1ch_roi_into(
+        lab_a,
+        lab_cols,
         head,
-        &mut mat_scratch.detail_3ch_ring,
+        &mut mat_scratch.detail_ring,
         &mut mat_scratch.head_detail,
+        true,
+    );
+    detail_1ch_roi_into(
+        lab_b,
+        lab_cols,
+        head,
+        &mut mat_scratch.detail_ring,
+        &mut mat_scratch.head_detail,
+        true,
     );
     let fine = coverage(&mat_scratch.head_detail, 1);
     if fine >= 0.6 {
-        detail_3ch_roi_into(
-            lab,
+        if !computed_roi_l {
+            detail_1ch_roi_into(
+                lab_l,
+                lab_cols,
+                roi,
+                &mut mat_scratch.detail_ring,
+                &mut mat_scratch.body_detail,
+                false,
+            );
+        }
+        detail_1ch_roi_into(
+            lab_a,
+            lab_cols,
             roi,
-            &mut mat_scratch.detail_3ch_ring,
+            &mut mat_scratch.detail_ring,
             &mut mat_scratch.body_detail,
+            true,
+        );
+        detail_1ch_roi_into(
+            lab_b,
+            lab_cols,
+            roi,
+            &mut mat_scratch.detail_ring,
+            &mut mat_scratch.body_detail,
+            true,
         );
         mat_scratch.flecks.resize(rw * rh, 0);
         for (&d, fl) in mat_scratch
@@ -781,18 +1040,19 @@ fn texture_planes(
         {
             *fl = 255 * u8::from(d >= 1);
         }
-        planes.push(density_region_mask(
+        let flecks = std::mem::take(&mut mat_scratch.flecks);
+        let density_mask = density_region_mask(
             mat,
-            &mat_scratch.flecks,
+            &flecks,
             rw,
             rh,
             fine,
             width,
             morph_scratch,
-            &mut mat_scratch.horiz_u32,
-            &mut mat_scratch.col_sum,
-            &mut mat_scratch.masked,
-        ));
+            mat_scratch,
+        );
+        mat_scratch.flecks = flecks;
+        planes.push(density_mask);
     }
 }
 
@@ -804,27 +1064,44 @@ fn without_backdrop_mask(
     material: &[u8],
     width: i32,
     morph_scratch: &mut Vec<u64>,
-    remaining: &mut Vec<u8>,
+    mat_scratch: &mut MaterialScratch,
 ) -> Mask {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let (lab_cols, ox, oy) = (lab.cols, roi.x as usize, roi.y as usize);
-    let mut counts = BTreeMap::new();
+    mat_scratch.border_colors.clear();
+    mat_scratch.border_colors.reserve(h * 4);
     for dy in 0..h {
         let row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
         for x in [0, 1, w - 2, w - 1] {
-            *counts.entry(row[x]).or_insert(0) += 1;
+            let p = row[x];
+            mat_scratch
+                .border_colors
+                .push(u32::from_le_bytes([p[0], p[1], p[2], 0]));
         }
     }
-    let bg_colors: Vec<[u8; 3]> = counts
-        .into_iter()
-        .filter_map(|(color, count)| (count >= width).then_some(color))
-        .collect();
-    remaining.clear();
-    remaining.extend_from_slice(material);
-    if !bg_colors.is_empty() {
+    mat_scratch.border_colors.sort_unstable();
+    mat_scratch.bg_colors.clear();
+    let len = mat_scratch.border_colors.len();
+    let mut idx = 0;
+    while idx < len {
+        let c = mat_scratch.border_colors[idx];
+        let mut end = idx + 1;
+        while end < len && mat_scratch.border_colors[end] == c {
+            end += 1;
+        }
+        if (end - idx) as i32 >= width {
+            let [l, a, b, _] = c.to_le_bytes();
+            mat_scratch.bg_colors.push([l, a, b]);
+        }
+        idx = end;
+    }
+    mat_scratch.remaining.clear();
+    mat_scratch.remaining.extend_from_slice(material);
+    if !mat_scratch.bg_colors.is_empty() {
+        let bg_colors = mat_scratch.bg_colors.as_slice();
         for dy in 0..h {
             let lab_row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
-            let rem_row = &mut remaining[dy * w..][..w];
+            let rem_row = &mut mat_scratch.remaining[dy * w..][..w];
             for (p, dst) in lab_row.iter().zip(rem_row.iter_mut()) {
                 if *dst != 0
                     && bg_colors.iter().any(|&[l, a, b]| {
@@ -836,7 +1113,7 @@ fn without_backdrop_mask(
             }
         }
     }
-    substantial_mask(remaining, w, h, width, morph_scratch)
+    substantial_mask(&mat_scratch.remaining, w, h, width, morph_scratch)
 }
 
 #[cfg(test)]
@@ -847,8 +1124,8 @@ fn without_backdrop_roi(
     width: i32,
     morph_scratch: &mut Vec<u64>,
 ) -> Vec<u8> {
-    let mut rem = Vec::new();
-    let m = without_backdrop_mask(lab, roi, material, width, morph_scratch, &mut rem);
+    let mut ms = MaterialScratch::default();
+    let m = without_backdrop_mask(lab, roi, material, width, morph_scratch, &mut ms);
     let mut out = vec![0u8; (roi.width * roi.height) as usize];
     m.write_bytes(&mut out);
     out
@@ -858,14 +1135,20 @@ fn without_backdrop_roi(
 pub(super) fn visit_bodies(
     lab: LabView<'_>,
     lab_l: &[u8],
+    lab_a: &[u8],
+    lab_b: &[u8],
     head: Rect,
     sample: &Material,
-    cached_mat: &mut Option<(Rect, Vec<u8>)>,
+    cached_mat: &mut Option<CachedMaterial>,
     backdrop: bool,
     mut original_found: bool,
+    sel_height: i32,
+    sel_min_foot: f64,
+    origin_y: i32,
     morph_scratch: &mut Vec<u64>,
     region_scratch: &mut RegionScratch,
     mat_scratch: &mut MaterialScratch,
+    hull_scratch: &mut HullScratch,
     accept_bounds: impl Fn(Rect) -> bool,
     mut measure: impl FnMut(&Shape, &mut Vec<u64>) -> CvResult<bool>,
 ) -> CvResult<()> {
@@ -880,18 +1163,19 @@ pub(super) fn visit_bodies(
     }
     let roi = Rect::new(left, top, right - left, bottom - top);
     let (rw, rh) = (roi.width as usize, roi.height as usize);
-    if cached_mat.is_none() {
-        let mut buf = Vec::new();
-        material_plane_roi_into(lab, roi, sample, &mut buf);
-        *cached_mat = Some((roi, buf));
-    }
-    let mat = cached_mat.as_ref().unwrap().1.as_slice();
     let cap = (round(f64::from(lab.cols as i32) * 7. / 553.) | 1).max(3);
     let repair = (round(d * 0.20) | 1).clamp(3, cap);
     let width = (round(d * 0.14) | 1).max(3);
     let mut planes = Vec::new();
     let mut material_count = 0;
     if backdrop {
+        let Some(cache) = cached_mat.as_ref() else {
+            return Ok(());
+        };
+        if !cache.can_have_substantial {
+            return Ok(());
+        }
+        let mat = cache.mat.as_slice();
         let edge_has_fg = (0..rh).any(|dy| {
             let row = &mat[dy * rw..][..rw];
             row[0] != 0 || row[1] != 0 || row[rw - 2] != 0 || row[rw - 1] != 0
@@ -905,41 +1189,77 @@ pub(super) fn visit_bodies(
             mat,
             width,
             morph_scratch,
-            &mut mat_scratch.remaining,
+            mat_scratch,
         ));
     } else {
+        if cached_mat.is_none() {
+            let mut buf = Vec::new();
+            material_plane_roi_into(lab, roi, sample, &mut buf);
+            *cached_mat = Some(CachedMaterial {
+                mat: buf,
+                can_have_substantial: false,
+            });
+        }
+        let cache = cached_mat.as_mut().unwrap();
+        let mat = cache.mat.as_slice();
         let base_mask = Mask::from_pixels(mat, rw, rh);
-        if !base_mask.is_empty() {
-            let mut m3 = base_mask.clone();
-            m3.close_rect(1, morph_scratch);
-            planes.push(m3);
-            if repair > 3 {
-                let mut mr = base_mask;
-                mr.close_rect((repair as usize) / 2, morph_scratch);
-                planes.push(mr);
-            }
+        if base_mask.is_empty() {
+            cache.can_have_substantial = false;
+            return Ok(());
+        }
+        let mut m3 = base_mask.clone();
+        m3.close_rect(1, morph_scratch);
+        // Every texture and backdrop plane has the form `substantial(X)` with `X ⊆ mat`,
+        // so by morphological monotonicity every component of any texture/backdrop plane is
+        // contained in a component of `sub = substantial(mat, width)`.
+        let r_sub = (width as usize) / 2;
+        let mut sub = m3.clone();
+        sub.open_rect(r_sub, morph_scratch);
+        sub.close_rect(r_sub, morph_scratch);
+        let min_foot_y = f64::from(sel_height) * sel_min_foot;
+        let can_have_substantial = !sub.is_empty() && {
+            let spans = sub.spans_with(region_scratch);
+            spans.stats.iter().skip(1).any(|&[bx, by, bw, bh, _]| {
+                f64::from(bw) / d >= 0.55
+                    && f64::from(bh) / d >= 1.15
+                    && f64::from(by) <= d * 0.35
+                    && f64::from(by + bh + roi.y + origin_y) >= min_foot_y
+                    && f64::from(bx + roi.x) <= cx
+                    && f64::from(bx + bw + roi.x) >= cx
+            })
+        };
+        cache.can_have_substantial = can_have_substantial;
+        planes.push(m3);
+        if repair > 3 {
+            let mut mr = base_mask;
+            mr.close_rect((repair as usize) / 2, morph_scratch);
+            planes.push(mr);
         }
         material_count = planes.len();
-        texture_planes(
-            lab,
-            lab_l,
-            head,
-            roi,
-            sample,
-            mat,
-            width,
-            morph_scratch,
-            mat_scratch,
-            &mut planes,
-        );
+        if can_have_substantial {
+            texture_planes(
+                lab.cols,
+                lab_l,
+                lab_a,
+                lab_b,
+                head,
+                roi,
+                sample,
+                mat,
+                width,
+                morph_scratch,
+                mat_scratch,
+                &mut planes,
+            );
+        }
     }
-    let mut visit = |pts: &[Point], ms: &mut Vec<u64>| -> CvResult<bool> {
+    let mut visit = |pts: &[Point], ms: &mut Vec<u64>, hs: &mut HullScratch| -> CvResult<bool> {
         if pts.is_empty() {
             return Ok(false);
         }
         let b = bounds_of(pts);
         if inside(b - roi.tl(), roi.size()) && accept_bounds(b) {
-            let (_, area) = hull(pts);
+            let area = hull_area_with(pts, hs);
             if area >= 20. {
                 let solidity = contour_area_pts(pts) / area;
                 return measure(
@@ -959,11 +1279,21 @@ pub(super) fn visit_bodies(
         if plane.is_empty() || planes[..idx].iter().any(|prev| prev == plane) {
             continue;
         }
+        let has_candidate = {
+            let spans = plane.spans_with(region_scratch);
+            spans.stats.iter().skip(1).any(|&[bx, by, bw, bh, _]| {
+                let b = Rect::new(bx, by, bw, bh);
+                inside(b, roi.size()) && accept_bounds(b + roi.tl())
+            })
+        };
+        if !has_candidate {
+            continue;
+        }
         plane.write_bytes(&mut mat_scratch.plane_bytes);
         let plane_mat =
             Mat::new_rows_cols_with_bytes::<u8>(roi.height, roi.width, &mat_scratch.plane_bytes)?;
         for c in contours_raw(&plane_mat, imgproc::RETR_EXTERNAL, roi.tl())? {
-            original_found |= visit(c.as_slice(), morph_scratch)?;
+            original_found |= visit(c.as_slice(), morph_scratch, hull_scratch)?;
         }
     }
     // An accepted original rules out all repairs for this head. Still visit
@@ -988,7 +1318,7 @@ pub(super) fn visit_bodies(
                 mat_scratch,
                 &accept_bounds,
             )? {
-                visit(&c, morph_scratch)?;
+                visit(&c, morph_scratch, hull_scratch)?;
             }
         }
     }
@@ -998,6 +1328,7 @@ pub(super) fn visit_bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn reference_morph(src: &impl ToInputArray, op: i32, width: i32) -> CvResult<Mat> {
         let mut out = Mat::default();
@@ -1201,13 +1532,19 @@ mod tests {
         let mut ms = Vec::new();
         for &(full_w, full_h, rx, ry, rw, rh) in &[
             (20i32, 16i32, 2, 1, 15, 13),
+            (24, 18, 2, 1, 16, 14),
+            (26, 18, 2, 1, 18, 14),
+            (72, 34, 3, 2, 64, 29),
             (72, 34, 3, 2, 65, 29),
+            (92, 34, 3, 2, 81, 27),
             (10, 10, 4, 4, 1, 1),
             (10, 10, 3, 3, 2, 2),
         ] {
             let roi = Rect::new(rx, ry, rw, rh);
             let mut lab = Mat::zeros(full_h, full_w, core::CV_8UC3)?.to_mat()?;
             let mut lab_l = vec![0u8; (full_w * full_h) as usize];
+            let mut lab_a = vec![0u8; (full_w * full_h) as usize];
+            let mut lab_b = vec![0u8; (full_w * full_h) as usize];
             let data = lab.data_typed_mut::<Vec3b>()?;
             for (i, p) in data.iter_mut().enumerate() {
                 let l = ((i * 53 + i / 7) % 256) as u8;
@@ -1215,6 +1552,8 @@ mod tests {
                 let b = ((i * 97 + 13) % 256) as u8;
                 *p = Vec3b::from([l, a, b]);
                 lab_l[i] = l;
+                lab_a[i] = a;
+                lab_b[i] = b;
             }
             let lab_roi = lab.roi(roi)?;
             let mut l_ch = Mat::default();
@@ -1225,29 +1564,44 @@ mod tests {
                 "detail_1ch {rw}x{rh}"
             );
             assert_eq!(
-                detail_3ch_roi(lab_view(&lab)?, roi).as_slice(),
+                detail_3ch_planar_roi(&lab_l, &lab_a, &lab_b, full_w as usize, roi).as_slice(),
                 reference_detail(&lab_roi)?.data_bytes()?,
                 "detail_3ch {rw}x{rh}"
             );
             if rw >= 3 && rh >= 3 {
                 let n = (rw * rh) as usize;
-                let mat_bytes: Vec<u8> = (0..n).map(|i| 255 * u8::from((i * 7 + i / 11) % 3 != 0)).collect();
-                let fleck_bytes: Vec<u8> = (0..n).map(|i| 255 * u8::from((i * 13 + i / 5) % 2 == 0)).collect();
+                let mat_bytes: Vec<u8> = (0..n)
+                    .map(|i| 255 * u8::from((i * 7 + i / 11) % 3 != 0))
+                    .collect();
+                let fleck_bytes: Vec<u8> = (0..n)
+                    .map(|i| 255 * u8::from((i * 13 + i / 5) % 2 == 0))
+                    .collect();
                 let mat_cv = Mat::new_rows_cols_with_bytes::<u8>(rh, rw, &mat_bytes)?;
                 let fleck_cv = Mat::new_rows_cols_with_bytes::<u8>(rh, rw, &fleck_bytes)?;
                 for width in [3, 5, 7] {
                     assert_eq!(
-                        close_bytes(&mat_bytes, rw as usize, rh as usize, width, &mut ms).as_slice(),
+                        close_bytes(&mat_bytes, rw as usize, rh as usize, width, &mut ms)
+                            .as_slice(),
                         reference_morph(&mat_cv, imgproc::MORPH_CLOSE, width)?.data_bytes()?,
                         "close {rw}x{rh} w={width}"
                     );
                     assert_eq!(
-                        substantial_bytes(&mat_bytes, rw as usize, rh as usize, width, &mut ms).as_slice(),
+                        substantial_bytes(&mat_bytes, rw as usize, rh as usize, width, &mut ms)
+                            .as_slice(),
                         reference_substantial(&mat_cv, width)?.data_bytes()?,
                         "substantial {rw}x{rh} w={width}"
                     );
                     assert_eq!(
-                        density_region_bytes(&mat_bytes, &fleck_bytes, rw as usize, rh as usize, 0.72, width, &mut ms).as_slice(),
+                        density_region_bytes(
+                            &mat_bytes,
+                            &fleck_bytes,
+                            rw as usize,
+                            rh as usize,
+                            0.72,
+                            width,
+                            &mut ms,
+                        )
+                        .as_slice(),
                         reference_density_region(&mat_cv, &fleck_cv, 0.72, width)?.data_bytes()?,
                         "density {rw}x{rh} w={width}"
                     );

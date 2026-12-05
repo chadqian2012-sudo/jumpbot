@@ -39,36 +39,87 @@ fn gray_cv(p: &[u8]) -> u8 {
 unsafe fn bgr_row_to_gray_avx2(row: &[u8], out: &mut [u8], cv_weights: bool) {
     use std::arch::x86_64::*;
     let w = out.len();
-    let lo = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-    let hi = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
-    let byte = _mm256_set1_epi32(255);
-    let (cb, cg, cr, round) = if cv_weights {
+    // Both 128-bit lanes have 4 BGR pixels starting at lane byte 0.
+    let shuf_bg0 = _mm256_setr_epi8(
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1,
+    );
+    let shuf_r0 = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+    );
+    // Low lane has 4 pixels at offset 0; high lane has 4 pixels at offset 4 (avoids over-read).
+    let shuf_bg1 = _mm256_setr_epi8(
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
+        4, -1, 5, -1, 7, -1, 8, -1, 10, -1, 11, -1, 13, -1, 14, -1,
+    );
+    let shuf_r1 = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
+        6, -1, -1, -1, 9, -1, -1, -1, 12, -1, -1, -1, 15, -1, -1, -1,
+    );
+    let (w_bg, w_r, round) = if cv_weights {
         (
-            _mm256_set1_epi32(1868),
-            _mm256_set1_epi32(9617),
+            _mm256_set1_epi32((9617 << 16) | 1868),
             _mm256_set1_epi32(4899),
             _mm256_set1_epi32(8192),
         )
     } else {
         (
-            _mm256_set1_epi32(3735),
-            _mm256_set1_epi32(19235),
+            _mm256_set1_epi32((19235 << 16) | 3735),
             _mm256_set1_epi32(9798),
             _mm256_set1_epi32(16384),
         )
     };
     let mut x = 0usize;
-    while x + 8 <= w {
+    while x + 16 <= w {
         let p = row.as_ptr().add(3 * x);
-        let a = _mm_shuffle_epi8(_mm_loadu_si128(p.cast()), lo);
-        let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(8).cast()), hi);
-        let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
-        let blue = _mm256_and_si256(packed, byte);
-        let green = _mm256_and_si256(_mm256_srli_epi32::<8>(packed), byte);
-        let red = _mm256_srli_epi32::<16>(packed);
+        let v0 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+            _mm_loadu_si128(p.add(12).cast()),
+        );
+        let v1 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.add(24).cast())),
+            _mm_loadu_si128(p.add(32).cast()),
+        );
+        let s0 = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_bg0), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_r0), w_r),
+            ),
+            round,
+        );
+        let s1 = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_bg1), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_r1), w_r),
+            ),
+            round,
+        );
+        let (g0, g1) = if cv_weights {
+            (_mm256_srli_epi32::<14>(s0), _mm256_srli_epi32::<14>(s1))
+        } else {
+            (_mm256_srli_epi32::<15>(s0), _mm256_srli_epi32::<15>(s1))
+        };
+        let w01 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(g0, g1));
+        let bytes = _mm_packus_epi16(
+            _mm256_castsi256_si128(w01),
+            _mm256_extracti128_si256::<1>(w01),
+        );
+        _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), bytes);
+        x += 16;
+    }
+    if x + 8 <= w {
+        let p = row.as_ptr().add(3 * x);
+        let v = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+            _mm_loadu_si128(p.add(8).cast()),
+        );
         let sum = _mm256_add_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(blue, cb), _mm256_mullo_epi32(green, cg)),
-            _mm256_add_epi32(_mm256_mullo_epi32(red, cr), round),
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_bg1), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_r1), w_r),
+            ),
+            round,
         );
         let g32 = if cv_weights {
             _mm256_srli_epi32::<14>(sum)
@@ -99,30 +150,71 @@ unsafe fn bgr_row_to_gray_avx2(row: &[u8], out: &mut [u8], cv_weights: bool) {
 unsafe fn bgr_row_add_gray_cv_u32_avx2(row: &[u8], acc: &mut [u32]) {
     use std::arch::x86_64::*;
     let w = acc.len();
-    let lo = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-    let hi = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
-    let byte = _mm256_set1_epi32(255);
-    let cb = _mm256_set1_epi32(1868);
-    let cg = _mm256_set1_epi32(9617);
-    let cr = _mm256_set1_epi32(4899);
+    let shuf_bg0 = _mm256_setr_epi8(
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1,
+    );
+    let shuf_r0 = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+    );
+    let shuf_bg1 = _mm256_setr_epi8(
+        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
+        4, -1, 5, -1, 7, -1, 8, -1, 10, -1, 11, -1, 13, -1, 14, -1,
+    );
+    let shuf_r1 = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
+        6, -1, -1, -1, 9, -1, -1, -1, 12, -1, -1, -1, 15, -1, -1, -1,
+    );
+    let w_bg = _mm256_set1_epi32((9617 << 16) | 1868);
+    let w_r = _mm256_set1_epi32(4899);
     let round = _mm256_set1_epi32(8192);
     let mut x = 0usize;
-    while x + 8 <= w {
+    while x + 16 <= w {
         let p = row.as_ptr().add(3 * x);
-        let a = _mm_shuffle_epi8(_mm_loadu_si128(p.cast()), lo);
-        let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(8).cast()), hi);
-        let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
-        let blue = _mm256_and_si256(packed, byte);
-        let green = _mm256_and_si256(_mm256_srli_epi32::<8>(packed), byte);
-        let red = _mm256_srli_epi32::<16>(packed);
-        let sum = _mm256_add_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(blue, cb), _mm256_mullo_epi32(green, cg)),
-            _mm256_add_epi32(_mm256_mullo_epi32(red, cr), round),
+        let v0 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+            _mm_loadu_si128(p.add(12).cast()),
         );
-        let g32 = _mm256_srli_epi32::<14>(sum);
+        let v1 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.add(24).cast())),
+            _mm_loadu_si128(p.add(32).cast()),
+        );
+        let g0 = _mm256_srli_epi32::<14>(_mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_bg0), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_r0), w_r),
+            ),
+            round,
+        ));
+        let g1 = _mm256_srli_epi32::<14>(_mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_bg1), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_r1), w_r),
+            ),
+            round,
+        ));
+        let dst0 = acc.as_mut_ptr().add(x).cast();
+        let dst1 = acc.as_mut_ptr().add(x + 8).cast();
+        _mm256_storeu_si256(dst0, _mm256_add_epi32(_mm256_loadu_si256(dst0), g0));
+        _mm256_storeu_si256(dst1, _mm256_add_epi32(_mm256_loadu_si256(dst1), g1));
+        x += 16;
+    }
+    if x + 8 <= w {
+        let p = row.as_ptr().add(3 * x);
+        let v = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+            _mm_loadu_si128(p.add(8).cast()),
+        );
+        let g32 = _mm256_srli_epi32::<14>(_mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_bg1), w_bg),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_r1), w_r),
+            ),
+            round,
+        ));
         let dst = acc.as_mut_ptr().add(x).cast();
-        let prev = _mm256_loadu_si256(dst);
-        _mm256_storeu_si256(dst, _mm256_add_epi32(prev, g32));
+        _mm256_storeu_si256(dst, _mm256_add_epi32(_mm256_loadu_si256(dst), g32));
         x += 8;
     }
     for (p, dst) in row[3 * x..].as_chunks::<3>().0.iter().zip(&mut acc[x..]) {
@@ -4558,5 +4650,31 @@ mod tests {
         assert!(!bad.has_dark_center(&cfg));
         let empty_tpl = ButtonTemplate::new(0, 0, Vec::new());
         assert!(!empty_tpl.is_active(100, 100));
+    }
+
+    #[test]
+    fn bgr_row_to_gray_avx2_matches_scalar_and_opencv_across_tail_lengths() {
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 63, 64, 67] {
+            let bgr: Vec<u8> = (0..n)
+                .flat_map(|i| {
+                    let b = ((i * 53 + 11) % 256) as u8;
+                    let g = ((i * 97 + 193) % 256) as u8;
+                    let r = ((i * 131 + 29) % 256) as u8;
+                    [b, g, r]
+                })
+                .collect();
+            for cv_weights in [false, true] {
+                let mut got = vec![0u8; n];
+                let mut exp = vec![0u8; n];
+                bgr_row_to_gray(&bgr, &mut got, cv_weights, true);
+                bgr_row_to_gray(&bgr, &mut exp, cv_weights, false);
+                assert_eq!(got, exp, "bgr_row_to_gray n={n} cv_weights={cv_weights}");
+            }
+            let mut acc_got: Vec<u32> = (0..n).map(|i| (i as u32) * 7 + 3).collect();
+            let mut acc_exp = acc_got.clone();
+            bgr_row_add_gray_cv_u32(&bgr, &mut acc_got, true);
+            bgr_row_add_gray_cv_u32(&bgr, &mut acc_exp, false);
+            assert_eq!(acc_got, acc_exp, "bgr_row_add_gray_cv_u32 n={n}");
+        }
     }
 }
