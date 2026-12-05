@@ -3669,7 +3669,7 @@ pub struct Screen {
 }
 static OPENCV_THREADS: Mutex<Option<i32>> = Mutex::new(None);
 
-fn configure_opencv_threads(threads: i32) -> Result<()> {
+pub(crate) fn configure_opencv_threads(threads: i32) -> Result<()> {
     let mut guard = OPENCV_THREADS.lock().unwrap_or_else(|e| e.into_inner());
     if *guard != Some(threads) {
         core::set_num_threads(threads).map_err(|e| e.to_string())?;

@@ -77,11 +77,12 @@ pub fn run() -> Result<()> {
                 let (normalized, rows) = capture.resized_for_recognition(&cfg)?;
                 let f = normalized.as_ref().unwrap_or(&capture);
                 let cleaned = rows.outline_cleaned();
-                let (mut d, times) = measure_image(o.bench_repeat, || {
+                let mut d = crate::vision::Detection::default();
+                let ((), times) = measure_image(o.bench_repeat, || {
                     vision.reset_prior();
                     let t = Instant::now();
-                    let d = vision.detect_with_outline_cleaned(f, cleaned)?;
-                    Ok((d, t.elapsed().as_secs_f64() * 1e6))
+                    vision.detect_into_with_outline_cleaned(f, cleaned, &mut d)?;
+                    Ok(((), t.elapsed().as_secs_f64() * 1e6))
                 })?;
                 let mut row = timing.detection(&d, None);
                 row["calibrated_dist_px"] = row["dist_px"].clone();

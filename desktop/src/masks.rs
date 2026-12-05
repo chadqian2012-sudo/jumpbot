@@ -1,9 +1,22 @@
 use crate::{Config, Frame};
+use std::{
+    mem::MaybeUninit,
+    sync::{Arc, OnceLock},
+};
 #[cfg(any(feature = "cuda", feature = "opencl"))]
 use std::{
     env,
     time::{Duration, Instant},
 };
+
+fn cached_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .saturating_sub(1)
+    })
+}
 
 #[cfg(target_arch = "x86_64")]
 #[path = "../native/masks_avx2.rs"]
@@ -48,8 +61,15 @@ fn tables(cfg: &Config) -> Tables {
     table
 }
 
-fn background_into(frame: &Frame, left: &mut Vec<f32>, right: &mut Vec<f32>, bg: &mut Vec<u8>) {
+fn background_into_tb(
+    frame: &Frame,
+    tb_outline: [usize; 2],
+    left: &mut Vec<f32>,
+    right: &mut Vec<f32>,
+    bg: &mut Vec<u8>,
+) {
     let (w, h) = (frame.width, frame.height);
+    let [top, bottom] = tb_outline;
     let band = (0.03 * w as f64).round_ties_even().max(3.) as usize;
     // NumPy's right slice starts at w-band; for w<band a negative start wraps.
     let right_start = if band <= w {
@@ -60,6 +80,23 @@ fn background_into(frame: &Frame, left: &mut Vec<f32>, right: &mut Vec<f32>, bg:
     left.resize(3 * h, 0.);
     right.resize(3 * h, 0.);
     jumpbot_vision::edge_medians(&frame.bgr, w, band.min(w), right_start, left, right);
+    if top > 0 && top < h {
+        let src_l = [left[top * 3], left[top * 3 + 1], left[top * 3 + 2]];
+        let src_r = [right[top * 3], right[top * 3 + 1], right[top * 3 + 2]];
+        for y in 0..top {
+            left[y * 3..y * 3 + 3].copy_from_slice(&src_l);
+            right[y * 3..y * 3 + 3].copy_from_slice(&src_r);
+        }
+    }
+    if bottom > 0 && bottom < h {
+        let ref_y = h - bottom - 1;
+        let src_l = [left[ref_y * 3], left[ref_y * 3 + 1], left[ref_y * 3 + 2]];
+        let src_r = [right[ref_y * 3], right[ref_y * 3 + 1], right[ref_y * 3 + 2]];
+        for y in h - bottom..h {
+            left[y * 3..y * 3 + 3].copy_from_slice(&src_l);
+            right[y * 3..y * 3 + 3].copy_from_slice(&src_r);
+        }
+    }
     let mut count = 0.;
     let (mut sy, mut syy) = (0., 0.);
     let (mut sums, mut products) = ([0.; 3], [0.; 3]);
@@ -112,6 +149,11 @@ fn background_into(frame: &Frame, left: &mut Vec<f32>, right: &mut Vec<f32>, bg:
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "opencl", test))]
+fn background_into(frame: &Frame, left: &mut Vec<f32>, right: &mut Vec<f32>, bg: &mut Vec<u8>) {
+    background_into_tb(frame, [0, 0], left, right, bg);
+}
+
 #[cfg(any(feature = "cuda", feature = "opencl"))]
 fn background(frame: &Frame) -> Vec<u8> {
     let (mut left, mut right, mut bg) = (Vec::new(), Vec::new(), Vec::new());
@@ -138,25 +180,26 @@ fn hsv(p: &[u8], table: &Tables) -> [i32; 3] {
     ]
 }
 
-fn scalar_row(
+fn scalar_row_uninit(
     row: &[u8],
     bg: &[u8],
     base: [i32; 3],
     table: &Tables,
-    piece: &mut [u8],
-    block: &mut [u8],
+    piece: &mut [MaybeUninit<u8>],
+    block: &mut [MaybeUninit<u8>],
 ) {
     let t = &table[512..];
     let [bh, bs, bv] = base;
     for ((p, piece), block) in row.as_chunks::<3>().0.iter().zip(piece).zip(block) {
         let [h, s, v] = hsv(p, table);
         let diff = (0..3).map(|c| i32::from(p[c].abs_diff(bg[c]))).sum::<i32>();
-        *piece = 255
-            * u8::from(
+        piece.write(
+            255 * u8::from(
                 ((s > t[9] && v < t[10]) || (v < 110 && s > 25)) && h >= t[11] && h <= t[12],
-            );
-        *block = 255
-            * u8::from(
+            ),
+        );
+        block.write(
+            255 * u8::from(
                 bv - v > t[1]
                     || ((h - bh).abs() > t[2] && s > t[3])
                     || s - bs > t[4]
@@ -164,10 +207,136 @@ fn scalar_row(
                     || (s < t[6] && v > t[7])
                     || diff > t[0]
                     || (t[13] != 0 && v - bv > t[8] && s <= bs),
-            );
+            ),
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cpu_with_pool_into(
+    frame: &Frame,
+    tb_outline: [usize; 2],
+    bg: &[u8],
+    table: &Tables,
+    rows: [usize; 2],
+    simd: bool,
+    pool: Option<&crate::screen::WorkPool>,
+    piece_out: &mut Vec<u8>,
+    block_out: &mut Vec<u8>,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    let total = w * h;
+    let [top_o, bot_o] = tb_outline;
+    let min_src_y = top_o.min(h.saturating_sub(1));
+    let max_src_y = h.saturating_sub(1 + bot_o);
+
+    piece_out.clear();
+    block_out.clear();
+    if piece_out.capacity() < total {
+        piece_out.reserve_exact(total);
+    }
+    if block_out.capacity() < total {
+        block_out.reserve_exact(total);
+    }
+    let piece_buf = &mut piece_out.spare_capacity_mut()[..total];
+    let block_buf = &mut block_out.spare_capacity_mut()[..total];
+
+    if rows[1] <= rows[0] {
+        piece_buf.fill(MaybeUninit::new(0));
+        block_buf.fill(MaybeUninit::new(0));
+        // SAFETY: all `total` elements initialized above.
+        unsafe {
+            piece_out.set_len(total);
+            block_out.set_len(total);
+        }
+        return;
+    }
+
+    let head = rows[0] * w;
+    let tail_start = rows[1] * w;
+    piece_buf[..head].fill(MaybeUninit::new(0));
+    block_buf[..head].fill(MaybeUninit::new(0));
+    piece_buf[tail_start..].fill(MaybeUninit::new(0));
+    block_buf[tail_start..].fill(MaybeUninit::new(0));
+
+    let active_rows = rows[1] - rows[0];
+    let n_threads = pool
+        .filter(|_| w.saturating_mul(active_rows) >= 65_536)
+        .map_or(1, |p| p.max_threads().min(active_rows))
+        .max(1);
+    if n_threads <= 1 {
+        for y in rows[0]..rows[1] {
+            let src_y = y.clamp(min_src_y, max_src_y);
+            let row = &frame.bgr[3 * w * src_y..3 * w * (src_y + 1)];
+            let color = &bg[3 * y..3 * y + 3];
+            let base = hsv(color, table);
+            let piece = &mut piece_buf[w * y..w * (y + 1)];
+            let block = &mut block_buf[w * y..w * (y + 1)];
+            #[cfg(target_arch = "x86_64")]
+            if simd {
+                // SAFETY: simd is only enabled after AVX2 runtime detection; row/mask lengths match `w`.
+                unsafe {
+                    avx2::row(row, color, base, table, piece, block);
+                }
+                continue;
+            }
+            scalar_row_uninit(row, color, base, table, piece, block);
+        }
+    } else {
+        struct Band<'a> {
+            y0: usize,
+            y1: usize,
+            piece: &'a mut [MaybeUninit<u8>],
+            block: &'a mut [MaybeUninit<u8>],
+        }
+        let mut bands = Vec::with_capacity(n_threads);
+        let mut rem_piece = &mut piece_buf[head..tail_start];
+        let mut rem_block = &mut block_buf[head..tail_start];
+        for b in 0..n_threads {
+            let y0 = rows[0] + b * active_rows / n_threads;
+            let y1 = rows[0] + (b + 1) * active_rows / n_threads;
+            let span = (y1 - y0) * w;
+            let (piece, rest_p) = rem_piece.split_at_mut(span);
+            rem_piece = rest_p;
+            let (block, rest_b) = rem_block.split_at_mut(span);
+            rem_block = rest_b;
+            bands.push(Band {
+                y0,
+                y1,
+                piece,
+                block,
+            });
+        }
+        let bgr = &frame.bgr;
+        pool.unwrap().for_each_mut(&mut bands, |_, band| {
+            for (ly, y) in (band.y0..band.y1).enumerate() {
+                let src_y = y.clamp(min_src_y, max_src_y);
+                let row = &bgr[3 * w * src_y..3 * w * (src_y + 1)];
+                let color = &bg[3 * y..3 * y + 3];
+                let base = hsv(color, table);
+                let piece = &mut band.piece[w * ly..w * (ly + 1)];
+                let block = &mut band.block[w * ly..w * (ly + 1)];
+                #[cfg(target_arch = "x86_64")]
+                if simd {
+                    // SAFETY: simd is only enabled after AVX2 runtime detection; row/mask lengths match `w`.
+                    unsafe {
+                        avx2::row(row, color, base, table, piece, block);
+                    }
+                    continue;
+                }
+                scalar_row_uninit(row, color, base, table, piece, block);
+            }
+        });
+    }
+    // SAFETY: `[..head]`, `[head..tail_start]`, and `[tail_start..total]` are all initialized.
+    unsafe {
+        piece_out.set_len(total);
+        block_out.set_len(total);
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "opencl", test))]
 fn cpu_with_pool(
     frame: &Frame,
     bg: &[u8],
@@ -176,79 +345,20 @@ fn cpu_with_pool(
     simd: bool,
     pool: Option<&crate::screen::WorkPool>,
 ) -> Pair {
-    let w = frame.width;
-    let mut pair = (vec![0; w * frame.height], vec![0; w * frame.height]);
-    if rows[1] <= rows[0] {
-        return pair;
-    }
-    let active_rows = rows[1] - rows[0];
-    let n_threads = pool
-        .filter(|_| w.saturating_mul(active_rows) >= 65_536)
-        .map_or(1, |p| p.max_threads().min(active_rows))
-        .max(1);
-    if n_threads <= 1 {
-        for y in rows[0]..rows[1] {
-            let row = &frame.bgr[3 * w * y..3 * w * (y + 1)];
-            let color = &bg[3 * y..3 * y + 3];
-            let base = hsv(color, table);
-            let piece = &mut pair.0[w * y..w * (y + 1)];
-            let block = &mut pair.1[w * y..w * (y + 1)];
-            #[cfg(target_arch = "x86_64")]
-            if simd {
-                // simd can only be set after AVX2 runtime detection.
-                unsafe {
-                    avx2::row(row, color, base, table, piece, block);
-                }
-                continue;
-            }
-            scalar_row(row, color, base, table, piece, block);
-        }
-        return pair;
-    }
-    struct Band<'a> {
-        y0: usize,
-        y1: usize,
-        piece: &'a mut [u8],
-        block: &'a mut [u8],
-    }
-    let mut bands = Vec::with_capacity(n_threads);
-    let mut rem_piece = &mut pair.0[rows[0] * w..rows[1] * w];
-    let mut rem_block = &mut pair.1[rows[0] * w..rows[1] * w];
-    for b in 0..n_threads {
-        let y0 = rows[0] + b * active_rows / n_threads;
-        let y1 = rows[0] + (b + 1) * active_rows / n_threads;
-        let span = (y1 - y0) * w;
-        let (piece, rest_p) = rem_piece.split_at_mut(span);
-        rem_piece = rest_p;
-        let (block, rest_b) = rem_block.split_at_mut(span);
-        rem_block = rest_b;
-        bands.push(Band {
-            y0,
-            y1,
-            piece,
-            block,
-        });
-    }
-    let bgr = &frame.bgr;
-    pool.unwrap().for_each_mut(&mut bands, |_, band| {
-        for (ly, y) in (band.y0..band.y1).enumerate() {
-            let row = &bgr[3 * w * y..3 * w * (y + 1)];
-            let color = &bg[3 * y..3 * y + 3];
-            let base = hsv(color, table);
-            let piece = &mut band.piece[w * ly..w * (ly + 1)];
-            let block = &mut band.block[w * ly..w * (ly + 1)];
-            #[cfg(target_arch = "x86_64")]
-            if simd {
-                // simd can only be set after AVX2 runtime detection.
-                unsafe {
-                    avx2::row(row, color, base, table, piece, block);
-                }
-                continue;
-            }
-            scalar_row(row, color, base, table, piece, block);
-        }
-    });
-    pair
+    let mut piece = Vec::new();
+    let mut block = Vec::new();
+    cpu_with_pool_into(
+        frame,
+        [0, 0],
+        bg,
+        table,
+        rows,
+        simd,
+        pool,
+        &mut piece,
+        &mut block,
+    );
+    (piece, block)
 }
 
 #[cfg(any(feature = "cuda", feature = "opencl"))]
@@ -275,7 +385,7 @@ pub struct Masks {
     left: Vec<f32>,
     right: Vec<f32>,
     bg: Vec<u8>,
-    pool: Option<crate::screen::WorkPool>,
+    pool: Option<Arc<crate::screen::WorkPool>>,
     #[cfg(any(feature = "cuda", feature = "opencl"))]
     gpu: GpuSelection,
 }
@@ -360,6 +470,29 @@ impl Masks {
         self.last
     }
 
+    pub(crate) fn shared_pool(&mut self) -> Option<Arc<crate::screen::WorkPool>> {
+        let workers = cached_workers();
+        if workers == 0 {
+            return None;
+        }
+        Some(Arc::clone(
+            self.pool
+                .get_or_insert_with(|| Arc::new(crate::screen::WorkPool::new(workers))),
+        ))
+    }
+
+    pub(crate) fn is_cpu_only_path(&self) -> bool {
+        #[cfg(any(feature = "cuda", feature = "opencl"))]
+        {
+            matches!(self.mode, Mode::Cpu | Mode::Simd)
+                || (self.gpu.devices.is_some() && self.gpu.chosen.is_none())
+        }
+        #[cfg(not(any(feature = "cuda", feature = "opencl")))]
+        {
+            true
+        }
+    }
+
     #[cfg(any(feature = "cuda", feature = "opencl"))]
     fn select(&mut self, f: &Frame, rows: [usize; 2]) {
         if self.gpu.devices.is_none() {
@@ -387,15 +520,12 @@ impl Masks {
         if self.mode == Mode::Auto {
             let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
             let pool_min = 262_144;
-            let workers = std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(4))
-                .saturating_sub(1);
+            let workers = cached_workers();
+            if workers > 0 && active_px >= pool_min && self.pool.is_none() {
+                self.pool = Some(Arc::new(crate::screen::WorkPool::new(workers)));
+            }
             let pool = if workers > 0 && active_px >= pool_min {
-                Some(
-                    self.pool
-                        .get_or_insert_with(|| crate::screen::WorkPool::new(workers))
-                        as &crate::screen::WorkPool,
-                )
+                self.pool.as_deref()
             } else {
                 None
             };
@@ -448,6 +578,19 @@ impl Masks {
     }
 
     pub fn compute(&mut self, f: &Frame) -> Result<Pair, String> {
+        let mut piece = Vec::new();
+        let mut block = Vec::new();
+        self.compute_into_tb(f, [0, 0], &mut piece, &mut block)?;
+        Ok((piece, block))
+    }
+
+    pub(crate) fn compute_into_tb(
+        &mut self,
+        f: &Frame,
+        tb_outline: [usize; 2],
+        piece_out: &mut Vec<u8>,
+        block_out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         if !f.valid() || f.width * f.height > (i32::MAX as usize) / 3 {
             return Err("Invalid packed BGR frame dimensions".into());
         }
@@ -470,7 +613,7 @@ impl Masks {
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
             Instant::now()
         };
-        background_into(f, &mut self.left, &mut self.right, &mut self.bg);
+        background_into_tb(f, tb_outline, &mut self.left, &mut self.right, &mut self.bg);
         #[cfg(any(feature = "cuda", feature = "opencl"))]
         if let Some(i) = self.gpu.chosen {
             let devices = self.gpu.devices.as_mut().unwrap();
@@ -492,7 +635,9 @@ impl Masks {
                             }
                         }
                     }
-                    return Ok(pair);
+                    *piece_out = pair.0;
+                    *block_out = pair.1;
+                    return Ok(());
                 }
                 Err(e) => {
                     eprintln!("{} failed: {e}; retrying on CPU", d.name);
@@ -518,26 +663,27 @@ impl Masks {
         self.last = if self.simd { "simd" } else { "cpu" };
         let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
         let pool_min = 262_144;
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(4))
-            .saturating_sub(1);
+        let workers = cached_workers();
+        if workers > 0 && active_px >= pool_min && self.pool.is_none() {
+            self.pool = Some(Arc::new(crate::screen::WorkPool::new(workers)));
+        }
         let pool = if workers > 0 && active_px >= pool_min {
-            Some(
-                self.pool
-                    .get_or_insert_with(|| crate::screen::WorkPool::new(workers))
-                    as &crate::screen::WorkPool,
-            )
+            self.pool.as_deref()
         } else {
             None
         };
-        Ok(cpu_with_pool(
+        cpu_with_pool_into(
             f,
+            tb_outline,
             &self.bg,
             &self.table,
             rows,
             self.simd,
             pool,
-        ))
+            piece_out,
+            block_out,
+        );
+        Ok(())
     }
 }
 

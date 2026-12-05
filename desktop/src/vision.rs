@@ -24,7 +24,7 @@ pub struct Block {
     pub dot: Option<(f64, f64, i32)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Detection {
     pub piece: Option<Piece>,
     pub target: Option<Block>,
@@ -354,6 +354,22 @@ struct TargetScratch<'a> {
     region: &'a mut RegionScratch,
     face_mask: &'a mut Vec<u8>,
     dot_mask: &'a mut Vec<u8>,
+    piece_bits: &'a mut Vec<u64>,
+    block_bits: &'a mut Vec<u64>,
+}
+
+fn dot_roi_bounds(frame: &Frame, cx: f64, cy: f64, radius: f64) -> Option<[i32; 4]> {
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let fw = frame.width as f64;
+    let fh = frame.height as f64;
+    let x0 = (cx - radius).round_ties_even().clamp(0.0, fw) as i32;
+    let y0 = (cy - radius).round_ties_even().clamp(0.0, fh) as i32;
+    let x1 = ((cx + radius).round_ties_even() + 1.0).clamp(0.0, fw) as i32;
+    let y1 = ((cy + radius).round_ties_even() + 1.0).clamp(0.0, fh) as i32;
+    let bounds = [x0, y0, x1 - x0, y1 - y0];
+    (bounds[2] >= 6 && bounds[3] >= 6).then_some(bounds)
 }
 
 fn find_dot_if(
@@ -364,40 +380,24 @@ fn find_dot_if(
     mask: &mut Vec<u8>,
     accept: impl Fn(f64, f64) -> bool,
 ) -> Result<Option<(f64, f64, i32)>, String> {
-    let DotQuery {
-        cx,
-        cy,
-        radius,
-        painted,
-    } = query;
-    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+    let Some(bounds) = dot_roi_bounds(frame, query.cx, query.cy, query.radius) else {
         return Ok(None);
-    }
-    let fw = frame.width as f64;
-    let fh = frame.height as f64;
-    let x0 = (cx - radius).round_ties_even().clamp(0.0, fw) as i32;
-    let y0 = (cy - radius).round_ties_even().clamp(0.0, fh) as i32;
-    let x1 = ((cx + radius).round_ties_even() + 1.0).clamp(0.0, fw) as i32;
-    let y1 = ((cy + radius).round_ties_even() + 1.0).clamp(0.0, fh) as i32;
-    let bounds = [x0, y0, x1 - x0, y1 - y0];
-    if bounds[2] < 6 || bounds[3] < 6 {
-        return Ok(None);
-    }
-    let (w, h) = (bounds[2] as usize, bounds[3] as usize);
+    };
+    let [x0, y0, bw_roi, bh_roi] = bounds;
+    let (w, h) = (bw_roi as usize, bh_roi as usize);
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_dot_area = cfg.f("center_dot_min_area");
-    let max_dot_area = cfg.f("center_dot_max_area");
-    if painted && (min_value > 245 || max_sat < 0) {
+    if query.painted && (min_value > 245 || max_sat < 0) {
         return Ok(None);
     }
     mask.clear();
     mask.reserve(w * h);
     let sat_div = &*SAT_DIV;
     let mut fg_count = 0usize;
-    if painted {
+    if query.painted {
         // The unblended game marker has the same ink on bright and dark faces.
-        for row in y0..y1 {
+        for row in y0..y0 + bh_roi {
             let start = (row as usize * frame.width + x0 as usize) * 3;
             for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
                 let hit = *pixel == [245; 3];
@@ -406,11 +406,11 @@ fn find_dot_if(
             }
         }
     } else {
-        for row in y0..y1 {
+        for row in y0..y0 + bh_roi {
             let start = (row as usize * frame.width + x0 as usize) * 3;
             for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
-                let v = i32::from(*pixel.iter().max().unwrap());
-                let d = v - i32::from(*pixel.iter().min().unwrap());
+                let v = i32::from(pixel[0].max(pixel[1]).max(pixel[2]));
+                let d = v - i32::from(pixel[0].min(pixel[1]).min(pixel[2]));
                 let saturation = (d * sat_div[v as usize] + 2048) >> 12;
                 let hit = v >= min_value && saturation <= max_sat;
                 fg_count += usize::from(hit);
@@ -426,6 +426,119 @@ fn find_dot_if(
     if fg_count < min_fg {
         return Ok(None);
     }
+    Ok(find_dot_on_mask(
+        frame,
+        query,
+        bounds,
+        cfg,
+        region_scratch,
+        mask,
+        &accept,
+    ))
+}
+
+struct DotHit {
+    dot: (f64, f64, i32),
+    painted: bool,
+}
+
+fn find_dot_painted_or_bright_if(
+    frame: &Frame,
+    query: DotQuery,
+    cfg: &Config,
+    region_scratch: &mut RegionScratch,
+    mask: &mut Vec<u8>,
+    accept: impl Fn(f64, f64) -> bool,
+) -> Option<DotHit> {
+    let DotQuery { cx, cy, radius, .. } = query;
+    let bounds = dot_roi_bounds(frame, cx, cy, radius)?;
+    let [x0, y0, bw_roi, bh_roi] = bounds;
+    let (w, h) = (bw_roi as usize, bh_roi as usize);
+    let min_value = cfg.f("center_dot_val_min").ceil() as i32;
+    let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
+    let min_dot_area = cfg.f("center_dot_min_area");
+    let min_fg = if min_dot_area > 0.0 {
+        min_dot_area.ceil() as usize
+    } else {
+        1
+    };
+    let check_painted = min_value <= 245 && max_sat >= 0;
+    mask.clear();
+    mask.reserve(w * h);
+    let sat_div = &*SAT_DIV;
+    let (mut bright_fg, mut painted_fg) = (0usize, 0usize);
+    for row in y0..y0 + bh_roi {
+        let start = (row as usize * frame.width + x0 as usize) * 3;
+        for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
+            let v = i32::from(pixel[0].max(pixel[1]).max(pixel[2]));
+            let mn = i32::from(pixel[0].min(pixel[1]).min(pixel[2]));
+            let d = v - mn;
+            let hit = v >= min_value && ((d * sat_div[v as usize] + 2048) >> 12) <= max_sat;
+            bright_fg += usize::from(hit);
+            if check_painted && v == 245 && d == 0 {
+                painted_fg += 1;
+            }
+            mask.push(u8::from(hit));
+        }
+    }
+    if check_painted && painted_fg >= min_fg {
+        let mut painted_mask = Vec::with_capacity(w * h);
+        for row in y0..y0 + bh_roi {
+            let start = (row as usize * frame.width + x0 as usize) * 3;
+            for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
+                painted_mask.push(u8::from(*pixel == [245; 3]));
+            }
+        }
+        let painted_q = DotQuery {
+            cx,
+            cy,
+            radius,
+            painted: true,
+        };
+        if let Some(dot) = find_dot_on_mask(
+            frame,
+            painted_q,
+            bounds,
+            cfg,
+            region_scratch,
+            &painted_mask,
+            &accept,
+        ) {
+            return Some(DotHit { dot, painted: true });
+        }
+    }
+    if bright_fg < min_fg {
+        return None;
+    }
+    let bright_q = DotQuery {
+        cx,
+        cy,
+        radius,
+        painted: false,
+    };
+    find_dot_on_mask(frame, bright_q, bounds, cfg, region_scratch, mask, &accept)
+        .map(|dot| DotHit { dot, painted: false })
+}
+
+fn find_dot_on_mask(
+    frame: &Frame,
+    query: DotQuery,
+    bounds: [i32; 4],
+    cfg: &Config,
+    region_scratch: &mut RegionScratch,
+    mask: &[u8],
+    accept: &impl Fn(f64, f64) -> bool,
+) -> Option<(f64, f64, i32)> {
+    let DotQuery {
+        cx,
+        cy,
+        radius,
+        painted,
+    } = query;
+    let [x0, y0, bw_roi, bh_roi] = bounds;
+    let (w, h) = (bw_roi as usize, bh_roi as usize);
+    let min_dot_area = cfg.f("center_dot_min_area");
+    let max_dot_area = cfg.f("center_dot_max_area");
     let regions = Mask::from_pixels(mask, w, h).regions_with(region_scratch);
     let labels = &regions.labels;
     let mut nearest = None;
@@ -527,7 +640,7 @@ fn find_dot_if(
             };
             if ellipse {
                 if nearest.is_some() {
-                    return Ok(None);
+                    return None;
                 }
                 nearest = Some((dx, dy, area));
             }
@@ -603,7 +716,7 @@ fn find_dot_if(
         nearest = Some((dx, dy, area));
         best_distance = dist;
     }
-    Ok(nearest)
+    nearest
 }
 
 pub fn find_dot_near(
@@ -653,10 +766,13 @@ fn find_target(
     scratch: &mut TargetScratch<'_>,
 ) -> Result<TargetSelection, String> {
     let (w, h) = (frame.width as f64, frame.height as f64);
-    let parts = Mask::from_pixels(block_mask, frame.width, frame.height).blocks_spans_with(
-        Mask::from_pixels(piece_mask, frame.width, frame.height),
-        scratch.region,
-    );
+    let mut block_mask_packed =
+        Mask::from_pixels_into(block_mask, frame.width, frame.height, scratch.block_bits);
+    let mut piece_mask_packed =
+        Mask::from_pixels_into(piece_mask, frame.width, frame.height, scratch.piece_bits);
+    let parts = block_mask_packed.blocks_spans_with(&mut piece_mask_packed, scratch.region);
+    piece_mask_packed.recycle(scratch.piece_bits);
+    block_mask_packed.recycle(scratch.block_bits);
     let slope = cfg.f("axis_slope");
     let min_area = cfg.f("block_min_area_ratio") * (w * h);
     let max_area = cfg.f("block_max_area_ratio") * (w * h);
@@ -897,37 +1013,30 @@ fn find_target(
             let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
             (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
-        let painted = find_dot_if(
+        let dot = find_dot_painted_or_bright_if(
             frame,
             DotQuery {
                 cx: chosen.x,
                 cy: chosen.y,
                 radius,
-                painted: true,
+                painted: false,
             },
             cfg,
             scratch.region,
             scratch.dot_mask,
             valid,
-        )?;
-        let dot = match painted {
-            Some(mark) => Some(mark),
-            None => find_dot_if(
-                frame,
-                DotQuery {
-                    cx: chosen.x,
-                    cy: chosen.y,
-                    radius,
-                    painted: false,
-                },
-                cfg,
-                scratch.region,
-                scratch.dot_mask,
-                valid,
-            )?
-            // Small corrections from an unverified bright patch can be raster noise.
-            .filter(|(x, y, _)| (x - chosen.x).abs() > 3.0 || (y - chosen.y).abs() > 3.0),
-        };
+        )
+        .and_then(|hit| {
+            if hit.painted
+                || (hit.dot.0 - chosen.x).abs() > 3.0
+                || (hit.dot.1 - chosen.y).abs() > 3.0
+            {
+                Some(hit.dot)
+            } else {
+                // Small corrections from an unverified bright patch can be raster noise.
+                None
+            }
+        });
         if let Some(dot) = dot {
             chosen.x = dot.0;
             chosen.y = dot.1;
@@ -1043,26 +1152,43 @@ pub struct Vision {
     region_scratch: RegionScratch,
     face_mask: Vec<u8>,
     dot_mask: Vec<u8>,
+    piece_bits: Vec<u64>,
+    block_bits: Vec<u64>,
     outline_frame: Frame,
     skin_scratch: crate::skin::SkinScratch,
 }
 
 impl Vision {
     pub fn new(cfg: &Config, backend: &str) -> Result<Self, String> {
+        #[cfg(not(test))]
+        {
+            let threads_cfg = cfg.i("cv2_threads");
+            let threads = if threads_cfg <= 0 {
+                1
+            } else {
+                threads_cfg as i32
+            };
+            let _ = crate::screen::configure_opencv_threads(threads);
+        }
+        let mut masks = crate::masks::Masks::new(cfg, backend);
+        let mut skin_scratch = crate::skin::SkinScratch::default();
+        skin_scratch.set_shared_pool(masks.shared_pool());
         Ok(Self {
             cfg: cfg.clone(),
-            masks: crate::masks::Masks::new(cfg, backend),
+            masks,
             templates: piece_templates()?,
             prior: None,
             region_scratch: RegionScratch::default(),
             face_mask: Vec::new(),
             dot_mask: Vec::new(),
+            piece_bits: Vec::new(),
+            block_bits: Vec::new(),
             outline_frame: Frame {
                 width: 0,
                 height: 0,
                 bgr: Vec::new(),
             },
-            skin_scratch: crate::skin::SkinScratch::default(),
+            skin_scratch,
         })
     }
 
@@ -1090,6 +1216,15 @@ impl Vision {
         self.detect_frame(frame, true, outline_cleaned)
     }
 
+    pub(crate) fn detect_into_with_outline_cleaned(
+        &mut self,
+        frame: &Frame,
+        outline_cleaned: bool,
+        out: &mut Detection,
+    ) -> Result<(), String> {
+        self.detect_frame_into(frame, true, outline_cleaned, out)
+    }
+
     pub(crate) fn detect_piece_only_with_outline_cleaned(
         &mut self,
         frame: &Frame,
@@ -1104,36 +1239,60 @@ impl Vision {
         want_target: bool,
         outline_cleaned: bool,
     ) -> Result<Detection, String> {
+        let mut out = Detection::default();
+        self.detect_frame_into(frame, want_target, outline_cleaned, &mut out)?;
+        Ok(out)
+    }
+
+    fn detect_frame_into(
+        &mut self,
+        frame: &Frame,
+        want_target: bool,
+        outline_cleaned: bool,
+        out: &mut Detection,
+    ) -> Result<(), String> {
         check_frame(frame)?;
         // Direct callers also supply native-size frames that never enter the resizer.
-        let (mut piece_mask, mut block_mask) = if !outline_cleaned {
+        if !outline_cleaned {
             if let Some(outline) = frame.capture_outline() {
-                frame.clean_capture_outline_into(outline, &mut self.outline_frame);
-                self.masks.compute(&self.outline_frame)?
+                if outline[0] == 0 && outline[1] == 0 && self.masks.is_cpu_only_path() {
+                    self.masks.compute_into_tb(
+                        frame,
+                        [outline[2], outline[3]],
+                        &mut out.piece_mask,
+                        &mut out.block_mask,
+                    )?;
+                } else {
+                    frame.clean_capture_outline_into(outline, &mut self.outline_frame);
+                    self.masks.compute_into_tb(
+                        &self.outline_frame,
+                        [0, 0],
+                        &mut out.piece_mask,
+                        &mut out.block_mask,
+                    )?;
+                }
             } else {
-                self.masks.compute(frame)?
+                self.masks
+                    .compute_into_tb(frame, [0, 0], &mut out.piece_mask, &mut out.block_mask)?;
             }
         } else {
-            self.masks.compute(frame)?
-        };
+            self.masks
+                .compute_into_tb(frame, [0, 0], &mut out.piece_mask, &mut out.block_mask)?;
+        }
         let expected = frame.width * frame.height;
-        if piece_mask.len() != expected || block_mask.len() != expected {
+        if out.piece_mask.len() != expected || out.block_mask.len() != expected {
             return Err("Mask dimensions differ from the BGR frame".into());
         }
-        let mut detection = Detection {
-            piece: self.find_piece(frame, &mut piece_mask, &mut block_mask)?,
-            target: None,
-            unresolved_target_shadow: false,
-            piece_mask,
-            block_mask,
-        };
+        out.piece = self.find_piece(frame, &mut out.piece_mask, &mut out.block_mask)?;
+        out.target = None;
+        out.unresolved_target_shadow = false;
         if want_target {
-            self.complete_target(frame, &mut detection)?;
+            self.complete_target(frame, out)?;
         }
-        if let Some(p) = &detection.piece {
+        if let Some(p) = &out.piece {
             self.prior = Some(p.clone());
         }
-        Ok(detection)
+        Ok(())
     }
 
     /// Complete a piece-only detection from this same frame.
@@ -1147,6 +1306,8 @@ impl Vision {
                 region: &mut self.region_scratch,
                 face_mask: &mut self.face_mask,
                 dot_mask: &mut self.dot_mask,
+                piece_bits: &mut self.piece_bits,
+                block_bits: &mut self.block_bits,
             };
             let selection = find_target(
                 frame,
@@ -1173,7 +1334,8 @@ impl Vision {
     ) -> Result<Option<Piece>, String> {
         let (w, h) = (frame.width as f64, frame.height as f64);
         let cfg = &self.cfg;
-        let parts = Mask::from_pixels(pm, frame.width, frame.height).piece_with(&mut self.region_scratch);
+        let parts = Mask::from_pixels_into(pm, frame.width, frame.height, &mut self.piece_bits)
+            .piece_with(&mut self.region_scratch);
         let min_area = cfg.f("piece_min_area_ratio") * (w * h);
         let max_area = cfg.f("piece_max_area_ratio") * (w * h);
         let foot_ratio = cfg.f("piece_min_y_ratio");

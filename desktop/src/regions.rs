@@ -98,8 +98,20 @@ impl Mask {
     }
 
     pub(crate) fn from_pixels(pixels: &[u8], width: usize, height: usize) -> Self {
+        let mut bits = Vec::new();
+        Self::from_pixels_into(pixels, width, height, &mut bits)
+    }
+
+    pub(crate) fn from_pixels_into(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        buf: &mut Vec<u64>,
+    ) -> Self {
         let stride = width.div_ceil(64);
-        let mut bits = Vec::with_capacity(stride * height);
+        let mut bits = std::mem::take(buf);
+        bits.clear();
+        bits.reserve(stride * height);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified above.
@@ -143,14 +155,40 @@ impl Mask {
         }
     }
 
-    fn trim(&mut self) {
+    pub(crate) fn recycle(self, buf: &mut Vec<u64>) {
+        *buf = self.bits;
+    }
+
+    fn trim_rows(&mut self, y0: usize, y1: usize) {
         let tail = self.width % 64;
         if tail != 0 {
             let mask = (1u64 << tail) - 1;
-            for row in self.bits.chunks_exact_mut(self.stride) {
-                row[self.stride - 1] &= mask;
+            let stride = self.stride;
+            for row in self.bits[y0 * stride..y1 * stride].chunks_exact_mut(stride) {
+                row[stride - 1] &= mask;
             }
         }
+    }
+
+    fn trim(&mut self) {
+        self.trim_rows(0, self.height);
+    }
+
+    fn active_rows(&self) -> Option<(usize, usize)> {
+        let stride = self.stride;
+        if stride == 0 || self.height == 0 {
+            return None;
+        }
+        let first = self
+            .bits
+            .chunks_exact(stride)
+            .position(|row| row.iter().any(|&w| w != 0))?;
+        let last = self
+            .bits
+            .chunks_exact(stride)
+            .rposition(|row| row.iter().any(|&w| w != 0))
+            .unwrap();
+        Some((first, last + 1))
     }
 
     fn invert(&mut self) {
@@ -160,27 +198,40 @@ impl Mask {
 
     /// Grow a square by Chebyshev distance, doubling the covered interval at each pass.
     fn grow_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
-        if self.is_empty() {
+        if radius == 0 {
             return;
         }
-        scratch.resize(self.bits.len(), 0);
+        let Some((mut y0, mut y1)) = self.active_rows() else {
+            return;
+        };
+        let stride = self.stride;
+        let len = self.bits.len();
+        scratch.resize(len, 0);
+        // Keep `scratch` all-zero outside `[y0, y1)` so swaps preserve the zero-row invariant.
+        if y0 > 0 {
+            scratch[..y0 * stride].fill(0);
+        }
+        if y1 < self.height {
+            scratch[y1 * stride..].fill(0);
+        }
         let mut covered = 0;
         while covered < radius {
             // Doubling (`covered + 1`) keeps boundary clipping exact with no interior gaps
             // and capping at 63 prevents `64 - shift` underflow for large radii.
             let shift = (covered + 1).min(radius - covered).min(63);
             let inv_shift = 64 - shift;
-            for (row, out) in self
-                .bits
-                .chunks_exact(self.stride)
-                .zip(scratch.chunks_exact_mut(self.stride))
+            let lo_idx = y0 * stride;
+            let hi_idx = y1 * stride;
+            for (row, out) in self.bits[lo_idx..hi_idx]
+                .chunks_exact(stride)
+                .zip(scratch[lo_idx..hi_idx].chunks_exact_mut(stride))
             {
-                if self.stride == 1 {
+                if stride == 1 {
                     let here = row[0];
                     out[0] = here | (here << shift) | (here >> shift);
-                } else if self.stride >= 2 {
+                } else if stride >= 2 {
                     out[0] = row[0] | (row[0] << shift) | (row[0] >> shift) | (row[1] << inv_shift);
-                    let last = self.stride - 1;
+                    let last = stride - 1;
                     for i in 1..last {
                         let here = row[i];
                         out[i] = here
@@ -195,48 +246,64 @@ impl Mask {
                 }
             }
             std::mem::swap(&mut self.bits, scratch);
-            self.trim();
+            self.trim_rows(y0, y1);
             if shift < self.height {
-                let step = shift * self.stride;
-                let n = self.bits.len() - step;
+                let ny0 = y0.saturating_sub(shift);
+                let ny1 = (y1 + shift).min(self.height);
+                let step = shift * stride;
                 let bits = &self.bits;
-                if step < n {
-                    for (out, (&a, &b)) in scratch[..step]
-                        .iter_mut()
-                        .zip(bits[..step].iter().zip(&bits[step..2 * step]))
-                    {
+                // Only touch active rows `[ny0, ny1)`; outside this range both buffers stay zero.
+                let seg_start = ny0 * stride;
+                let seg_end = ny1 * stride;
+                let mid_lo = seg_start.max(step).min(seg_end);
+                let mid_hi = seg_end.min(len - step).max(seg_start);
+                if mid_lo <= mid_hi {
+                    // Top band `[seg_start..mid_lo)`: only `bits[i]` and `bits[i + step]`.
+                    for (out, (&a, &b)) in scratch[seg_start..mid_lo].iter_mut().zip(
+                        bits[seg_start..mid_lo]
+                            .iter()
+                            .zip(&bits[seg_start + step..mid_lo + step]),
+                    ) {
                         *out = a | b;
                     }
-                    for (out, ((&a, &lo), &hi)) in scratch[step..n].iter_mut().zip(
-                        bits[step..n]
+                    // Interior `[mid_lo..mid_hi)`: `bits[i] | bits[i - step] | bits[i + step]`.
+                    for (out, ((&a, &lo), &hi)) in scratch[mid_lo..mid_hi].iter_mut().zip(
+                        bits[mid_lo..mid_hi]
                             .iter()
-                            .zip(&bits[..n - step])
-                            .zip(&bits[2 * step..]),
+                            .zip(&bits[mid_lo - step..mid_hi - step])
+                            .zip(&bits[mid_lo + step..mid_hi + step]),
                     ) {
                         *out = a | lo | hi;
                     }
-                    for (out, (&a, &b)) in scratch[n..]
-                        .iter_mut()
-                        .zip(bits[n..].iter().zip(&bits[n - step..n]))
-                    {
+                    // Bottom band `[mid_hi..seg_end)`: only `bits[i]` and `bits[i - step]`.
+                    for (out, (&a, &b)) in scratch[mid_hi..seg_end].iter_mut().zip(
+                        bits[mid_hi..seg_end]
+                            .iter()
+                            .zip(&bits[mid_hi - step..seg_end - step]),
+                    ) {
                         *out = a | b;
                     }
                 } else {
-                    for (out, (&a, &b)) in scratch[..n]
-                        .iter_mut()
-                        .zip(bits[..n].iter().zip(&bits[step..]))
-                    {
+                    // `step > len / 2` (very short image): `mid_hi < mid_lo`.
+                    for (out, (&a, &b)) in scratch[seg_start..mid_hi].iter_mut().zip(
+                        bits[seg_start..mid_hi]
+                            .iter()
+                            .zip(&bits[seg_start + step..mid_hi + step]),
+                    ) {
                         *out = a | b;
                     }
-                    scratch[n..step].copy_from_slice(&bits[n..step]);
-                    for (out, (&a, &b)) in scratch[step..]
-                        .iter_mut()
-                        .zip(bits[step..].iter().zip(&bits[..n]))
-                    {
+                    scratch[mid_hi..mid_lo].copy_from_slice(&bits[mid_hi..mid_lo]);
+                    for (out, (&a, &b)) in scratch[mid_lo..seg_end].iter_mut().zip(
+                        bits[mid_lo..seg_end]
+                            .iter()
+                            .zip(&bits[mid_lo - step..seg_end - step]),
+                    ) {
                         *out = a | b;
                     }
                 }
                 std::mem::swap(&mut self.bits, scratch);
+                y0 = ny0;
+                y1 = ny1;
             }
             covered += shift;
         }
@@ -350,9 +417,9 @@ impl Mask {
         }
     }
 
-    fn prepare_blocks(&mut self, mut piece: Mask, scratch: &mut RegionScratch) {
+    fn prepare_blocks(&mut self, piece: &mut Mask, scratch: &mut RegionScratch) {
         piece.grow_with(8, &mut scratch.morph);
-        for (dst, pawn) in self.bits.iter_mut().zip(piece.bits) {
+        for (dst, &pawn) in self.bits.iter_mut().zip(&piece.bits) {
             *dst &= !pawn;
         }
         // Closing can join an isolated rectangular strip to a nearby platform.
@@ -412,9 +479,9 @@ impl Mask {
         }
     }
 
-    pub(crate) fn blocks(mut self, piece: Mask) -> Regions {
+    pub(crate) fn blocks(mut self, mut piece: Mask) -> Regions {
         let mut scratch = RegionScratch::default();
-        self.prepare_blocks(piece, &mut scratch);
+        self.prepare_blocks(&mut piece, &mut scratch);
         self.regions()
     }
 
@@ -465,8 +532,8 @@ impl Mask {
     }
 
     pub(crate) fn blocks_spans_with<'a>(
-        mut self,
-        piece: Mask,
+        &mut self,
+        piece: &mut Mask,
         scratch: &'a mut RegionScratch,
     ) -> BlockRegionsRef<'a> {
         self.prepare_blocks(piece, scratch);

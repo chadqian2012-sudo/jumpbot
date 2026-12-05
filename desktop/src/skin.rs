@@ -190,8 +190,16 @@ pub(crate) struct SkinScratch {
     ch_bufs: [Vec<u8>; 3],
     edge_bufs: [Vec<u8>; 1],
     canny_scratch: [CannyScratch; 4],
-    pool: Option<crate::screen::WorkPool>,
+    pool: Option<std::sync::Arc<crate::screen::WorkPool>>,
     workers: Vec<WorkerScratch>,
+}
+
+impl SkinScratch {
+    pub(crate) fn set_shared_pool(&mut self, pool: Option<std::sync::Arc<crate::screen::WorkPool>>) {
+        if self.pool.is_none() {
+            self.pool = pool;
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1069,12 +1077,17 @@ fn visit(
         &frame.bgr[top as usize * crop_cols_u * 3..height as usize * crop_cols_u * 3];
     let use_pool = crop_len >= 32_768;
     if use_pool && scratch.pool.is_none() {
-        scratch.pool = Some(crate::screen::WorkPool::new(3));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .saturating_sub(1);
+        if workers > 0 {
+            scratch.pool = Some(std::sync::Arc::new(crate::screen::WorkPool::new(workers)));
+        }
     }
     let pool_threads = if use_pool {
         scratch
             .pool
-            .as_ref()
+            .as_deref()
             .map_or(1, crate::screen::WorkPool::max_threads)
     } else {
         1
