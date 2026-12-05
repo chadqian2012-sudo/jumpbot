@@ -544,15 +544,19 @@ unsafe fn end_drag(hwnd: HWND) {
         let s = s.as_mut()?;
         let (d, _) = s.drag.take()?;
         let was_fast = std::mem::replace(&mut s.fast_resize, false);
+        let need_font_snap = (s.font_scale - s.layout.scale).abs() > 1e-4;
         Some((
             s.layout.pixels(s.layout.band(d)),
             was_fast.then(|| s.layout.diagram_pixels()),
+            need_font_snap,
         ))
     });
-    if let Some((rect, board)) = settled {
+    if let Some((rect, board, need_font_snap)) = settled {
         InvalidateRect(hwnd, &rect, 0);
         if let Some(board) = board {
-            KillTimer(hwnd, 2);
+            if !need_font_snap {
+                KillTimer(hwnd, 2);
+            }
             InvalidateRect(hwnd, &board, 0);
         }
         // ReleaseCapture synchronously sends WM_CAPTURECHANGED back into this procedure.
@@ -1059,6 +1063,7 @@ struct View {
     annotations: IAccPropServices,
     text: HashMap<Id, String>,
     log_sequence: u64,
+    log_epoch: u64,
     log_size: i32,
     log_extent: i32,
     last_scale: f32,
@@ -1105,6 +1110,7 @@ impl View {
             annotations,
             text: HashMap::new(),
             log_sequence: 0,
+            log_epoch: 0,
             log_size: prefs.log_size,
             log_extent: 0,
             last_scale: 0.0,
@@ -1256,6 +1262,8 @@ impl View {
         }
         v.send(Backend, CB_SETCURSEL, 0, 0);
         v.send(Daemon, BM_SETCHECK, BST_CHECKED as usize, 0);
+        v.enabled(LogSmaller, v.log_size > 10);
+        v.enabled(LogLarger, v.log_size < 20);
         Ok(v)
     }
     unsafe fn save_prefs(&mut self) {
@@ -2259,9 +2267,10 @@ impl View {
                 .map(|v| format!("{v:.1} s"))
                 .unwrap_or_else(|| "—".into()),
         );
-        if self.log_sequence > s.log_sequence {
+        if self.log_epoch != s.log_epoch || self.log_sequence > s.log_sequence {
             self.send(Ledger, LB_RESETCONTENT, 0, 0);
             self.log_sequence = 0;
+            self.log_epoch = s.log_epoch;
             self.log_extent = 0;
             self.send(Ledger, LB_SETHORIZONTALEXTENT, 5, 0);
             SCENE.with_borrow_mut(|v| {
@@ -2595,6 +2604,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 (true, SETTLE) => {
                     v.settle();
+                    v.apply_log_extent(v.child(Ledger));
                     true
                 }
                 (true, RESET_DIVIDER) => {
@@ -2657,8 +2667,11 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                         RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
                     } else {
                         if let Some(scale) = scaled_to {
+                            let list = v.child(Ledger);
+                            let (top, tail) = log_position(list);
                             v.last_scale = scale;
                             v.log_metrics(&host.ui);
+                            restore_log_position(list, top, tail);
                         } else {
                             v.apply_log_extent(v.child(Ledger));
                         }

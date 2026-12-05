@@ -166,7 +166,9 @@ impl Mask {
         scratch.resize(self.bits.len(), 0);
         let mut covered = 0;
         while covered < radius {
-            let shift = (2 * covered + 1).min(radius - covered);
+            // Doubling (`covered + 1`) keeps boundary clipping exact with no interior gaps
+            // and capping at 63 prevents `64 - shift` underflow for large radii.
+            let shift = (covered + 1).min(radius - covered).min(63);
             let inv_shift = 64 - shift;
             for (row, out) in self
                 .bits
@@ -790,38 +792,27 @@ mod tests {
             );
         }
 
-        fn reference_unfused_grow(p: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-            let mut cur = p.to_vec();
-            let mut scratch = vec![0u8; w * h];
-            let mut covered = 0;
-            while covered < radius {
-                let shift = (2 * covered + 1).min(radius - covered);
-                for y in 0..h {
-                    for x in 0..w {
-                        let lo = x.saturating_sub(shift);
-                        let hi = (x + shift).min(w - 1);
-                        let any_h = (cur[y * w + x] != 0)
-                            || (lo < x && cur[y * w + lo] != 0)
-                            || (hi > x && cur[y * w + hi] != 0)
-                            || cur[y * w + lo..=y * w + hi].iter().any(|&v| v != 0);
-                        scratch[y * w + x] = u8::from(any_h);
+        fn reference_chebyshev_grow(p: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                let y0 = y.saturating_sub(radius);
+                let y1 = (y + radius).min(h - 1);
+                for x in 0..w {
+                    let x0 = x.saturating_sub(radius);
+                    let x1 = (x + radius).min(w - 1);
+                    let mut hit = false;
+                    'scan: for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            if p[yy * w + xx] != 0 {
+                                hit = true;
+                                break 'scan;
+                            }
+                        }
                     }
+                    out[y * w + x] = u8::from(hit);
                 }
-                cur.copy_from_slice(&scratch);
-                if shift < h {
-                    let step = shift * w;
-                    let n = cur.len() - step;
-                    for (out, src) in scratch[step..].iter_mut().zip(&cur[..n]) {
-                        *out |= *src;
-                    }
-                    for (out, src) in scratch[..n].iter_mut().zip(&cur[step..]) {
-                        *out |= *src;
-                    }
-                    cur.copy_from_slice(&scratch);
-                }
-                covered += shift;
             }
-            cur
+            out
         }
 
         for h in [1, 2, 3, 4, 5, 6] {
@@ -835,11 +826,11 @@ mod tests {
                         let mut mask = Mask::from_pixels(&original, w, h);
                         let expected = if grow {
                             mask.grow(radius);
-                            reference_unfused_grow(&original, w, h, radius)
+                            reference_chebyshev_grow(&original, w, h, radius)
                         } else {
                             mask.erode(radius);
                             let inv: Vec<u8> = original.iter().map(|&v| u8::from(v == 0)).collect();
-                            reference_unfused_grow(&inv, w, h, radius)
+                            reference_chebyshev_grow(&inv, w, h, radius)
                                 .into_iter()
                                 .map(|v| u8::from(v == 0))
                                 .collect()
@@ -857,6 +848,28 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // Single border pixel at all 4 corners/edges must dilate without gaps, including radius >= 104.
+        for &(w, h, px, py, radius) in &[
+            (20usize, 10usize, 0usize, 0usize, 4usize),
+            (20, 10, 19, 9, 8),
+            (3, 3, 2, 2, 4),
+            (5, 5, 0, 4, 4),
+            (140, 3, 0, 0, 110),
+        ] {
+            let mut p = vec![0u8; w * h];
+            p[py * w + px] = 1;
+            let mut mask = Mask::from_pixels(&p, w, h);
+            mask.grow(radius);
+            let actual: Vec<_> = mask
+                .regions()
+                .labels
+                .into_iter()
+                .map(|v| u8::from(v != 0))
+                .collect();
+            let expected = reference_chebyshev_grow(&p, w, h, radius);
+            assert_eq!(actual, expected, "border grow {w}x{h} ({px},{py}) r={radius}");
         }
     }
 

@@ -299,12 +299,27 @@ fn face_center_with_spans(
     if mask.len() < needed {
         mask.resize(needed, 0);
     }
+    struct ClearOnDrop<'a> {
+        parts: &'a crate::regions::BlockRegionsRef<'a>,
+        id: usize,
+        by: usize,
+        mask: &'a mut [u8],
+    }
+    impl Drop for ClearOnDrop<'_> {
+        fn drop(&mut self) {
+            self.parts.fill_component(self.id, self.by, 0, self.mask);
+        }
+    }
     // Keep screen x coordinates for the clipped-edge rules, and rebase rows at
-    // the component top. Invariant: mask is all zeros on entry and exit.
+    // the component top. Invariant: mask is all zeros on entry and exit (even on unwind).
     parts.fill_component(id, by, 1, &mut mask[..needed]);
-    let result = face_center_on_mask(&mask[..needed], w, by, bw, bh, slope);
-    parts.fill_component(id, by, 0, &mut mask[..needed]);
-    result
+    let guard = ClearOnDrop {
+        parts,
+        id,
+        by,
+        mask: &mut mask[..needed],
+    };
+    face_center_on_mask(guard.mask, w, by, bw, bh, slope)
 }
 
 pub(crate) fn face_center(
@@ -355,10 +370,15 @@ fn find_dot_if(
         radius,
         painted,
     } = query;
-    let x0 = (cx - radius).round_ties_even().max(0.0) as i32;
-    let y0 = (cy - radius).round_ties_even().max(0.0) as i32;
-    let x1 = ((cx + radius).round_ties_even() + 1.0).min(frame.width as f64) as i32;
-    let y1 = ((cy + radius).round_ties_even() + 1.0).min(frame.height as f64) as i32;
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let fw = frame.width as f64;
+    let fh = frame.height as f64;
+    let x0 = (cx - radius).round_ties_even().clamp(0.0, fw) as i32;
+    let y0 = (cy - radius).round_ties_even().clamp(0.0, fh) as i32;
+    let x1 = ((cx + radius).round_ties_even() + 1.0).clamp(0.0, fw) as i32;
+    let y1 = ((cy + radius).round_ties_even() + 1.0).clamp(0.0, fh) as i32;
     let bounds = [x0, y0, x1 - x0, y1 - y0];
     if bounds[2] < 6 || bounds[3] < 6 {
         return Ok(None);
@@ -1697,5 +1717,31 @@ mod tests {
                 "scratch not cleared after component {id}"
             );
         }
+    }
+
+    #[test]
+    fn find_dot_near_rejects_nan_and_extreme_bounds() {
+        let cfg = Config::default();
+        let frame = Frame {
+            width: 32,
+            height: 32,
+            bgr: vec![245u8; 32 * 32 * 3],
+        };
+        assert_eq!(
+            find_dot_near(&frame, f64::NAN, 16.0, 10.0, &cfg).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_dot_near(&frame, 16.0, f64::INFINITY, 10.0, &cfg).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_dot_near(&frame, 16.0, 16.0, -5.0, &cfg).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_dot_near(&frame, -1e9, -1e9, 2e9, &cfg).unwrap(),
+            None
+        );
     }
 }

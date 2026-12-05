@@ -861,6 +861,7 @@ impl Scene {
         }
         let saved_clip = SaveDC(dc);
         IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        fill(dc, clip, self.colors.panel);
         self.diagram_scaled(dc, bounds, self.layout.scale, entry, pose, now);
         RestoreDC(dc, saved_clip);
     }
@@ -1385,9 +1386,11 @@ unsafe fn downsample_2x_row_avx2(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
 }
 
 fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32], avx2: bool) {
+    let need = dst.len() * 2;
+    assert!(r0.len() >= need && r1.len() >= need);
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: AVX2 support verified by caller and slice lengths checked (`r0.len() >= 2*dst.len()`).
+    if avx2 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support and slice bounds verified above.
         unsafe {
             downsample_2x_row_avx2(r0, r1, dst);
         }
@@ -1552,7 +1555,13 @@ unsafe fn chamfered_polygon(dc: HDC, r: RECT, cut: i32, fill_color: u32, stroke_
 }
 
 unsafe fn chamfered_outline(dc: HDC, r: RECT, cut: i32, stroke_color: u32) {
-    let cut = cut.max(1).min((r.right - r.left) / 3).min((r.bottom - r.top) / 3);
+    if r.right - r.left < 3 || r.bottom - r.top < 3 {
+        return;
+    }
+    let cut = cut
+        .min((r.right - r.left) / 3)
+        .min((r.bottom - r.top) / 3)
+        .max(1);
     let pts = [
         POINT { x: r.left, y: r.top },
         POINT { x: r.right - 1, y: r.top },
@@ -1783,9 +1792,11 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             label(dc, br, font, text_color, &text, DT_CENTER);
             if focus {
                 let inset = s.layout.px(if zoom { 2 } else { 3 }) + shrink;
+                let w = (r.right - r.left - 2 * inset).max(4);
+                let h = (r.bottom - r.top - 2 * inset).max(4);
                 chamfered_outline(
                     dc,
-                    rect(inset, inset, r.right - 2 * inset, r.bottom - 2 * inset),
+                    rect(r.left + inset, r.top + inset, w, h),
                     (cut - inset).max(2),
                     AMBER,
                 );
@@ -2248,9 +2259,11 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             Polygon(mem, tri.as_ptr(), 3);
             if focused {
                 let inset = s.layout.px(2);
+                let w = (r.right - r.left - 2 * inset).max(4);
+                let h = (r.bottom - r.top - 2 * inset).max(4);
                 chamfered_outline(
                     mem,
-                    rect(inset, inset, r.right - 2 * inset, r.bottom - 2 * inset),
+                    rect(r.left + inset, r.top + inset, w, h),
                     s.layout.px(6),
                     AMBER,
                 );

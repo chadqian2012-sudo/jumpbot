@@ -131,16 +131,17 @@ unsafe fn bgr_row_add_gray_cv_u32_avx2(row: &[u8], acc: &mut [u32]) {
 }
 
 fn bgr_row_add_gray_cv_u32(row: &[u8], acc: &mut [u32], avx2: bool) {
+    let n = acc.len().min(row.len() / 3);
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: AVX2 support verified by caller and row.len() >= acc.len() * 3.
+    if avx2 && is_x86_feature_detected!("avx2") && n >= 8 {
+        // SAFETY: AVX2 support and slice bounds verified (`row.len() >= n * 3`, `acc.len() >= n`).
         unsafe {
-            bgr_row_add_gray_cv_u32_avx2(row, acc);
+            bgr_row_add_gray_cv_u32_avx2(&row[..n * 3], &mut acc[..n]);
         }
         return;
     }
     let _ = avx2;
-    for (p, dst) in row.as_chunks::<3>().0.iter().zip(acc.iter_mut()) {
+    for (p, dst) in row[..n * 3].as_chunks::<3>().0.iter().zip(&mut acc[..n]) {
         *dst += u32::from(gray_cv(p));
     }
 }
@@ -190,41 +191,43 @@ fn blend_vertical(
     out: &mut [f32],
     avx2: bool,
 ) {
+    let n = out.len().min(v_int.len()).min(top_g.len()).min(bot_g.len());
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: AVX2 support verified by caller and slices have equal length.
+    if avx2 && is_x86_feature_detected!("avx2") && n >= 8 {
+        // SAFETY: AVX2 support and equal slice lengths `n` verified.
         unsafe {
-            blend_vertical_avx2(v_int, top_g, wt, bot_g, wb, out);
+            blend_vertical_avx2(&v_int[..n], &top_g[..n], wt, &bot_g[..n], wb, &mut out[..n]);
         }
         return;
     }
     let _ = avx2;
-    for (((&vi, &tg), &bg), dst) in v_int
+    for (((&vi, &tg), &bg), dst) in v_int[..n]
         .iter()
-        .zip(top_g)
-        .zip(bot_g)
-        .zip(out.iter_mut())
+        .zip(&top_g[..n])
+        .zip(&bot_g[..n])
+        .zip(&mut out[..n])
     {
         *dst = vi as f32 + f32::from(tg) * wt + f32::from(bg) * wb;
     }
 }
 
 pub(crate) fn bgr_row_to_gray(row: &[u8], out: &mut [u8], cv_weights: bool, avx2: bool) {
+    let n = out.len().min(row.len() / 3);
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: AVX2 support was verified by caller and row.len() >= out.len() * 3.
+    if avx2 && is_x86_feature_detected!("avx2") && n >= 8 {
+        // SAFETY: AVX2 support and slice bounds verified (`row.len() >= n * 3`, `out.len() >= n`).
         unsafe {
-            bgr_row_to_gray_avx2(row, out, cv_weights);
+            bgr_row_to_gray_avx2(&row[..n * 3], &mut out[..n], cv_weights);
         }
         return;
     }
     let _ = avx2;
     if cv_weights {
-        for (p, dst) in row.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
+        for (p, dst) in row[..n * 3].as_chunks::<3>().0.iter().zip(&mut out[..n]) {
             *dst = gray_cv(p);
         }
     } else {
-        for (p, dst) in row.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
+        for (p, dst) in row[..n * 3].as_chunks::<3>().0.iter().zip(&mut out[..n]) {
             *dst = gray(p);
         }
     }
@@ -710,8 +713,11 @@ impl Frame {
         Ok(())
     }
     pub fn has_dark_center(&self, cfg: &Config) -> bool {
-        let y_range = self.height / 4..self.height * 65 / 100;
-        let x_range = self.width * 15 / 100..self.width * 85 / 100;
+        if !self.valid() {
+            return false;
+        }
+        let y_range = self.height / 4..self.height.saturating_mul(65) / 100;
+        let x_range = self.width.saturating_mul(15) / 100..self.width.saturating_mul(85) / 100;
         let total = y_range.len() * x_range.len();
         if total == 0 {
             return false;
@@ -1037,6 +1043,7 @@ struct PoolShared {
 
 /// Persistent thread pool owned by `Masks` / `Skin` (joined deterministically on Drop).
 pub(crate) struct WorkPool {
+    dispatch_lock: Mutex<()>,
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -1115,7 +1122,11 @@ impl WorkPool {
                 Err(_) => break,
             }
         }
-        Self { shared, workers }
+        Self {
+            dispatch_lock: Mutex::new(()),
+            shared,
+            workers,
+        }
     }
 
     pub(crate) fn max_threads(&self) -> usize {
@@ -1129,16 +1140,42 @@ impl WorkPool {
             }
             return;
         }
-        assert!(items.len() <= self.workers.len() + 1);
+        let max = self.workers.len() + 1;
+        let _serial = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut offset = 0;
+        while offset < items.len() {
+            let end = (offset + max).min(items.len());
+            self.dispatch_batch(&mut items[offset..end], offset, &f);
+            offset = end;
+        }
+    }
+
+    fn dispatch_batch<T: Send, F: Fn(usize, &mut T) + Sync>(
+        &self,
+        items: &mut [T],
+        base: usize,
+        f: &F,
+    ) {
+        if items.len() <= 1 {
+            if let Some(item) = items.first_mut() {
+                f(base, item);
+            }
+            return;
+        }
+        struct Env<'a, F> {
+            f: &'a F,
+            base: usize,
+        }
+        let env = Env { f, base };
         unsafe fn invoke<T, F: Fn(usize, &mut T) + Sync>(
             func: *const (),
             items: *mut u8,
             idx: usize,
         ) {
-            // SAFETY: `func` points to a live `F: Sync`, `items` points to a disjoint `&mut T` slot.
-            let f = unsafe { &*(func as *const F) };
+            // SAFETY: `func` points to a live `Env<F>` (`F: Sync`), `items` points to a disjoint `&mut T` slot.
+            let env = unsafe { &*(func as *const Env<'_, F>) };
             let item = unsafe { &mut *(items as *mut T).add(idx) };
-            f(idx, item);
+            (env.f)(env.base + idx, item);
         }
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1146,7 +1183,7 @@ impl WorkPool {
             st.panic = None;
             st.remaining = items.len() - 1;
             st.dispatch = Some(Dispatch {
-                func: (&f as *const F) as *const (),
+                func: (&env as *const Env<'_, F>) as *const (),
                 items: items.as_mut_ptr() as *mut u8,
                 count: items.len(),
                 call: invoke::<T, F>,
@@ -1160,7 +1197,7 @@ impl WorkPool {
                 self.shared.cvar_work.notify_all();
             }
         }
-        let main_res = catch_unwind(AssertUnwindSafe(|| f(0, &mut items[0])));
+        let main_res = catch_unwind(AssertUnwindSafe(|| f(base, &mut items[0])));
         let worker_panic = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.remaining > 0 {
@@ -1347,9 +1384,17 @@ fn integral_row_u32(
     dst_s2: &mut [u32],
     avx2: bool,
 ) {
+    let w = gray.len();
+    assert!(dst_s.len() > w && dst_s2.len() > w);
+    if let Some(p) = prev_s {
+        assert!(p.len() > w);
+    }
+    if let Some(p2) = prev_s2 {
+        assert!(p2.len() > w);
+    }
     #[cfg(target_arch = "x86_64")]
-    if avx2 && gray.len() >= 8 {
-        // SAFETY: AVX2 support verified by caller and slice lengths satisfy x + 8 <= w, dst.len() >= w + 1.
+    if avx2 && is_x86_feature_detected!("avx2") && w >= 8 {
+        // SAFETY: AVX2 support and slice bounds verified above.
         unsafe { integral_row_u32_avx2(gray, prev_s, dst_s, prev_s2, dst_s2) };
         return;
     }
@@ -1451,9 +1496,14 @@ fn pack_2x2_pair(
     dst: &mut [Complex32],
     avx2: bool,
 ) {
+    let need = dst.len() * 2;
+    assert!(g0.len() >= need && g1.len() >= need);
+    if let Some((h0, h1)) = g2 {
+        assert!(h0.len() >= need && h1.len() >= need);
+    }
     #[cfg(target_arch = "x86_64")]
-    if avx2 && dst.len() >= 8 {
-        // SAFETY: AVX2 support verified by caller; 2 * dst.len() <= g0.len(), g1.len() (and h0, h1).
+    if avx2 && is_x86_feature_detected!("avx2") && dst.len() >= 8 {
+        // SAFETY: AVX2 support and slice bounds verified above.
         unsafe { pack_2x2_pair_avx2(g0, g1, g2, dst) };
         return;
     }
@@ -1499,6 +1549,7 @@ struct GrayHaarCheckpoint {
 }
 
 /// Exact f64 orthonormal Tree-Haar cascade on a grayscale template for O(1)-lookup survivor pruning.
+#[derive(Default)]
 struct GrayHaar {
     wavelets: Vec<GrayHaarWavelet>,
     checkpoints: Vec<GrayHaarCheckpoint>,
@@ -1835,6 +1886,17 @@ struct ButtonTemplate {
 
 impl ButtonTemplate {
     fn new(w: usize, h: usize, pixels: Vec<u8>) -> Self {
+        if w == 0 || h == 0 || pixels.len() != w.saturating_mul(h) {
+            return Self {
+                w: 0,
+                h: 0,
+                pixels: Vec::new(),
+                mean: 0.0,
+                norm: 0.0,
+                coarse: None,
+                haar: GrayHaar::default(),
+            };
+        }
         let mean = pixels.iter().map(|p| f64::from(*p)).sum::<f64>() / pixels.len() as f64;
         let norm_sq: f64 = pixels
             .iter()
@@ -1988,7 +2050,7 @@ impl CoarseScan<'_> {
             return;
         }
         let sim = (c_val / (self.tpl.norm * sqrt_v)).clamp(-1., 1.);
-        if sim > best.score {
+        if sim > best.score || (sim == best.score && (y, x) < (best.at.1, best.at.0)) {
             best.score = sim;
             best.at = (x, y);
             if sim > *min_needed {
@@ -3651,6 +3713,9 @@ impl Screen {
         let mut buttons = Vec::with_capacity(2);
         for name in ["ui_start.png", "ui_restart.png"] {
             let f = Frame::read(&path.join(name))?;
+            if !f.valid() {
+                return Err(format!("按钮模板 {name} 尺寸无效"));
+            }
             let pixels: Vec<_> = f.bgr.as_chunks::<3>().0.iter().map(|p| gray(p)).collect();
             buttons.push(ButtonTemplate::new(f.width, f.height, pixels));
         }
@@ -4473,5 +4538,25 @@ mod tests {
                 .unwrap_or(0);
             assert!(max_diff <= 1, "{w}x{h}: max_diff={max_diff}");
         }
+    }
+
+    #[test]
+    fn work_pool_batches_excess_items_and_dark_center_rejects_invalid_frame() {
+        let pool = WorkPool::new(1);
+        let mut items = vec![0usize; 5];
+        pool.for_each_mut(&mut items, |idx, slot| {
+            *slot = idx * 10 + 1;
+        });
+        assert_eq!(items, vec![1, 11, 21, 31, 41]);
+
+        let cfg = Config::default();
+        let bad = Frame {
+            width: 100,
+            height: 100,
+            bgr: vec![0u8; 10],
+        };
+        assert!(!bad.has_dark_center(&cfg));
+        let empty_tpl = ButtonTemplate::new(0, 0, Vec::new());
+        assert!(!empty_tpl.is_active(100, 100));
     }
 }

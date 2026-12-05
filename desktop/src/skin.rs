@@ -241,19 +241,20 @@ unsafe fn split_lab_3ch_ssse3(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &
 }
 
 fn split_lab_3ch(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &mut [u8]) {
+    let n = ch0.len().min(ch1.len()).min(ch2.len()).min(src.len() / 3);
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("ssse3") && ch0.len() >= 16 {
-        // SAFETY: SSSE3 support verified and `src.len() >= 3 * ch0.len()`.
-        unsafe { split_lab_3ch_ssse3(src, ch0, ch1, ch2) };
+    if is_x86_feature_detected!("ssse3") && n >= 16 {
+        // SAFETY: SSSE3 support verified and all output slices have length `n` with `src.len() >= 3 * n`.
+        unsafe { split_lab_3ch_ssse3(&src[..n * 3], &mut ch0[..n], &mut ch1[..n], &mut ch2[..n]) };
         return;
     }
-    for (((p, d0), d1), d2) in src
+    for (((p, d0), d1), d2) in src[..n * 3]
         .as_chunks::<3>()
         .0
         .iter()
-        .zip(ch0.iter_mut())
-        .zip(ch1.iter_mut())
-        .zip(ch2.iter_mut())
+        .zip(&mut ch0[..n])
+        .zip(&mut ch1[..n])
+        .zip(&mut ch2[..n])
     {
         *d0 = p[0];
         *d1 = p[1];

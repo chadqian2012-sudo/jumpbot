@@ -170,6 +170,7 @@ pub struct Console {
     pub observed: Instant,
     pub logs: VecDeque<String>,
     pub log_sequence: u64,
+    pub log_epoch: u64,
     pub landed: Option<Jump>,
 }
 impl Console {
@@ -184,11 +185,14 @@ impl Console {
             observed: Instant::now(),
             logs: VecDeque::new(),
             log_sequence: 0,
+            log_epoch: 0,
             landed: None,
         }
     }
     pub fn started(&mut self, test: bool) {
+        let next_epoch = self.log_epoch.wrapping_add(1);
         *self = Self::new(None);
+        self.log_epoch = next_epoch;
         self.phase = if test { "selftest" } else { "starting" }.into();
         self.mode = if test { Mode::Selftest } else { Mode::Live };
     }
@@ -569,8 +573,11 @@ mod tests {
         assert_eq!((s.logs.len(), s.log_sequence), (60, before + 75));
         s.exited(false, true, Some(0), None);
         assert!(s.primary_enabled());
+        let epoch_before = s.log_epoch;
         s.started(true);
         assert!(s.logs.is_empty());
+        assert_eq!(s.log_sequence, 0);
+        assert_eq!(s.log_epoch, epoch_before + 1);
         assert!(!s.primary_enabled());
     }
 }

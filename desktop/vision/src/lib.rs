@@ -171,12 +171,22 @@ pub fn edge_medians(
     left: &mut [f32],
     right: &mut [f32],
 ) {
+    if width == 0 {
+        return;
+    }
+    let left_width = left_width.min(width);
+    let right_start = right_start.min(width);
     let height = frame.len() / (width * 3);
+    if height == 0 {
+        return;
+    }
     let right_width = width - right_start;
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2")
         && (1..=32).contains(&left_width)
         && (1..=32).contains(&right_width)
+        && left.len() >= height * 3
+        && right.len() >= height * 3
     {
         let row_bytes = width * 3;
         edge_side_avx2(frame, row_bytes, height, 0, left_width, left);
@@ -191,8 +201,12 @@ pub fn edge_medians(
         ] {
             let pixels = band.as_chunks::<3>().0;
             let n = pixels.len();
+            if n == 0 {
+                output.fill(0.0);
+                continue;
+            }
             // Equal slices shifted by one pixel mean the entire band has one BGR color.
-            if n != 0 && pixels[1..] == pixels[..n - 1] {
+            if pixels[1..] == pixels[..n - 1] {
                 output.copy_from_slice(&pixels[0].map(f32::from));
                 continue;
             }
@@ -234,8 +248,25 @@ pub fn fit_vertex(
     dx_per_dy: f64,
     tolerance: f64,
 ) -> isize {
-    let start = (corner_x - 2.0).ceil() as usize;
-    let end = ((corner_x + 2.0).floor() as usize).min(width - 1);
+    if width == 0
+        || !corner_x.is_finite()
+        || !dx_per_dy.is_finite()
+        || !tolerance.is_finite()
+        || corner_x + 2.0 < 0.0
+        || corner_x - 2.0 > (width - 1) as f64
+    {
+        return -1;
+    }
+    let height = mask.len() / width;
+    let limit = limit.min(height.saturating_sub(1));
+    if top >= limit {
+        return -1;
+    }
+    let start = (corner_x - 2.0).ceil().max(0.0) as usize;
+    let end = ((corner_x + 2.0).floor().max(0.0) as usize).min(width - 1);
+    if start > end {
+        return -1;
+    }
     let mut last_edge = None;
     let mut last_growth = None;
     let mut previous = None;
@@ -378,5 +409,22 @@ mod tests {
                 "right mismatch w={width} band={band}"
             );
         }
+    }
+
+    #[test]
+    fn edge_medians_and_fit_vertex_guard_degenerate_inputs() {
+        let mut left = [1.0f32; 6];
+        let mut right = [1.0f32; 6];
+        edge_medians(&[], 0, 0, 0, &mut left, &mut right);
+        let frame = vec![42u8; 8 * 2 * 3];
+        edge_medians(&frame, 8, 0, 8, &mut left, &mut right);
+        assert_eq!(left, [0.0; 6]);
+        assert_eq!(right, [0.0; 6]);
+
+        assert_eq!(fit_vertex(&[], 0, 0, 10, 0.0, 0.5, 2.0), -1);
+        let mask = vec![1u8; 10 * 20];
+        assert_eq!(fit_vertex(&mask, 10, 0, 19, -5.0, 0.5, 2.0), -1);
+        assert_eq!(fit_vertex(&mask, 10, 0, 19, f64::NAN, 0.5, 2.0), -1);
+        assert_eq!(fit_vertex(&mask, 10, 0, 19, 20.0, 0.5, 2.0), -1);
     }
 }

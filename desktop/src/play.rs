@@ -103,11 +103,14 @@ impl Game<'_> {
         let mut countdown = None;
         let mut observed_window = None;
         loop {
-            let g = self.ctl.generation();
-            if self.ctl.state().stopped {
+            let (g, stopped, paused) = {
+                let s = self.ctl.state();
+                (s.generation, s.stopped, s.pause)
+            };
+            if stopped {
                 return Ok(None);
             }
-            if self.ctl.state().pause {
+            if paused {
                 self.ctl.acknowledge();
                 self.report("paused", json!({"countdown_s":null,"window":null}));
                 self.ctl.sleep(g, sec(1.));
@@ -557,7 +560,10 @@ fn hidden_piece_in_frames(
     visible: &Frame,
     covering: impl FnOnce([i32; 4]) -> Option<Overlay>,
 ) -> Option<Overlay> {
-    if (game.width, game.height) != (visible.width, visible.height) {
+    if !game.valid()
+        || !visible.valid()
+        || (game.width, game.height) != (visible.width, visible.height)
+    {
         return None;
     }
     let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
@@ -967,7 +973,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         missing_under_overlay = None;
-        let detection = detection.filter(|d| state.playable(&f, cfg, game.screen, d));
+        let mut dark_score = None;
+        let detection = detection.filter(|d| match state {
+            ScreenState::Board => true,
+            ScreenState::UnknownDark => {
+                dark_score = game.screen.dark_board_score(&f, cfg, d);
+                dark_score.is_some()
+            }
+            _ => false,
+        });
         let Some(d) = detection else {
             let (phase, reason) = match state {
                 ScreenState::ResultPending => ("result_pending", "正在结算，等待重玩按钮出现。"),
@@ -993,7 +1007,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         pressed_button = None;
         if baseline {
             blind = None;
-            let score = game.screen.score(&f, cfg);
+            let score = dark_score.or_else(|| game.screen.score(&f, cfg));
             if score_window.replace(session) == Some(session) {
                 records.resync_same_game(score);
             } else {
