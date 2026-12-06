@@ -340,8 +340,14 @@ pub fn summarize(dir: &Path, root: &Path) -> Result<Value> {
     ]
     .iter()
     .all(|&(a, b)| final_s[a] == stats[b]);
-    let rate = stats["land_rate"].as_f64().is_some_and(|v| v >= 98.)
-        && stats["hit_rate"].as_f64().is_some_and(|v| v >= 95.);
+    let count = |key: &str| stats[key].as_u64().unwrap();
+    let hits = count("score_hits");
+    let rate = round::meets_rate_thresholds(
+        count("landed"),
+        count("attempts"),
+        hits,
+        hits + count("score_misses"),
+    );
     let requested = e["requested_jumps"]
         .as_u64()
         .filter(|n| *n > 0)
