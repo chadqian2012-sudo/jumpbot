@@ -93,14 +93,24 @@ impl Records {
         self.stalled = 0;
     }
     pub fn confirm_takeoff(&mut self, score: i32) {
-        if let Some((_, streak)) = self.delayed_bonus.take().filter(|&(total, _)| total == score) {
+        if let Some((_, streak)) = self
+            .delayed_bonus
+            .take()
+            .filter(|&(total, _)| total == score)
+        {
             self.prev = Some(score);
             self.streak = streak;
+            self.update_bests(score);
         }
     }
 
+    fn update_bests(&mut self, score: i32) {
+        self.best_score = Some(self.best_score.map_or(score, |old| old.max(score)));
+        self.best_streak = self.best_streak.max(self.streak);
+    }
+
     pub fn score_floor(&self) -> Option<i32> {
-        // The takeoff score applies to this press. Only a landing commits it to history.
+        // A takeoff adjustment applies to this press until a landing confirms the new floor.
         self.prev.or(self.last_known_score)
     }
 
@@ -244,8 +254,7 @@ impl Records {
             }
             self.prev = advanced.then_some(now);
             self.last_known_score = Some(now);
-            self.best_score = Some(self.best_score.map_or(now, |old| old.max(now)));
-            self.best_streak = self.best_streak.max(self.streak);
+            self.update_bests(now);
         } else if result == "dead" {
             self.resync(None);
         } else {
@@ -666,7 +675,9 @@ mod tests {
             assert_eq!((outcome.hit, bonus), (None, 0));
             r.confirm_takeoff(111);
             assert_eq!((r.prev, r.streak), (Some(111), 3));
+            assert_eq!(r.fields()["best_life_score"], 111);
             assert_eq!(r.judge("landed", Some(112), 32).hit, Some(false));
+            assert_eq!(r.fields()["best_streak"], 3);
         }
 
         // 3) Off-center (+1) with +5 bonus timing out -> mid=101, now=101.
