@@ -2349,10 +2349,8 @@ fn find_target(
     diag.top_face_model = selected.model;
     diag.shadow_stripped = selected.shadow_stripped;
 
-    // Handle bottle-with-attached-shadow stripped in C4 (preserves bottle_shadow_requires_a_supported_top).
-    if selected.bottle_shadow {
-        let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
-        let b = &chosen;
+    let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
+    let mut aim_bottle_cap = |b: &Block, strict: bool| -> Result<TargetSelection, String> {
         let radius = (b.top_width * 0.5).min(cfg.f("center_dot_max_offset_px"));
         let cap_y = b.top_y + 0.5 * b.top_width * slope;
         let white = [-0.3, 0.3].into_iter().all(|side| {
@@ -2408,17 +2406,19 @@ fn find_target(
                     dot,
                     ..b.clone()
                 },
-                strict: false,
+                strict,
             });
         }
-        return Ok(TargetSelection::Ambiguous);
+        Ok(TargetSelection::Ambiguous)
+    };
+    if selected.bottle_shadow {
+        return aim_bottle_cap(&chosen, false);
     }
 
     let width = chosen.bbox[2] as f64;
     // Detached left cast shadow of a bottle.
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     if !selected.strict && bx >= 3 && by >= 3 {
-        let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
         let x = bx + bw / 2;
         let above: [u8; 3] = pixel(x, by - 3);
         let shadow = (1..=3).all(|quarter| {
@@ -2455,65 +2455,7 @@ fn find_target(
                     && c.cross_ratio <= ratio
             });
             if let Some(cap) = caps.next().filter(|_| caps.next().is_none()) {
-                let b = &cap.block;
-                let radius = (b.top_width * 0.5).min(cfg.f("center_dot_max_offset_px"));
-                let cap_y = b.top_y + 0.5 * b.top_width * slope;
-                let white = [-0.3, 0.3].into_iter().all(|side| {
-                    let rx = (b.x + side * b.top_width).round();
-                    let ry = cap_y.round();
-                    if rx < 0.0 || ry < 0.0 {
-                        return false;
-                    }
-                    let x = rx as usize;
-                    let y = ry as usize;
-                    if x >= frame.width || y >= frame.height {
-                        return false;
-                    }
-                    let rgb: [u8; 3] = pixel(x, y);
-                    let value = f64::from(*rgb.iter().max().unwrap());
-                    let spread = value - f64::from(*rgb.iter().min().unwrap());
-                    value >= cfg.f("block_white_val_min")
-                        && 255.0 * spread <= cfg.f("block_white_sat_max") * value
-                });
-                if !white {
-                    return Ok(TargetSelection::Ambiguous);
-                }
-                let on_face = |x, y| {
-                    let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
-                    (b.top_y..=b.top_y + b.top_width * slope).contains(&y)
-                        && y < max_y
-                        && (lower..=max_dist).contains(&along)
-                        && cross <= ratio * along
-                };
-                let aim = if radius <= 0.0 {
-                    on_face(b.x, cap_y).then_some((b.x, cap_y, None))
-                } else {
-                    find_dot_if(
-                        frame,
-                        DotQuery {
-                            cx: b.x,
-                            cy: b.y,
-                            radius,
-                            painted: true,
-                        },
-                        cfg,
-                        scratch.region,
-                        scratch.dot_mask,
-                        on_face,
-                    )?
-                    .map(|dot| (dot.0, dot.1, Some(dot)))
-                };
-                if let Some((x, y, dot)) = aim {
-                    return Ok(TargetSelection::Found {
-                        block: Block {
-                            x,
-                            y,
-                            dot,
-                            ..b.clone()
-                        },
-                        strict: cap.strict,
-                    });
-                }
+                return aim_bottle_cap(&cap.block, cap.strict);
             }
             return Ok(TargetSelection::Ambiguous);
         }
