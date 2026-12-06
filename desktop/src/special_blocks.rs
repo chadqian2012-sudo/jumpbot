@@ -715,7 +715,12 @@ fn detect_vinyl_record(
                 red_mask[ly * rw + lx] = 255;
                 red_cnt += 1;
             }
-            if v <= 75 && (bg_dist(p, bg_y) >= 12 || v <= 60) {
+            // The record can be charcoal or lit grey. Compare the neutral disc
+            // with the local backdrop; the enclosed red label identifies it.
+            let bg_value = i32::from(*bg_y.iter().max().unwrap());
+            if (v <= 75 && (bg_dist(p, bg_y) >= 12 || v <= 60))
+                || (s <= 18 && bg_value - v >= 50)
+            {
                 dark_mask[ly * rw + lx] = 255;
                 dark_cnt += 1;
             }
@@ -755,6 +760,10 @@ fn detect_vinyl_record(
             st.area >= min_disc_area
                 && (1.20..=2.55).contains(&aspect)
                 && dbw as f64 >= rlbw as f64 * 1.75
+                && (dx as f64 + dbw as f64 * 0.5 - (rlx as f64 + rlbw as f64 * 0.5)).abs()
+                    <= 0.18 * dbw as f64
+                && (dy as f64 + dbh as f64 * 0.5 - (rly as f64 + rlbh as f64 * 0.5)).abs()
+                    <= 0.22 * dbh as f64
                 && dx <= rlx + pad
                 && dy <= rly + pad
                 && dx + dbw + pad >= rlx + rlbw
@@ -801,225 +810,162 @@ fn detect_vinyl_record(
 }
 
 // -----------------------------------------------------------------------------
-// 3. RubiksCube (isometric (u, v) 3x3 lattice merging + convex hull, +10)
+// 3. RubiksCube (top sticker lattice and projected side columns, +10)
 // -----------------------------------------------------------------------------
-#[derive(Clone, Copy)]
-struct CubeCell {
-    bbox: [usize; 4], // frame coords [x, y, bw, bh]
-    cx: f64,
-    cy: f64,
-    u: f64,
-    v: f64,
-    color_bucket: u8,
-}
-
-fn classify_sticker_bucket(h: i32, s: i32, v: i32) -> u8 {
-    if s < 40 && v >= 175 {
-        0 // white/silver sticker
-    } else if h <= 10 || h >= 166 {
-        1 // red
-    } else if h <= 24 {
-        2 // orange
-    } else if h <= 40 {
-        3 // yellow
-    } else if h <= 85 {
-        4 // green
-    } else {
-        5 // blue/purple
-    }
-}
-
+// A top face has two diagonal sticker axes. The adjacent faces continue
+// downwards with vertical columns, a projection absent from flat patterns.
 fn detect_rubiks_cube(
     frame: &Frame,
     bg: &[u8],
     roi: [usize; 4],
+    piece: &Piece,
+    chosen: Option<&Block>,
     cfg: &Config,
 ) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
-    let [rx0, ry0, rw, rh] = roi;
-    let (sx, sy, s_avg) = scale_factors(frame, cfg);
-    let s_area = sx * sy;
+    let [rx, ry, rw, search_height] = roi;
+    let (sx, _, _) = scale_factors(frame, cfg);
     let slope = cfg.f("axis_slope");
-
+    // The target-center search may end at the pawn's feet. Its side
+    // stickers can extend below that line even for a valid short jump.
+    let rh = (search_height + (130.0 * sx).ceil() as usize).min(frame.height - ry);
     let mut mask = vec![0u8; rw * rh];
-    let mut fg_cnt = 0usize;
-    for ly in 0..rh {
-        let y = ry0 + ly;
-        let bg_y = row_bg_at(frame, bg, y);
-        for lx in 0..rw {
-            let x = rx0 + lx;
+    // Separate sticker interiors across both light and dark seams, including
+    // adjacent stickers of the same hue. A central dot can leave a hole.
+    for ly in 1..rh - 1 {
+        let y = ry + ly;
+        let background = row_bg_at(frame, bg, y);
+        for lx in 1..rw - 1 {
+            let x = rx + lx;
             let p = bgr_at(frame, x, y);
-            let (_, s, v, _) = bgr_to_hsv(p);
-            if bg_dist(p, bg_y) >= 16 && v >= 85 && (s >= 45 || v >= 175) {
-                mask[ly * rw + lx] = 255;
-                fg_cnt += 1;
+            if bg_dist(p, background) >= 16
+                && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                    .iter()
+                    .all(|&(nx, ny)| bg_dist(p, bgr_at(frame, nx, ny)) < 9)
+            {
+                mask[ly * rw + lx] = 1;
             }
         }
     }
-
-    let min_cell_area = (14.0 * s_area).round().max(6.0) as usize;
-    if fg_cnt < min_cell_area * 4 {
-        return None;
-    }
-
-    let ccl = two_pass_ccl(&mask, rw, rh);
-    let max_cell_area = (1800.0 * s_area).round() as usize;
-    let min_cw = (4.0 * sx).round().max(3.0) as usize;
-    let max_cw = (56.0 * sx).round() as usize;
-    let min_ch = (3.0 * sy).round().max(2.0) as usize;
-    let max_ch = (42.0 * sy).round() as usize;
-
-    let mut cells: Vec<CubeCell> = Vec::new();
-    for st in &ccl.stats {
-        let [lx, ly, cbw, cbh] = st.bbox;
-        if st.area < min_cell_area
-            || st.area > max_cell_area
-            || cbw < min_cw
-            || cbw > max_cw
-            || cbh < min_ch
-            || cbh > max_ch
-        {
-            continue;
+    let components = two_pass_ccl(&mask, rw, rh);
+    let top_tiles: Vec<_> = components
+        .stats
+        .iter()
+        .filter(|s| {
+            let [_, _, w, h] = s.bbox;
+            (8.0 * sx..=85.0 * sx).contains(&(w as f64))
+                && (h as f64 - w as f64 * slope).abs() <= 0.25 * w as f64
+                && s.area >= w * h / 4
+        })
+        .collect();
+    let at = |x: f64, y: f64| -> Option<&ComponentStats> {
+        let (ix, iy) = (x.round() as isize, y.round() as isize);
+        if !(0..rw as isize).contains(&ix) || !(0..rh as isize).contains(&iy) {
+            return None;
         }
-        let (cx_l, cy_l) = st.centroid();
-        let cx = rx0 as f64 + cx_l;
-        let cy = ry0 as f64 + cy_l;
-        let sample_x = (rx0 + lx + cbw / 2).min(frame.width - 1);
-        let sample_y = (ry0 + ly + cbh / 2).min(frame.height - 1);
-        let p = bgr_at(frame, sample_x, sample_y);
-        let (h, s, v, _) = bgr_to_hsv(p);
-        cells.push(CubeCell {
-            bbox: [rx0 + lx, ry0 + ly, cbw, cbh],
-            cx,
-            cy,
-            u: cx * slope + cy,
-            v: -cx * slope + cy,
-            color_bucket: classify_sticker_bucket(h, s, v),
-        });
-    }
-
-    if cells.len() < 4 {
-        return None;
-    }
-
-    let step_lo = 12.0 * s_avg;
-    let step_hi = 34.0 * s_avg;
-    let mut step_cands: Vec<f64> = Vec::with_capacity(24);
-    for k in 0..=11 {
-        step_cands.push(step_lo + (step_hi - step_lo) * (k as f64) / 11.0);
-    }
-    for i in 0..cells.len().min(32) {
-        for j in (i + 1)..cells.len().min(32) {
-            let du = (cells[i].u - cells[j].u).abs();
-            let dv = (cells[i].v - cells[j].v).abs();
-            for d in [du, dv] {
-                if (step_lo..=step_hi).contains(&d)
-                    && step_cands.len() < 40
-                    && step_cands.iter().all(|&s| (s - d).abs() > 0.75 * s_avg)
-                {
-                    step_cands.push(d);
-                }
-            }
-        }
-    }
-
-    let mut best_indices: Vec<usize> = Vec::new();
-    let mut best_score = f64::NEG_INFINITY;
-
-    for anchor in &cells {
-        for &step in &step_cands {
-            let tol = 0.45 * step;
-            let mut matched: [(i32, i32, usize, f64); 32] = [(0, 0, 0, 0.0); 32];
-            let mut m_len = 0usize;
-
-            for (j, c) in cells.iter().enumerate() {
-                if (c.cx - anchor.cx).abs() > 3.5 * step / slope.max(0.3)
-                    || (c.cy - anchor.cy).abs() > 3.5 * step
-                {
-                    continue;
-                }
-                let ku = ((c.u - anchor.u) / step).round() as i32;
-                let kv = ((c.v - anchor.v) / step).round() as i32;
-                if ku.abs() > 2 || kv.abs() > 2 {
-                    continue;
-                }
-                let eu = (c.u - (anchor.u + f64::from(ku) * step)).abs();
-                let ev = (c.v - (anchor.v + f64::from(kv) * step)).abs();
-                if eu <= tol && ev <= tol && m_len < matched.len() {
-                    matched[m_len] = (ku, kv, j, (eu + ev) / step);
-                    m_len += 1;
-                }
-            }
-            if m_len < 4 {
+        let id = components.labels[iy as usize * rw + ix as usize];
+        id.checked_sub(1).map(|i| &components.stats[i as usize])
+    };
+    let mut best = None;
+    let mut best_support = 0;
+    // Opposite stickers locate the center even if a pawn obscures one
+    // corner, or a painted center mark breaks the middle sticker.
+    for first in &top_tiles {
+        let (ax, ay) = first.centroid();
+        for second in &top_tiles {
+            let (bx, by) = second.centroid();
+            let span_x = bx - ax;
+            let span_y = (by - ay) / slope;
+            let (span, offset) = if span_x > span_y {
+                (span_x, span_y)
+            } else {
+                (span_y, span_x)
+            };
+            let dx = span / 4.0;
+            let dy = dx * slope;
+            if offset.abs() > 0.3 * dx
+                || !(0.45 * dx..=2.0 * dx).contains(&(first.bbox[2] as f64))
+                || !(0.45 * dx..=2.0 * dx).contains(&(second.bbox[2] as f64))
+            {
                 continue;
             }
-
-            // Evaluate 3x3 lattice windows [ku0..=ku0+2] x [kv0..=kv0+2] containing anchor (0, 0).
-            for ku0 in -2..=0 {
-                for kv0 in -2..=0 {
-                    let mut grid = [None::<(usize, f64)>; 9];
-                    let mut slots = 0usize;
-                    let mut err_sum = 0.0;
-                    for &(ku, kv, idx, err) in &matched[..m_len] {
-                        if (ku0..=ku0 + 2).contains(&ku) && (kv0..=kv0 + 2).contains(&kv) {
-                            let slot = ((ku - ku0) * 3 + (kv - kv0)) as usize;
-                            match grid[slot] {
-                                None => {
-                                    grid[slot] = Some((idx, err));
-                                    slots += 1;
-                                    err_sum += err;
-                                }
-                                Some((_, prev_err)) if err < prev_err => {
-                                    err_sum = err_sum - prev_err + err;
-                                    grid[slot] = Some((idx, err));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    let colors = grid.iter().flatten().fold(0u8, |mask, &(idx, _)| {
-                        mask | (1u8 << cells[idx].color_bucket)
-                    });
-                    let color_count = colors.count_ones();
-                    if slots >= 4 && color_count >= 2 {
-                        let score =
-                            slots as f64 * 100.0 + f64::from(color_count) * 12.0 - err_sum * 15.0;
-                        if score > best_score {
-                            best_score = score;
-                            best_indices.clear();
-                            for item in grid.into_iter().flatten() {
-                                best_indices.push(item.0);
-                            }
-                        }
-                    }
-                }
+            let (mx, my) = ((bx + ax) * 0.5, (by + ay) * 0.5);
+            let (cx, cy) = (mx + rx as f64, my + ry as f64);
+            let half_width = 3.0 * dx;
+            let half_height = 3.0 * dy;
+            let face_distance = |x: f64, y: f64| (x - cx).abs() + (y - cy).abs() / slope;
+            if my >= search_height as f64
+                || !valid_target_geometry(frame, piece, cx, cy, cfg)
+                || face_distance(piece.x, piece.y) <= half_width
+                || chosen.is_some_and(|b| {
+                    (b.x - cx).abs() > half_width
+                        || (b.top_y - (cy - half_height)).abs() > half_height
+                })
+            {
+                continue;
             }
+            let supports = |x: f64, y: f64, side: bool| {
+                // Try either side of a center mark as well as the center itself.
+                [0.0, -0.35, 0.35].into_iter().any(|offset| {
+                    at(x + offset * dx, y).is_some_and(|s| {
+                        let (tx, ty) = s.centroid();
+                        let [_, _, w, h] = s.bbox;
+                        let shape = if side {
+                            h > w && (0.45 * dx..=1.1 * dx).contains(&(w as f64))
+                        } else {
+                            w > h && (0.45 * dx..=2.0 * dx).contains(&(w as f64))
+                        };
+                        shape && (tx - x).abs() <= 0.25 * dx && (ty - y).abs() <= 0.35 * dy
+                    })
+                })
+            };
+            let top = (-1..=1)
+                .flat_map(|u| (-1..=1).map(move |v| (u, v)))
+                .filter(|&(u, v)| {
+                    supports(
+                        mx + f64::from(u - v) * dx,
+                        my + f64::from(u + v) * dy,
+                        false,
+                    )
+                })
+                .count();
+            if top < 7 {
+                continue;
+            }
+            // A projected vertical sticker pitch is about 1.5 times the
+            // diagonal step's vertical component on the rendered cube.
+            let pitch = 1.5 * dy;
+            let columns = [-1.0, 1.0]
+                .into_iter()
+                .flat_map(|sign| {
+                    [0.5, 1.5, 2.5].map(|col| (mx + sign * col * dx, my + (3.0 - col) * dy))
+                })
+                .filter(|&(x, edge)| {
+                    supports(x, edge + 0.5 * pitch, true) && supports(x, edge + 1.5 * pitch, true)
+                })
+                .count();
+            if columns < 2 || top + columns <= best_support {
+                continue;
+            }
+            best_support = top + columns;
+            let hull = vec![
+                (cx, cy - half_height),
+                (cx + half_width, cy),
+                (cx, cy + half_height),
+                (cx - half_width, cy),
+            ];
+            let (_, _, top_y, width, bbox) = hull_summary(&hull)?;
+            best = Some((
+                cx,
+                cy,
+                top_y,
+                width,
+                bbox,
+                0.90 + 0.005 * columns as f64,
+                hull,
+            ));
         }
     }
-
-    if best_indices.len() < 4 {
-        return None;
-    }
-
-    let mut pts = Vec::with_capacity(best_indices.len() * 4);
-    for &idx in &best_indices {
-        let [x, y, w, h] = cells[idx].bbox;
-        let x0 = x as f64;
-        let y0 = y as f64;
-        let x1 = (x + w) as f64;
-        let y1 = (y + h) as f64;
-        pts.push((x0, y0));
-        pts.push((x1, y0));
-        pts.push((x1, y1));
-        pts.push((x0, y1));
-    }
-
-    let hull = convex_hull_2d(&pts);
-    let (cx, cy, top_y, top_width, bbox) = hull_summary(&hull)?;
-    if top_width < 24.0 * sx || top_width > 260.0 * sx {
-        return None;
-    }
-    let conf = (0.72 + 0.03 * (best_indices.len() as f64)).clamp(0.0, 0.99);
-    Some((cx, cy, top_y, top_width, bbox, conf, hull))
+    best
 }
 
 // -----------------------------------------------------------------------------
@@ -1060,7 +1006,7 @@ fn detect_convenience_store(
     frame: &Frame,
     bg: &[u8],
     roi: [usize; 4],
-    est_w: f64,
+    chosen: Option<&Block>,
     cfg: &Config,
 ) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
     let [rx0, ry0, rw, rh] = roi;
@@ -1125,6 +1071,7 @@ fn detect_convenience_store(
         return None;
     }
 
+    let est_w = chosen.map_or(0.0, |b| f64::from(b.bbox[2]));
     let prox_gap = if est_w > 1.0 {
         (0.35 * est_w).max(12.0 * sx)
     } else {
@@ -1163,6 +1110,31 @@ fn detect_convenience_store(
             }
         }
 
+        // An awning repeats its stripes across one band. Two adjacent
+        // single-colour cube faces can supply both colours but no such band.
+        let alternating = queue.iter().any(|&middle| {
+            let m = &frags[middle];
+            let [mx, _, mw, mh] = m.bbox;
+            if mh <= mw {
+                return false;
+            }
+            let mut left = false;
+            let mut right = false;
+            for &j in &queue {
+                let f = &frags[j];
+                let [x, y, w, h] = f.bbox;
+                if f.is_red != m.is_red && h > w
+                    && (y as f64..(y + h) as f64).contains(&m.cy)
+                {
+                    left |= x + w <= mx;
+                    right |= x >= mx + mw;
+                }
+            }
+            left && right
+        });
+        if !alternating {
+            continue;
+        }
         let mut r_area = 0usize;
         let mut y_area = 0usize;
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0usize, usize::MAX, 0usize);
@@ -1181,6 +1153,13 @@ fn detect_convenience_store(
         let span_w = (max_x - min_x) as f64;
         let span_h = (max_y - min_y).max(1) as f64;
         let aspect = span_w / span_h;
+        let cx = (min_x + max_x) as f64 * 0.5;
+        let cy = (min_y + max_y) as f64 * 0.5;
+        if chosen.is_some_and(|b| (cx - b.x).abs() + (cy - b.y).abs() / cfg.f("axis_slope")
+            > 0.5 * b.top_width)
+        {
+            continue;
+        }
         if r_area >= min_color_area
             && y_area >= min_color_area
             && span_w >= 28.0 * sx
@@ -1551,6 +1530,7 @@ pub fn recover_special_target(
     bg: &[u8],
     block_mask: &[u8],
     piece: &Piece,
+    chosen: Option<&Block>,
     search_roi: [i32; 4],
     cfg: &Config,
 ) -> Option<SpecialDetection> {
@@ -1589,11 +1569,11 @@ pub fn recover_special_target(
 
     consider(
         SpecialKind::RubiksCube,
-        detect_rubiks_cube(frame, bg, roi, cfg),
+        detect_rubiks_cube(frame, bg, roi, piece, chosen, cfg),
     );
     consider(
         SpecialKind::ConvenienceStore,
-        detect_convenience_store(frame, bg, roi, 0.0, cfg),
+        detect_convenience_store(frame, bg, roi, chosen, cfg),
     );
     consider(
         SpecialKind::SilverPillar,
@@ -1611,6 +1591,7 @@ pub fn recover_special_target(
 pub fn refine_and_classify_target(
     frame: &Frame,
     bg: &[u8],
+    piece: &Piece,
     chosen: &Block,
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
@@ -1635,13 +1616,13 @@ pub fn refine_and_classify_target(
     let pad = (6.0 * sx).round() as i32;
     let upper_h = ((0.78 * bw as f64).ceil() as i32).min(bh.max(1));
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
-        // 2. ConvenienceStore (+15): red + yellow roof stripes
+        // Match the cube before evaluating the less specific awning colours.
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_convenience_store(frame, bg, roi, bw as f64, cfg)
+            detect_rubiks_cube(frame, bg, roi, piece, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
-                kind: SpecialKind::ConvenienceStore,
-                bonus: Some(BonusBlock::ConvenienceStore),
+                kind: SpecialKind::RubiksCube,
+                bonus: Some(BonusBlock::RubiksCube),
                 x: cx,
                 y: cy,
                 top_y,
@@ -1651,13 +1632,13 @@ pub fn refine_and_classify_target(
             });
         }
 
-        // 3. RubiksCube (+10): isometric 3x3 (u, v) lattice
+        // ConvenienceStore (+15): alternating roof stripes on the selected face.
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_rubiks_cube(frame, bg, roi, cfg)
+            detect_convenience_store(frame, bg, roi, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
-                kind: SpecialKind::RubiksCube,
-                bonus: Some(BonusBlock::RubiksCube),
+                kind: SpecialKind::ConvenienceStore,
+                bonus: Some(BonusBlock::ConvenienceStore),
                 x: cx,
                 y: cy,
                 top_y,
@@ -1848,7 +1829,7 @@ mod tests {
         fill_ellipse(&mut frame, tx, ty, 38.0, 22.0, [120, 120, 120]);
         fill_ellipse(&mut frame, tx, ty, 24.0, 14.0, [222, 222, 222]);
 
-        let det = recover_special_target(&frame, &bg, &[], &piece, [270, 360, 160, 220], &cfg)
+        let det = recover_special_target(&frame, &bg, &[], &piece, None, [270, 360, 160, 220], &cfg)
             .expect("SilverPillar should be recovered");
         assert_eq!(det.kind, SpecialKind::SilverPillar);
         assert_eq!(det.bonus, None);
@@ -1874,7 +1855,7 @@ mod tests {
             top_width: 116.0,
             dot: None,
         };
-        let refined = refine_and_classify_target(&frame, &bg, &chosen, &cfg)
+        let refined = refine_and_classify_target(&frame, &bg, &default_piece(), &chosen, &cfg)
             .expect("VinylRecord should be refined");
         assert_eq!(refined.kind, SpecialKind::VinylRecord);
         assert_eq!(refined.bonus, None);
@@ -1926,7 +1907,34 @@ mod tests {
             }
         }
 
-        let det = recover_special_target(&frame, &bg, &[], &piece, [270, 360, 180, 150], &cfg)
+        let roi = [270, 360, 180, 150];
+        assert!(
+            detect_rubiks_cube(&frame, &bg, roi, &piece, None, &cfg).is_none(),
+            "a complete flat printed lattice is insufficient"
+        );
+        let dx = step_u / (2.0 * slope);
+        let dy = step_u * 0.5;
+        for side in [-1.0, 1.0] {
+            for col in [0.5, 1.5, 2.5] {
+                for row in [0.5, 1.5, 2.5] {
+                    let x = cx0 + side * col * dx;
+                    let y = cy0 + (3.0 - col) * dy + row * 1.5 * dy;
+                    fill_rect(
+                        &mut frame, x.round() as i32 - 6, y.round() as i32 - 7,
+                        13, 15, [80, 180, 80],
+                    );
+                }
+            }
+        }
+        let standing = Piece {
+            x: cx0 - 2.1 * dx,
+            y: cy0 + 0.6 * dy,
+            bbox: [302, 380, 36, 70],
+            ..default_piece()
+        };
+        assert!(detect_rubiks_cube(&frame, &bg, roi, &standing, None, &cfg).is_none());
+
+        let det = recover_special_target(&frame, &bg, &[], &piece, None, [270, 360, 180, 150], &cfg)
             .expect("RubiksCube should be recovered");
         assert_eq!(det.kind, SpecialKind::RubiksCube);
         assert_eq!(det.bonus, Some(BonusBlock::RubiksCube));
@@ -1951,7 +1959,7 @@ mod tests {
             fill_rect(&mut frame, x0 + i * 18, y0, 14, 28, color);
         }
 
-        let det = recover_special_target(&frame, &bg, &[], &piece, [280, 380, 150, 80], &cfg)
+        let det = recover_special_target(&frame, &bg, &[], &piece, None, [280, 380, 150, 80], &cfg)
             .expect("ConvenienceStore should be recovered");
         assert_eq!(det.kind, SpecialKind::ConvenienceStore);
         assert_eq!(det.block.bbox, [300, 400, 104, 28]);
@@ -1983,6 +1991,7 @@ mod tests {
             &bg,
             &block_mask,
             &piece,
+            None,
             [295, 375, 110, 165],
             &cfg,
         )
@@ -2012,7 +2021,7 @@ mod tests {
             top_width: 110.0,
             dot: None,
         };
-        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &mb_block, &cfg)
+        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &default_piece(), &mb_block, &cfg)
             .expect("MusicBox should be classified");
         assert_eq!(mb_ref.kind, SpecialKind::MusicBox);
         assert_eq!(mb_ref.bonus, Some(BonusBlock::MusicBox));
@@ -2032,7 +2041,7 @@ mod tests {
             top_width: 100.0,
             dot: None,
         };
-        let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &wx_block, &cfg)
+        let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &default_piece(), &wx_block, &cfg)
             .expect("WeChatPay should be classified");
         assert_eq!(wx_ref.kind, SpecialKind::WeChatPay);
         assert_eq!(wx_ref.bonus, Some(BonusBlock::WeChatPay));
@@ -2050,18 +2059,18 @@ mod tests {
             top_width: 100.0,
             dot: None,
         };
-        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &plain_block, &cfg).is_none());
+        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &default_piece(), &plain_block, &cfg).is_none());
         let outside = Block {
             bbox: [i32::MAX, 0, 100, 100],
             ..plain_block.clone()
         };
-        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &outside, &cfg).is_none());
+        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &default_piece(), &outside, &cfg).is_none());
 
         // 4. Plain white block with white center dot must NOT trigger SilverPillar
         let (mut white_frame, white_bg) = make_frame(553, 1050, [180, 185, 190]);
         fill_ellipse(&mut white_frame, 340.0, 412.0, 50.0, 29.0, [242, 242, 242]);
         fill_ellipse(&mut white_frame, 340.0, 412.0, 8.0, 4.6, [255, 255, 255]);
-        assert!(refine_and_classify_target(&white_frame, &white_bg, &plain_block, &cfg).is_none());
+        assert!(refine_and_classify_target(&white_frame, &white_bg, &default_piece(), &plain_block, &cfg).is_none());
     }
 
     #[test]
@@ -2087,7 +2096,7 @@ mod tests {
             top_width: 112.0,
             dot: None,
         };
-        let store_ref = refine_and_classify_target(&store_frame, &store_bg, &store_block, &cfg)
+        let store_ref = refine_and_classify_target(&store_frame, &store_bg, &default_piece(), &store_block, &cfg)
             .expect("ConvenienceStore refinement");
         assert_eq!(store_ref.kind, SpecialKind::ConvenienceStore);
         assert_eq!(store_ref.bonus, Some(BonusBlock::ConvenienceStore));
@@ -2106,7 +2115,7 @@ mod tests {
             top_width: 100.0,
             dot: None,
         };
-        let sp_ref = refine_and_classify_target(&sp_frame, &sp_bg, &sp_block, &cfg)
+        let sp_ref = refine_and_classify_target(&sp_frame, &sp_bg, &default_piece(), &sp_block, &cfg)
             .expect("SilverPillar refinement");
         assert_eq!(sp_ref.kind, SpecialKind::SilverPillar);
         assert!((sp_ref.x - 350.0).abs() <= 2.5);
@@ -2125,7 +2134,7 @@ mod tests {
             top_width: 70.0,
             dot: None,
         };
-        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &mb_block, &cfg)
+        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &default_piece(), &mb_block, &cfg)
             .expect("MedicineBottle refinement");
         assert_eq!(mb_ref.kind, SpecialKind::MedicineBottle);
         assert!((mb_ref.x - 350.0).abs() <= 3.0);
