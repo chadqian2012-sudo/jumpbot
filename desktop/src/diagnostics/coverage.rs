@@ -1,4 +1,4 @@
-use super::{name, paths, Class, Report};
+use super::{name, paths, stamp, Class, Report};
 use crate::{
     vision::{find_dot_near, Vision},
     Config, Frame,
@@ -11,16 +11,6 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-
-// Both writers use local time. Rust adds nine fractional digits and the CSV adds a PID.
-fn stamp(id: &str) -> Option<NaiveDateTime> {
-    let fmt = match id.len() {
-        15 => "%Y%m%d_%H%M%S",
-        25 => "%Y%m%d_%H%M%S_%f",
-        _ => return None,
-    };
-    NaiveDateTime::parse_from_str(id, fmt).ok()
-}
 
 fn run_start(csv: &Path) -> Option<NaiveDateTime> {
     let id = csv.file_stem()?.to_str()?.strip_prefix("run_")?;
