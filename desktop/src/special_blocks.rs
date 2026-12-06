@@ -152,62 +152,46 @@ pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
             if mask[idx] == 0 {
                 continue;
             }
-            let mut nbrs = [0u32; 4];
-            let mut n_cnt = 0usize;
-            if x > 0 {
-                let l = labels[idx - 1];
-                if l != 0 {
-                    nbrs[n_cnt] = l;
-                    n_cnt += 1;
-                }
+            // With eight-way connectivity, a filled pixel above already connects
+            // all occupied neighbours in the previous row and on the left.
+            if y > 0 && labels[idx - w] != 0 {
+                labels[idx] = labels[idx - w];
+                continue;
             }
-            if y > 0 {
-                let up_off = idx - w;
-                if x > 0 {
-                    let l = labels[up_off - 1];
-                    if l != 0 {
-                        nbrs[n_cnt] = l;
-                        n_cnt += 1;
-                    }
-                }
-                let l = labels[up_off];
-                if l != 0 {
-                    nbrs[n_cnt] = l;
-                    n_cnt += 1;
-                }
-                if x + 1 < w {
-                    let l = labels[up_off + 1];
-                    if l != 0 {
-                        nbrs[n_cnt] = l;
-                        n_cnt += 1;
-                    }
-                }
-            }
-
-            if n_cnt == 0 {
-                let id = parent.len() as u32;
-                parent.push(id);
-                labels[idx] = id;
+            let left = if x > 0 { labels[idx - 1] } else { 0 };
+            let left_group = if left == 0 && x > 0 && y > 0 {
+                labels[idx - w - 1]
             } else {
-                let mut root = uf_find(&mut parent, nbrs[0]);
-                for &lbl in &nbrs[1..n_cnt] {
-                    root = uf_union(&mut parent, root, lbl);
+                left
+            };
+            let upper_right = if y > 0 && x + 1 < w {
+                labels[idx - w + 1]
+            } else {
+                0
+            };
+            labels[idx] = match (left_group, upper_right) {
+                (0, 0) => {
+                    let id = parent.len() as u32;
+                    parent.push(id);
+                    id
                 }
-                labels[idx] = root;
-            }
+                (id, 0) | (0, id) => id,
+                (a, b) => uf_union(&mut parent, a, b),
+            };
         }
     }
 
-    // Equivalence resolution & sequential ID remapping.
-    let mut remap = vec![0u32; parent.len()];
+    // Unions always point at a smaller label. In this order every non-root
+    // can reuse its parent's final component ID.
     let mut count = 0u32;
     for i in 1..parent.len() {
-        let r = uf_find(&mut parent, i as u32);
-        parent[i] = r;
-        if remap[r as usize] == 0 {
+        let ancestor = parent[i] as usize;
+        parent[i] = if ancestor == i {
             count += 1;
-            remap[r as usize] = count;
-        }
+            count
+        } else {
+            parent[ancestor]
+        };
     }
 
     let mut min_x = vec![usize::MAX; count as usize];
@@ -226,7 +210,7 @@ pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
             if lbl == 0 {
                 continue;
             }
-            let new_id = remap[parent[lbl as usize] as usize];
+            let new_id = parent[lbl as usize];
             labels[row_off + x] = new_id;
             let k = (new_id - 1) as usize;
             area[k] += 1;
