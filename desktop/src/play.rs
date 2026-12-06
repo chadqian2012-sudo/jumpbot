@@ -337,6 +337,7 @@ impl Game<'_> {
         reference_deadline: Option<Instant>,
     ) -> Result<Option<Landing>> {
         let previous = scores.prev;
+        let floor = scores.score_floor();
         let reference = before.motion_sample(self.c)?;
         let mut departed = false;
         let mut prev_sample = Vec::with_capacity(reference.len());
@@ -437,7 +438,7 @@ impl Game<'_> {
                 let reading = self.landing_readout(
                     frame,
                     rows.outline_cleaned(),
-                    scores.last_known_score,
+                    floor,
                     outcome.detect.as_mut(),
                 )?;
                 (outcome.result, outcome.score) =
@@ -474,7 +475,7 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                match self.reread_landing(w, &mut reread, scores.last_known_score) {
+                match self.reread_landing(w, &mut reread, floor) {
                     None => break,
                     Some(LandingReadout::Dead) => {
                         outcome.result = "dead";
@@ -1556,9 +1557,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 continue;
             }
         };
+        if let Some(score) = previous_confirm.take().and_then(|frame| frame.score) {
+            records.confirm_takeoff(score);
+        }
         let jitter_ms = actual_hold_ms - hold;
         game.vision.reset_prior();
-        previous_confirm = None;
         ripple_wait_start = None;
         game.report(
             "landing",
@@ -1647,7 +1650,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             None
         };
         // R7 (G2): Conditional bonus-block dwell (2.8 s max, 150 ms polls, 0 ms extra on normal blocks).
-        let pre_score = records.last_known_score;
+        let pre_score = records.score_floor();
         let expected_bonus = before_bonus.map(|b| b.points());
         let next_center = records
             .streak
@@ -2144,6 +2147,36 @@ mod tests {
         assert_eq!(stats["unknown"], 4);
         Ok(())
     }
+    #[test]
+    fn delayed_points_on_the_takeoff_board_belong_to_the_previous_jump() {
+        let mut records = Records::new(PathBuf::new());
+        records.resync(Some(98));
+        let (first, bonus) = records.judge_with_bonus("landed", Some(100), 32, Some(5));
+        assert_eq!((first.hit, bonus), (Some(true), 0));
+        records.confirm_takeoff(105); // The previous platform paid its +5 before this press.
+        let mut last = None;
+        for _ in 0..2 {
+            let read = LandingReadout::board(Some(105), records.score_floor());
+            assert_eq!(
+                read.verdict(false, records.prev, &mut last),
+                ("unknown", None)
+            );
+        }
+        let (result, bonus) = records.judge_with_bonus("landed", Some(106), 32, Some(10));
+        assert_eq!((result.hit, bonus, records.streak), (Some(false), 0, 0));
+
+        records.confirm_takeoff(116);
+        assert_eq!(records.judge("landed", Some(118), 32).hit, Some(true));
+        assert_eq!(records.streak, 1);
+
+        // A stable but unexplained HUD change cannot replace a good baseline.
+        for reading in [121, 999, 8] {
+            records.confirm_takeoff(reading);
+            assert_eq!(records.prev, Some(118));
+        }
+        assert_eq!(records.judge("landed", Some(122), 32).hit, Some(true));
+    }
+
     #[test]
     fn late_hud_requires_consecutive_gains_or_a_supported_landing() {
         let previous = Some(467);
