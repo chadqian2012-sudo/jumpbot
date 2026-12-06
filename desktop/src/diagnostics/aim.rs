@@ -1,9 +1,11 @@
-use super::{median, name, paths, Report};
+use super::{
+    before_after_stem, is_preview, median, name, numbered_jump, paths, saved_event, Report,
+};
 use crate::{
     vision::{axis_components, find_dot_near, Vision},
     Config, Frame,
 };
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, path::Path};
 
 const HEADER: [&str; 26] = [
     "src",
@@ -34,6 +36,10 @@ const HEADER: [&str; 26] = [
     "relaxed_dy",
 ];
 
+fn takeoff_raw(name: &str) -> bool {
+    name.strip_suffix("_raw.png").is_some_and(numbered_jump)
+}
+
 fn annotated(frame: &Frame) -> bool {
     let (mut green, mut red) = (0, 0);
     for &[b, g, r] in frame.bgr.as_chunks::<3>().0 {
@@ -62,19 +68,34 @@ fn section(label: &str, v: &mut [f64]) {
         v[n - 1]
     );
 }
-pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Path) -> Report<()> {
+pub(super) fn run(
+    cfg: &Config,
+    debug: &Path,
+    roots: Option<&str>,
+    max: usize,
+    out: &Path,
+) -> Report<()> {
     let radius = cfg.f("center_dot_max_offset_px");
     if radius <= 0. {
         return Err("center_dot_max_offset_px 必须大于 0".into());
     }
     let mut files = Vec::new();
-    for pat in roots.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for pat in roots
+        .unwrap_or("run_*,miss,samples")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         for entry in paths(debug, pat)? {
             if entry.is_dir() {
                 let run = name(&entry).starts_with("run_");
                 files.extend(paths(&entry, "*.png")?.into_iter().filter(|p| {
                     let f = name(p);
-                    !run || !(f.ends_with("_before.png") || f.ends_with("_after.png"))
+                    if run && roots.is_none() {
+                        takeoff_raw(f)
+                    } else {
+                        !run || before_after_stem(f).is_none()
+                    }
                 }));
             } else if entry
                 .extension()
@@ -84,8 +105,16 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
             }
         }
     }
+    if roots.is_none() {
+        files.extend(
+            paths(debug, "*.png")?
+                .into_iter()
+                .filter(|p| saved_event(name(p)).is_some() && p.is_file()),
+        );
+    }
+    let mut seen = HashSet::new();
     files.retain(|p| {
-        !name(p).ends_with("_diag_before.png") && !name(p).ends_with("_diag_after.png")
+        !is_preview(name(p)) && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone()))
     });
     if max > 0 {
         files.truncate(max)
@@ -105,7 +134,13 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
     let mut extra = vec![];
     for path in &files {
         let Ok(f) = Frame::read(path) else { continue };
-        if annotated(&f) {
+        let file = name(path);
+        let original = takeoff_raw(file)
+            || file
+                .strip_suffix("_raw_after.png")
+                .is_some_and(numbered_jump)
+            || saved_event(file).is_some();
+        if !original && annotated(&f) {
             skipped += 1;
             continue;
         }
@@ -202,7 +237,7 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
     {
         if n > 0 {
             println!(
-                "宽度 {band} n={n} 命中 {:.1}% 放宽 {:.1}%",
+                "宽度 {band} n={n} 找到白点 {:.1}% 放宽后找到白点 {:.1}%",
                 100. * t as f64 / n as f64,
                 100. * r as f64 / n as f64
             )

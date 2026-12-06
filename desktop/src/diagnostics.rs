@@ -9,6 +9,7 @@ use crate::{
     vision::{axis_components, face_center, Vision},
     Config, Frame,
 };
+use chrono::NaiveDateTime;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     path::{Path, PathBuf},
@@ -46,8 +47,9 @@ enum Task {
     AimError {
         #[arg(long)]
         debug: Option<PathBuf>,
-        #[arg(long, default_value = "run_*,miss,samples")]
-        roots: String,
+        /// Input globs under --debug; defaults to run takeoffs, miss, samples and saved events.
+        #[arg(long)]
+        roots: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -82,7 +84,7 @@ enum Task {
         #[arg(long)]
         list: bool,
     },
-    /// Compare mask and phase-correlation landing errors on recorded misses.
+    /// Compare mask and phase-correlation landing errors on saved before/after pairs.
     #[command(alias = "measure_compare")]
     MeasureCompare {
         #[arg(long)]
@@ -120,6 +122,34 @@ fn paths(base: &Path, pattern: &str) -> Report<Vec<PathBuf>> {
 }
 fn name(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+// Both writers use local time. Rust adds nine fractional digits and the CSV adds a PID.
+fn stamp(id: &str) -> Option<NaiveDateTime> {
+    let fmt = match id.len() {
+        15 => "%Y%m%d_%H%M%S",
+        25 => "%Y%m%d_%H%M%S_%f",
+        _ => return None,
+    };
+    NaiveDateTime::parse_from_str(id, fmt).ok()
+}
+
+fn before_after_stem(name: &str) -> Option<&str> {
+    name.strip_suffix("_before.png")
+        .or_else(|| name.strip_suffix("_after.png"))
+}
+fn saved_event(name: &str) -> Option<&str> {
+    let (tag, id) = before_after_stem(name)?.split_once('_')?;
+    (matches!(tag, "miss" | "dead" | "landed" | "unknown" | "stopped")
+        && id.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        && stamp(id).is_some())
+    .then_some(tag)
+}
+fn numbered_jump(stem: &str) -> bool {
+    stem.strip_prefix("jump_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+fn is_preview(name: &str) -> bool {
+    before_after_stem(name).is_some_and(|stem| stem.ends_with("_diag") || numbered_jump(stem))
 }
 fn median(v: &[f64]) -> f64 {
     let mut sorted = v.to_vec();
@@ -248,7 +278,7 @@ fn dispatch(cli: Cli) -> Report<bool> {
             aim::run(
                 &cfg,
                 &dir.unwrap_or_else(|| debug.clone()),
-                &roots,
+                roots.as_deref(),
                 max,
                 &out.unwrap_or_else(|| debug.join("aim/dataset.csv")),
             )?;
