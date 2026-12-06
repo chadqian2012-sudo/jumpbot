@@ -82,6 +82,21 @@ fn install(exe: &Path, target: &Path) -> Result<()> {
         .arg(format!("/DIR={}", target.display())))
 }
 
+fn uninstaller_present(target: &Path) -> io::Result<bool> {
+    // Windows can list a delete-pending name even when opening it returns access denied.
+    let entries = match fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        if entry?.file_name().eq_ignore_ascii_case("unins000.exe") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn uninstall(target: &Path, id: &str) -> Result<()> {
     run(Command::new(target.join("unins000.exe")).args([
         "/VERYSILENT",
@@ -91,9 +106,15 @@ fn uninstall(target: &Path, id: &str) -> Result<()> {
     // Inno's first phase exits before the second phase deletes the uninstaller.
     // Reinstalling during that interval could reuse a file still awaiting deletion.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while target.join("unins000.exe").try_exists()? {
+    while uninstaller_present(target)
+        .map_err(|e| format!("cannot list {}: {e}", target.display()))?
+    {
         if std::time::Instant::now() >= deadline {
-            return Err("Inno did not finish removing its uninstaller".into());
+            return Err(format!(
+                "Inno did not finish removing {}",
+                target.join("unins000.exe").display()
+            )
+            .into());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -399,6 +420,25 @@ fn run_cli(root: &Path, app: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waits_for_delete_pending_uninstaller() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("Unins000.EXE");
+        fs::write(dir.path().join("unins000.exe.bak"), [])?;
+        let held = fs::File::create_new(&file)?;
+        let deleting = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x04000000) // FILE_FLAG_DELETE_ON_CLOSE
+            .open(&file)?;
+        drop(deleting);
+        assert!(uninstaller_present(dir.path())?);
+        drop(held);
+        assert!(!uninstaller_present(dir.path())?);
+        Ok(())
+    }
+
     #[test]
     fn installer_preflight_refuses_local_registered_or_unreadable_accounts() {
         assert!(require_unused_ids(false, |_| Ok(false)).is_err());
