@@ -136,8 +136,12 @@ function RemovePreview {
     $exit = Invoke-Inno $unins @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=""$log""") '卸载'
     Check ($exit -eq 0) '卸载失败'
     $until = [DateTime]::UtcNow.AddSeconds(30)
-    while ((Test-Path -LiteralPath $unins) -and [DateTime]::UtcNow -lt $until) {Start-Sleep -Milliseconds 100}
-    foreach ($p in @($unins,$key,$desktopLink,(Join-Path $app 'jumpbot.exe'),(Join-Path $app 'jumpbot-desktop.exe'))) {
+    # A delete-pending file is still listed even when opening it reports access denied.
+    while ([IO.Directory]::GetFileSystemEntries($app, 'unins000.exe') -contains $unins) {
+        Check ([DateTime]::UtcNow -lt $until) "卸载程序未能及时移除：$unins"
+        Start-Sleep -Milliseconds 100
+    }
+    foreach ($p in @($key,$desktopLink,(Join-Path $app 'jumpbot.exe'),(Join-Path $app 'jumpbot-desktop.exe'))) {
         Check (!(Test-Path -LiteralPath $p)) "卸载残留 $p"
     }
     foreach ($file in Get-ChildItem -LiteralPath $app -Force -File -Recurse) {
