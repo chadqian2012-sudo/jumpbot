@@ -477,7 +477,7 @@ fn detect_silver_pillar(
                     }
                 }
                 if d_bg >= 10 || local_dark {
-                    mask[ly * rw + lx] = 255;
+                    mask[ly * rw + lx] = mn as u8;
                     fg_count += 1;
                 }
             }
@@ -489,7 +489,36 @@ fn detect_silver_pillar(
         return None;
     }
 
-    let ccl = two_pass_ccl(&mask, rw, rh);
+    let match_rings = |mask: &[u8], highlights_only| {
+        silver_ring_pair(frame, roi, face_x, sx, sy, min_area, mask, highlights_only)
+    };
+    match_rings(&mask, false).or_else(|| {
+        // A pale glow or a light grey groove can join both rings at the first level.
+        // Split the highlights only on an already selected face with bright support.
+        const HIGHLIGHT: u8 = 235;
+        let x = (face_x?.floor() as usize).checked_sub(rx0)?;
+        if x >= rw || !mask.chunks_exact(rw).any(|row| row[x] >= HIGHLIGHT) {
+            return None;
+        }
+        for value in &mut mask {
+            *value = u8::from(*value >= HIGHLIGHT);
+        }
+        match_rings(&mask, true)
+    })
+}
+
+fn silver_ring_pair(
+    frame: &Frame,
+    roi: [usize; 4],
+    face_x: Option<f64>,
+    sx: f64,
+    sy: f64,
+    min_area: usize,
+    mask: &[u8],
+    highlights_only: bool,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [rx0, ry0, rw, rh] = roi;
+    let ccl = two_pass_ccl(mask, rw, rh);
     let min_bw = (10.0 * sx).round().max(5.0) as usize;
     let min_bh = (5.0 * sy).round().max(3.0) as usize;
 
@@ -615,8 +644,14 @@ fn detect_silver_pillar(
                 continue;
             }
 
-            let cx = rx0 as f64 + 0.5 * (ocx_local + icx_local);
-            let cy = ry0 as f64 + 0.5 * (ocy_local + icy_local);
+            // The outer highlight may include the lit sidewall; the inner disc lies on the face.
+            let (center_x, center_y) = if highlights_only {
+                (icx_local, icy_local)
+            } else {
+                (0.5 * (ocx_local + icx_local), 0.5 * (ocy_local + icy_local))
+            };
+            let cx = rx0 as f64 + center_x;
+            let cy = ry0 as f64 + center_y;
             let top_y = (ry0 + oy) as f64;
             let top_width = obw as f64;
             let bbox = [
