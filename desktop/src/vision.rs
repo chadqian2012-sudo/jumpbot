@@ -1361,6 +1361,7 @@ fn find_dot_if(
         region_scratch,
         mask,
         &accept,
+        |_, _, _, _| {},
     ))
 }
 
@@ -1371,6 +1372,38 @@ struct DotCandidate {
     contrast_margin: f64,
     fill_rate: f64,
     aspect: f64,
+}
+
+// The ring is the two-pixel Chebyshev dilation of this component, clipped to its search ROI.
+fn visit_dot_ring(
+    frame: &Frame,
+    bounds: [i32; 4],
+    labels: &[i32],
+    id: usize,
+    [x, y, bw, bh]: [i32; 4],
+    mut visit: impl FnMut(i32, i32, [u8; 3]),
+) {
+    let [x0, y0, width, _] = bounds;
+    let w = width as usize;
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    for yy in (y - 2).max(0)..(y + bh + 2).min(bounds[3]) {
+        let label_row = &labels[yy as usize * w..][..w];
+        let ry0 = (yy - 2).max(0);
+        let ry1 = (yy + 2).min(bounds[3] - 1);
+        let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
+        for xx in (x - 2).max(0)..(x + bw + 2).min(bounds[2]) {
+            if label_row[xx as usize] == id as i32 {
+                continue;
+            }
+            let rx0 = (xx - 2).max(0) as usize;
+            let rx1 = (xx + 2).min(bounds[2] - 1) as usize;
+            if (ry0..=ry1).any(|ry| labels[ry as usize * w..][rx0..=rx1].contains(&(id as i32)))
+            {
+                let p = pixels[frame_row_start + xx as usize];
+                visit(xx + x0, yy + y0, p);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1459,44 +1492,29 @@ fn eval_bright_dot_candidates(
         let mut ring_v_sq = 0f64;
         let mut ring_count = 0usize;
 
-        for yy in (y - 2).max(0)..(y + bh + 2).min(bounds[3]) {
-            let label_row = &labels[yy as usize * w..][..w];
-            let ry0 = (yy - 2).max(0);
-            let ry1 = (yy + 2).min(bounds[3] - 1);
-            let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
-            let fy = f64::from(yy + y0);
-            for xx in (x - 2).max(0)..(x + bw + 2).min(bounds[2]) {
-                if label_row[xx as usize] == id as i32 {
-                    continue;
-                }
-                let rx0 = (xx - 2).max(0) as usize;
-                let rx1 = (xx + 2).min(bounds[2] - 1) as usize;
-                if (ry0..=ry1).any(|ry| labels[ry as usize * w..][rx0..=rx1].contains(&(id as i32)))
-                {
-                    let p = pixels[frame_row_start + xx as usize];
-                    let v = f64::from(p[0].max(p[1]).max(p[2]));
-                    ring_sum[0] += i64::from(p[0]);
-                    ring_sum[1] += i64::from(p[1]);
-                    ring_sum[2] += i64::from(p[2]);
-                    ring_v_sum += v;
-                    ring_v_sq += v * v;
-                    ring_count += 1;
-                    let fx = f64::from(xx + x0);
-                    if fx < dx - rx_q {
-                        q_left += 1;
-                    }
-                    if fx > dx + rx_q {
-                        q_right += 1;
-                    }
-                    if fy < dy - ry_q {
-                        q_top += 1;
-                    }
-                    if fy > dy + ry_q {
-                        q_bot += 1;
-                    }
-                }
+        visit_dot_ring(frame, bounds, labels, id, [x, y, bw, bh], |fx, fy, p| {
+            let v = f64::from(p[0].max(p[1]).max(p[2]));
+            ring_sum[0] += i64::from(p[0]);
+            ring_sum[1] += i64::from(p[1]);
+            ring_sum[2] += i64::from(p[2]);
+            ring_v_sum += v;
+            ring_v_sq += v * v;
+            ring_count += 1;
+            let fx = f64::from(fx);
+            if fx < dx - rx_q {
+                q_left += 1;
             }
-        }
+            if fx > dx + rx_q {
+                q_right += 1;
+            }
+            let fy = f64::from(fy);
+            if fy < dy - ry_q {
+                q_top += 1;
+            }
+            if fy > dy + ry_q {
+                q_bot += 1;
+            }
+        });
 
         if ring_count < 8 || q_left < 2 || q_right < 2 || q_top < 2 || q_bot < 2 {
             push_diag(false, 0.0, 0.0, Some("ring_quadrant"));
@@ -1534,6 +1552,7 @@ fn eval_bright_dot_candidates(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_dot_on_mask(
     frame: &Frame,
     query: DotQuery,
@@ -1542,6 +1561,7 @@ fn find_dot_on_mask(
     region_scratch: &mut RegionScratch,
     mask: &[u8],
     accept: &impl Fn(f64, f64) -> bool,
+    on_painted: impl FnOnce((f64, f64, i32), [i32; 4], usize, &[i32]),
 ) -> Option<(f64, f64, i32)> {
     let DotQuery {
         cx,
@@ -1680,10 +1700,13 @@ fn find_dot_on_mask(
             if nearest.is_some() {
                 return None;
             }
-            nearest = Some((dx, dy, area));
+            nearest = Some(((dx, dy, area), id));
         }
     }
-    nearest
+    let (dot, id) = nearest?;
+    let [x, y, bw, bh, _] = regions.stats[id];
+    on_painted(dot, [x, y, bw, bh], id, labels);
+    Some(dot)
 }
 
 /// R2 (B6): Multi-scale photometric bandwidth + elliptical kernel/ring soft-argmax subpixel refinement.
@@ -1912,25 +1935,36 @@ fn find_target_dot(
             region_scratch,
             &painted_mask,
             accept,
+            |dot, bbox, id, labels| {
+                // The ink decision is already final. Measure its ring for the report only.
+                let mut count = 0usize;
+                let mut sum_v = 0i64;
+                let mut sum = [0i64; 3];
+                visit_dot_ring(frame, bounds, labels, id, bbox, |_, _, p| {
+                    count += 1;
+                    sum_v += i64::from(p[0].max(p[1]).max(p[2]));
+                    for c in 0..3 {
+                        sum[c] += i64::from(p[c]);
+                    }
+                });
+                // Accepted ink lies strictly inside the search ROI, so the ring is nonempty.
+                let contrast = |sum: i64| 245.0 - sum as f64 / count as f64;
+                let [x, y, bw, bh] = bbox;
+                diags.push(DotCandidateDiagnostics {
+                    cx: dot.0,
+                    cy: dot.1,
+                    bbox: [x0 + x, y0 + y, bw, bh],
+                    area: dot.2,
+                    aspect: f64::from(bw) / f64::from(bh),
+                    fill_rate: f64::from(dot.2) / (f64::from(bw) * f64::from(bh)),
+                    outer_ring_dv: contrast(sum_v),
+                    outer_ring_min_dc: contrast(*sum.iter().max().unwrap()),
+                    midline_dy: dot.1 - ty_est,
+                    accepted: true,
+                    reject_reason: None,
+                });
+            },
         ) {
-            diags.push(DotCandidateDiagnostics {
-                cx: dot.0,
-                cy: dot.1,
-                bbox: [
-                    dot.0.round() as i32 - 4,
-                    dot.1.round() as i32 - 3,
-                    9,
-                    6,
-                ],
-                area: dot.2,
-                aspect: 1.5,
-                fill_rate: 0.785,
-                outer_ring_dv: 20.0,
-                outer_ring_min_dc: 20.0,
-                midline_dy: dot.1 - ty_est,
-                accepted: true,
-                reject_reason: None,
-            });
             return Some(dot);
         }
     }
@@ -3820,6 +3854,31 @@ mod tests {
             .last_target_diag()
             .and_then(|d| d.white_block)
             .is_some_and(|wb| !wb.is_white_block));
+    }
+
+    #[test]
+    fn painted_marker_report_matches_ink_on_a_brighter_face() -> Result<(), String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/skin-gold-cardboard-bonus.png");
+        let before = Frame::read(&path)?;
+        let mut vision = Vision::new(&Config::default(), "cpu")?;
+        let det = vision.detect(&before)?;
+        let report = vision.last_target_diag().unwrap();
+        let [marker] = report.dot_candidates.as_slice() else {
+            panic!("expected one painted marker");
+        };
+        assert!(marker.accepted);
+        assert_eq!(
+            det.target.unwrap().dot,
+            Some((marker.cx, marker.cy, marker.area))
+        );
+        assert_eq!((marker.bbox, marker.area), ([369, 509, 18, 10], 145));
+        assert_eq!(marker.aspect, 18.0 / 10.0);
+        assert_eq!(marker.fill_rate, 145.0 / 180.0);
+        // The two-pixel ring has 128 pixels. Red is the brightest channel throughout.
+        assert_eq!(marker.outer_ring_dv, 245.0 - 32051.0 / 128.0);
+        assert_eq!(marker.outer_ring_min_dc, marker.outer_ring_dv);
+        Ok(())
     }
 
     #[test]
