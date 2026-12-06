@@ -622,39 +622,23 @@ fn face_center_on_mask_ext(
     }
 
     let narrow = (0.30 * bw as f64).max(8.0);
-    let mut stack_corners = [0.0f64; 16];
-    let mut stack_len = 0usize;
-    let mut heap_corners = Vec::new();
     segments_bridged(band(0), gap, &mut seg_buf);
-    for &(l, r) in &seg_buf {
-        if (r - l + 1) as f64 <= narrow {
-            let mid = (l + r) as f64 * 0.5;
-            if heap_corners.is_empty() && stack_len < stack_corners.len() {
-                stack_corners[stack_len] = mid;
-                stack_len += 1;
-            } else {
-                if heap_corners.is_empty() {
-                    heap_corners.extend_from_slice(&stack_corners[..stack_len]);
-                }
-                heap_corners.push(mid);
-            }
-        }
-    }
     let first_row_width = seg_buf
         .iter()
         .map(|&(l, r)| (r - l + 1) as f64)
         .fold(0.0f64, f64::max);
-    let corners: &[f64] = if heap_corners.is_empty() {
-        &stack_corners[..stack_len]
-    } else {
-        &heap_corners
-    };
+    let corners = seg_buf
+        .iter()
+        .copied()
+        .filter(|&(l, r)| (r - l + 1) as f64 <= narrow);
+    let first = corners.clone().next().map(|(l, r)| (l + r) as f64 * 0.5);
 
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tolerance = (0.025 * bw as f64).max(3.0);
     let limit = (bh - 1).min((0.6 * bw as f64 * dx_per_dy) as usize + 4);
     let mut best_fit: Option<(f64, f64, f64)> = None;
-    for &corner in corners {
+    for (l, r) in corners {
+        let corner = (l + r) as f64 * 0.5;
         if corner <= 10.0 || corner >= w as f64 - 10.0 {
             if let Some(el) = fit_upper_half_ellipse(&row_spans, w, bw, bh, slope) {
                 return Some(FaceCenterResult {
@@ -677,8 +661,30 @@ fn face_center_on_mask_ext(
             return fallback(corner);
         }
         // The row range is inclusive and fits in the initialized mask.
-        let row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
-        let width = 2.0 * row as f64 * dx_per_dy;
+        let mut row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
+        let mut width = 2.0 * row as f64 * dx_per_dy;
+        // A finite top chord can stop the point fit before either lateral vertex.
+        // Accept its endpoints only when both edges trace continuously to the full observed width.
+        let projected_span = (r - l + 1) as f64 + width;
+        if row >= 0 && l < r && projected_span + 2.0 * tolerance < bw as f64 {
+            for (i, &(y, left, right)) in row_spans.iter().enumerate() {
+                let delta = y as f64 * dx_per_dy;
+                if y != i
+                    || y > limit
+                    || left <= 1
+                    || right + 2 >= w
+                    || (left as f64 - (l as f64 - delta)).abs() > tolerance
+                    || (right as f64 - (r as f64 + delta)).abs() > tolerance
+                {
+                    break;
+                }
+                if right - left + 1 == bw {
+                    row = y as isize;
+                    width = bw as f64;
+                    break;
+                }
+            }
+        }
         if row >= 0 && width >= 0.30 * bw as f64 && best_fit.is_none_or(|(_, _, best)| width > best)
         {
             best_fit = Some((corner, by as f64 + row as f64, width));
@@ -697,6 +703,7 @@ fn face_center_on_mask_ext(
 
     if let Some((cx_d, cy_d_abs, tw_d)) = best_fit {
         let cy_d_rel = cy_d_abs - by as f64;
+        let span_offset = tw_d - 2.0 * cy_d_rel * dx_per_dy;
         if let Some((cx_e, cy_e_rel, tw_e, rms_e)) = ellipse_fit {
             // Compare chord-width RMS of diamond vs ellipse on the active upper arc.
             let mut d_err = 0.0;
@@ -708,7 +715,7 @@ fn face_center_on_mask_ext(
                 }
                 if l > 1 && r + 2 < w {
                     let hw = (r - l + 1) as f64 * 0.5;
-                    let pred = yf * dx_per_dy;
+                    let pred = yf * dx_per_dy + 0.5 * span_offset;
                     d_err += (hw - pred).powi(2);
                     d_cnt += 1;
                 }
@@ -739,7 +746,7 @@ fn face_center_on_mask_ext(
                 continue;
             }
             let yf = y as f64;
-            let w_exp = 2.0 * yf.min(2.0 * cy_d_rel - yf).max(0.0) * dx_per_dy;
+            let w_exp = (2.0 * yf.min(2.0 * cy_d_rel - yf) * dx_per_dy + span_offset).max(0.0);
             if w_exp >= 4.0 && (((r - l + 1) as f64) - w_exp).abs() <= chord_tol {
                 refit_mids.push((l + r) as f64 * 0.5);
             }
@@ -778,7 +785,7 @@ fn face_center_on_mask_ext(
         });
     }
 
-    let Some(&first) = corners.first() else {
+    let Some(first) = first else {
         let (sum, n) = seg_buf.iter().fold((0.0, 0), |(sum, n), &(l, r)| {
             let count = r - l + 1;
             (sum + (l + r) as f64 * 0.5 * count as f64, n + count)
@@ -3980,6 +3987,30 @@ mod tests {
         let tgt = det.target.unwrap();
         assert!(tgt.dot.is_some());
         assert!((tgt.x - 364.3).abs() <= 1.5 && (tgt.y - 521.4).abs() <= 1.5);
+    }
+
+    #[test]
+    fn finite_top_chord_requires_both_edges_to_reach_full_width() {
+        let (w, h, bw) = (128, 32, 107);
+        for notch in [0, 8] {
+            let mut mask = vec![0u8; w * h];
+            for y in 0..h {
+                // A seven-pixel top widens by just over two pixels per side per row.
+                let half = 3 + 25 * y.min(24) / 12;
+                let left = 64 - half + if y == 18 { notch } else { 0 };
+                mask[y * w + left..=y * w + 64 + half].fill(1);
+            }
+            let face = face_center_on_mask_ext(&mask, w, 0, bw, h, 0.5, None).unwrap();
+            if notch == 0 {
+                assert_eq!(
+                    (face.model, face.x, face.y, face.top_width),
+                    ("diamond", 64.0, 24.0, bw as f64)
+                );
+            } else {
+                // The right edge and widest row still match, but the left edge breaks early.
+                assert!(face.y < 24.0 && face.top_width < bw as f64);
+            }
+        }
     }
 
     #[test]
