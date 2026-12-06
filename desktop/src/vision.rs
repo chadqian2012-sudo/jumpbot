@@ -2037,7 +2037,7 @@ enum TargetSelection {
         block: Block,
         strict: bool,
     },
-    Missing,
+    Missing { detached: Option<[Option<[i32; 4]>; 2]> },
     Ambiguous,
 }
 
@@ -2072,7 +2072,7 @@ fn find_target(
     } else {
         piece.y
     };
-    let mut saw_origin_ring = false;
+    let mut origin = None;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
         let [mut bx, mut by, mut bw, mut bh, mut area] = stats;
@@ -2204,7 +2204,7 @@ fn find_target(
                     .take_while(|&row| block_mask[row * parts.width + fx] != 0)
                     .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)
             {
-                saw_origin_ring = true;
+                origin = Some([bx, by, bw, bh]);
                 continue;
             }
         }
@@ -2240,8 +2240,6 @@ fn find_target(
             bottle_shadow,
         });
     }
-    drop(parts);
-
     let min_dist = cfg.f("min_jump_dist_ratio") * w;
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
@@ -2276,11 +2274,10 @@ fn find_target(
             choose(2, lower, ratio)
         });
     let Some(selected) = selected else {
-        return Ok(if saw_origin_ring {
-            TargetSelection::Ambiguous
-        } else {
-            TargetSelection::Missing
-        });
+        let detached = origin.map(|bbox| crate::special_blocks::detached_regions(
+            frame, row_bg, piece, bbox, &parts.stats[1..], cfg,
+        ));
+        return Ok(TargetSelection::Missing { detached });
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
@@ -3057,17 +3054,17 @@ impl Vision {
                     d.ambiguous_target = true;
                     d.target = None;
                 }
-                TargetSelection::Missing => {
-                    d.ambiguous_target = false;
-                    if let Some(spec) = crate::special_blocks::recover_special_target(
-                        frame,
-                        row_bg,
-                        &d.block_mask,
-                        p,
-                        None,
-                        search_roi,
-                        &self.cfg,
-                    ) {
+                TargetSelection::Missing { detached } => {
+                    let regions = detached.unwrap_or([Some(search_roi), None]);
+                    let special = regions.into_iter().flatten().filter_map(|roi| {
+                        let hit = crate::special_blocks::recover_special_target(
+                            frame, row_bg, &d.block_mask, p, None, roi, &self.cfg,
+                        )?;
+                        let [x, y, w, h] = hit.block.bbox;
+                        (detached.is_none() || (x >= roi[0] && y >= roi[1]
+                            && x + w <= roi[0] + roi[2] && y + h <= roi[1] + roi[3])).then_some(hit)
+                    }).min_by(|a, b| b.confidence.total_cmp(&a.confidence));
+                    if let Some(spec) = special {
                         self.last_target_bonus = spec.bonus;
                         diag.special_kind = Some(spec.kind);
                         diag.bonus = spec.bonus;
@@ -3077,6 +3074,7 @@ impl Vision {
                     } else {
                         d.target = None;
                     }
+                    d.ambiguous_target = detached.is_some() && d.target.is_none();
                 }
                 TargetSelection::Found {
                     block: mut chosen,
@@ -3091,7 +3089,7 @@ impl Vision {
                         || (chosen.bbox[2] as f64)
                             < self.cfg.f("block_min_width_ratio") * frame.width as f64;
                     let mut recovered = false;
-                    if fragmented {
+                    if fragmented && chosen.dot.is_none() {
                         if let Some(spec) = crate::special_blocks::recover_special_target(
                             frame,
                             row_bg,
@@ -3104,7 +3102,7 @@ impl Vision {
                             let [cx, cy, cw, ch] = chosen.bbox;
                             let [sx, sy, sw, sh] = spec.block.bbox;
                             let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
-                            if overlaps && chosen.dot.is_none() {
+                            if overlaps {
                                 self.last_target_bonus = spec.bonus;
                                 diag.special_kind = Some(spec.kind);
                                 diag.bonus = spec.bonus;
@@ -4309,9 +4307,38 @@ mod tests {
             let background = [row[0], row[1], row[2]];
             row[315 * 3..].as_chunks_mut::<3>().0.fill(background);
         }
-        vision.reset_prior();
-        let alone = vision.detect(&frame).unwrap();
-        assert!(alone.piece.is_some() && alone.target.is_none() && alone.ambiguous_target);
+        let small_capture = |source: &Frame| {
+            let mut small = Config::default();
+            small.0["window_ref_width"] = 360.into();
+            small.0["window_ref_height"] = 684.into();
+            source.resized_for_recognition(&small).unwrap().0.unwrap()
+                .for_recognition(&Config::default()).unwrap()
+        };
+        for input in [&frame, &small_capture(&frame)] {
+            vision.reset_prior();
+            let alone = vision.detect(input).unwrap();
+            assert!(alone.piece.is_some() && alone.target.is_none() && alone.ambiguous_target,
+                "empty ring: {:?}, ambiguous={}", alone.target, alone.ambiguous_target);
+        }
+
+        // Three disconnected awning stripes are too small for the ordinary block pass.
+        for y in 495..513 {
+            for (x, color) in [(354, [35, 35, 235]), (366, [35, 225, 245]), (378, [35, 35, 235])] {
+                frame.bgr[(y * frame.width + x) * 3..][..8 * 3]
+                    .as_chunks_mut::<3>().0.fill(color);
+            }
+        }
+        for input in [&frame, &small_capture(&frame)] {
+            vision.reset_prior();
+            let with_store = vision.detect(input).unwrap();
+            assert!(!with_store.ambiguous_target);
+            let store = with_store.target.unwrap();
+            assert!(points_close((store.x, store.y), (370.0, 504.0), 2.0));
+            assert_eq!(
+                vision.last_target_bonus(),
+                Some(crate::special_blocks::BonusBlock::ConvenienceStore)
+            );
+        }
     }
 
     #[test]
