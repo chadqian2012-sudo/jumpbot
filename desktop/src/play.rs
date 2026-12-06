@@ -12,9 +12,7 @@ use crate::{
     options::Options,
     platform::{CaptureMode, Overlay, PressOutcome, Window},
     records::{same_game_score, Records},
-    residual_mlp::{
-        build_features, CleanResidualSample, CleanTruthSource, ResidualAgent, ResidualFeatureInput,
-    },
+    residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput},
     runtime::{annotated, JumpTiming},
     screen::{CaptureRows, Screen, ScreenState},
     vision::{
@@ -320,6 +318,16 @@ impl Game<'_> {
         };
         Ok(LandingReadout::board(score, previous))
     }
+    fn reread_landing(
+        &mut self,
+        w: &Window,
+        frame: &mut Frame,
+        previous: Option<i32>,
+    ) -> Option<LandingReadout> {
+        let rows = self.recognition_frame_into(w, frame).ok()??;
+        self.landing_readout(frame, rows.outline_cleaned(), previous, None)
+            .ok()
+    }
     fn settle(
         &mut self,
         w: &Window,
@@ -346,24 +354,10 @@ impl Game<'_> {
                 .min(until.saturating_duration_since(start));
         }
         let mut last_score = None;
-        let mut frame = std::mem::replace(
-            &mut self.settle_scratch,
-            Frame {
-                width: 0,
-                height: 0,
-                bgr: Vec::new(),
-            },
-        );
-        let mut has_frame = false;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
             if self.ctl.state().stopped {
                 outcome.result = "stopped";
-                if has_frame {
-                    outcome.frame = Some(frame);
-                } else {
-                    self.recycle_frame(frame);
-                }
                 return Ok(Some(outcome));
             }
             if self.ctl.generation() != g {
@@ -371,25 +365,23 @@ impl Game<'_> {
                     self.report("pausing", json!({}))
                 }
                 if reference_deadline.is_some() || retry || !w.is_foreground() {
-                    if has_frame {
-                        outcome.frame = Some(frame);
-                    } else {
-                        self.recycle_frame(frame);
-                    }
                     return Ok(Some(outcome));
                 }
             }
+            let mut frame = outcome
+                .frame
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut self.settle_scratch));
+            outcome.detect = None;
             let rows = match self.recognition_frame_into(w, &mut frame) {
-                Ok(Some(rows)) => {
-                    has_frame = true;
-                    rows
-                }
+                Ok(Some(rows)) => rows,
                 Ok(None) => {
                     self.recycle_frame(frame);
                     return Ok(None);
                 }
                 Err(reason) => {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
+                    self.recycle_frame(frame);
                     outcome.error = Some(reason);
                     has_prev = false;
                     anchor = None;
@@ -403,6 +395,7 @@ impl Game<'_> {
                 }
             };
             outcome.error = None;
+            let frame = outcome.frame.insert(frame);
             frame.motion_sample_into(self.c, &mut curr_sample)?;
             let mean_diff = |a: &[u8], b: &[u8]| {
                 a.iter()
@@ -420,15 +413,14 @@ impl Game<'_> {
             };
             std::mem::swap(&mut prev_sample, &mut curr_sample);
             has_prev = true;
-            outcome.detect = None;
             if departed && diff < self.c.f("settle_diff_threshold") {
                 let d = self
                     .vision
-                    .detect_piece_only_with_outline_cleaned(&frame, rows.outline_cleaned())?;
+                    .detect_piece_only_with_outline_cleaned(frame, rows.outline_cleaned())?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
                 let tol = self.c.f("settle_anchor_tol_px");
                 let close = p.zip(anchor).is_some_and(|(a, b)| points_close(a, b, tol));
-                stable = if close && landing::foot(&frame, &d) {
+                stable = if close && landing::foot(frame, &d) {
                     stable + 1
                 } else {
                     0
@@ -443,7 +435,7 @@ impl Game<'_> {
             if supported || retry {
                 let t = Instant::now();
                 let reading = self.landing_readout(
-                    &frame,
+                    frame,
                     rows.outline_cleaned(),
                     scores.last_known_score,
                     outcome.detect.as_mut(),
@@ -467,18 +459,9 @@ impl Game<'_> {
                     .min(deadline.saturating_sub(start.elapsed())),
             );
         }
-        if has_frame {
-            outcome.frame = Some(frame);
-        } else {
-            self.recycle_frame(frame);
-        }
         let t = Instant::now();
         if outcome.result == "landed" && previous.is_some() {
-            let mut reread = Frame {
-                width: 0,
-                height: 0,
-                bgr: Vec::new(),
-            };
+            let mut reread = Frame::default();
             for delay in [self.c.f("score_reread_first_ms"), 250., 250.] {
                 if outcome.score.is_some() && outcome.score != previous {
                     break;
@@ -491,17 +474,9 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                let rows = match self.recognition_frame_into(w, &mut reread) {
-                    Ok(Some(rows)) => rows,
-                    _ => break,
-                };
-                match self.landing_readout(
-                    &reread,
-                    rows.outline_cleaned(),
-                    scores.last_known_score,
-                    None,
-                )? {
-                    LandingReadout::Dead => {
+                match self.reread_landing(w, &mut reread, scores.last_known_score) {
+                    None => break,
+                    Some(LandingReadout::Dead) => {
                         outcome.result = "dead";
                         outcome.settled = false;
                         outcome.score = None;
@@ -511,7 +486,7 @@ impl Game<'_> {
                         outcome.detect = None;
                         break;
                     }
-                    LandingReadout::Board(Some(n)) => outcome.score = Some(n),
+                    Some(LandingReadout::Board(Some(n))) => outcome.score = Some(n),
                     _ => {}
                 }
             }
@@ -920,7 +895,7 @@ fn evaluate_confirm_gate(
 
 enum DwellPoll {
     Score(Option<i32>),
-    Dead(Option<Frame>),
+    Dead(Frame),
     Stop,
 }
 
@@ -934,13 +909,13 @@ fn run_bonus_dwell(
     pre_score: Option<i32>,
     max_dwell: Duration,
     poll_interval: Duration,
-    mut poll_fn: impl FnMut(Duration) -> Result<DwellPoll>,
-) -> Result<(Option<i32>, Option<Frame>)> {
+    mut poll_fn: impl FnMut(Duration) -> DwellPoll,
+) -> (Option<i32>, Option<Frame>) {
     let Some(bonus_pts) = expected_bonus.filter(|&b| b > 0) else {
-        return Ok((None, None));
+        return (None, None);
     };
     if *landed_result != "landed" {
-        return Ok((None, None));
+        return (None, None);
     }
     let mut intermediate_base_score = None;
     if let (Some(p), Some(s)) = (pre_score, *landed_score) {
@@ -948,7 +923,7 @@ fn run_bonus_dwell(
         if d0 == 1 || d0 == next_center || (d0 > 0 && d0 < bonus_pts) {
             intermediate_base_score = Some(s);
         } else if d0 > bonus_pts && d0 != next_center {
-            return Ok((None, None));
+            return (None, None);
         }
     }
     let mut elapsed = Duration::ZERO;
@@ -958,15 +933,18 @@ fn run_bonus_dwell(
             break;
         }
         elapsed += step;
-        match poll_fn(step)? {
+        match poll_fn(step) {
             DwellPoll::Stop => break,
             DwellPoll::Dead(dead_frame) => {
                 *landed_result = "dead";
                 *landed_settled = false;
                 *landed_score = None;
-                return Ok((None, dead_frame));
+                return (None, Some(dead_frame));
             }
-            DwellPoll::Score(Some(n)) => {
+            DwellPoll::Score(reading) => {
+                let Some(n) = same_game_score(*landed_score, reading) else {
+                    continue;
+                };
                 *landed_score = Some(n);
                 if let Some(mid) = intermediate_base_score {
                     if n - mid >= bonus_pts {
@@ -981,10 +959,9 @@ fn run_bonus_dwell(
                     }
                 }
             }
-            DwellPoll::Score(None) => {}
         }
     }
-    Ok((intermediate_base_score, None))
+    (intermediate_base_score, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,11 +1129,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
     let limit = cfg.0["max_jumps"].as_u64().unwrap();
-    let mut f = Frame {
-        width: 0,
-        height: 0,
-        bgr: Vec::new(),
-    };
+    let mut f = Frame::default();
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
@@ -1552,13 +1525,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if d.piece.is_none() && cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
             }
-            let Some((hold, used)) = blind
-                .as_mut()
-                .filter(|(_, n)| *n < cfg.i("blind_jump_limit"))
-            else {
+            let Some((hold, _)) = blind.filter(|(_, n)| *n < cfg.i("blind_jump_limit")) else {
                 return Err("识别重试次数已用尽".into());
             };
-            *used += 1;
             attempts = 0;
             (
                 None,
@@ -1640,6 +1609,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     }
                 }
             }
+            if let Some(frame) = landing.frame.take() {
+                game.recycle_frame(frame);
+            }
             observation = game.settle(&w, g, &records, &f, reference_deadline);
         }
         let changed = matches!(observation, Ok(None));
@@ -1652,6 +1624,73 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         let landing_ms = (land_start.elapsed().as_secs_f64() * 1000. - landed.score_ms).max(0.);
         let t = pair.map(|(_, t)| t);
+        let closed_loop = if landed.result == "landed" {
+            d.piece
+                .as_ref()
+                .zip(t)
+                .zip(landed.frame.as_ref())
+                .zip(landed.detect.as_ref())
+                .and_then(|(((p0, t0), after), d1)| {
+                    let p1 = d1.piece.as_ref()?;
+                    Some(measure_closed_loop(
+                        &f,
+                        after,
+                        p0,
+                        t0,
+                        p1,
+                        d1,
+                        game.vision.masks.background_row_bgr(),
+                        cfg,
+                    ))
+                })
+        } else {
+            None
+        };
+        // R7 (G2): Conditional bonus-block dwell (2.8 s max, 150 ms polls, 0 ms extra on normal blocks).
+        let pre_score = records.last_known_score;
+        let expected_bonus = before_bonus.map(|b| b.points());
+        let next_center = records
+            .streak
+            .saturating_add(1)
+            .saturating_mul(2)
+            .min(cfg.i("score_bonus_cap") as i32);
+        let mut dwell_reread = Frame::default();
+        let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
+            expected_bonus,
+            next_center,
+            &mut landed.result,
+            &mut landed.settled,
+            &mut landed.score,
+            pre_score,
+            Duration::from_millis(2800),
+            ms(150.),
+            |step| {
+                if game.ctl.guard(g, true).is_err() {
+                    return DwellPoll::Stop;
+                }
+                game.ctl.sleep(g, step);
+                if game.ctl.guard(g, true).is_err() {
+                    return DwellPoll::Stop;
+                }
+                match game.reread_landing(&w, &mut dwell_reread, pre_score) {
+                    Some(LandingReadout::Dead) => {
+                        DwellPoll::Dead(std::mem::take(&mut dwell_reread))
+                    }
+                    Some(LandingReadout::Board(score)) => DwellPoll::Score(score),
+                    Some(LandingReadout::Unclear) => DwellPoll::Score(None),
+                    None => DwellPoll::Stop,
+                }
+            },
+        );
+        let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
+            if let Some(old) = landed.frame.replace(dead_frame) {
+                game.recycle_frame(old);
+            }
+            landed.detect = None;
+            None
+        } else {
+            closed_loop
+        };
         let err = if landed.result == "landed" {
             landed
                 .frame
@@ -1687,114 +1726,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             None
         };
-        let closed_loop = if landed.result == "landed" {
-            d.piece
-                .as_ref()
-                .zip(t)
-                .zip(landed.frame.as_ref())
-                .zip(landed.detect.as_ref())
-                .and_then(|(((p0, t0), after), d1)| {
-                    let p1 = d1.piece.as_ref()?;
-                    Some(measure_closed_loop(
-                        &f,
-                        after,
-                        p0,
-                        t0,
-                        p1,
-                        d1,
-                        game.vision.masks.background_row_bgr(),
-                        cfg,
-                    ))
-                })
-        } else {
-            None
-        };
-        if let (Some(cl), Some((dir, features))) = (&closed_loop, jump_meta) {
-            if cl.reg_trusted && !o.calibrate && !o.bias_sweep {
-                let prev_params = *calibrator.params(dir);
-                calibrator.admit_closed_loop(dir, cl, actual_hold_ms);
-                let cur_params = calibrator.params(dir);
-                if cur_params.promoted
-                    && (!prev_params.promoted
-                        || (cur_params.k - prev_params.k).abs() > 1e-12
-                        || (cur_params.b - prev_params.b).abs() > 1e-12)
-                {
-                    residual_agent = ResidualAgent::default();
-                }
-                let phys_at_actual = calibrator.predict(dir, cl.d_actual);
-                let source = if cl.method == "dot_truth" {
-                    CleanTruthSource::WhiteDotTruth
-                } else {
-                    CleanTruthSource::ClosedLoopE1
-                };
-                if let Some(sample) =
-                    CleanResidualSample::from_truth(features, actual_hold_ms, phys_at_actual, source)
-                {
-                    residual_agent.push_and_evaluate(sample);
-                }
+        if !o.calibrate && !o.bias_sweep {
+            if let (Some(cl), Some((dir, features))) = (&closed_loop, jump_meta) {
+                residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, features);
             }
-        }
-        // R7 (G2): Conditional bonus-block dwell (2.8 s max, 150 ms polls, 0 ms extra on normal blocks).
-        let pre_score = records.last_known_score;
-        let expected_bonus = before_bonus.map(|b| b.points());
-        let next_center = records
-            .streak
-            .saturating_add(1)
-            .saturating_mul(2)
-            .min(cfg.i("score_bonus_cap") as i32);
-        let mut dwell_reread = Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
-        let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
-            expected_bonus,
-            next_center,
-            &mut landed.result,
-            &mut landed.settled,
-            &mut landed.score,
-            pre_score,
-            Duration::from_millis(2800),
-            ms(150.),
-            |step| {
-                if game.ctl.guard(g, true).is_err() {
-                    return Ok(DwellPoll::Stop);
-                }
-                game.ctl.sleep(g, step);
-                if game.ctl.guard(g, true).is_err() || !w.still_current()? {
-                    return Ok(DwellPoll::Stop);
-                }
-                let rows = match game.recognition_frame_into(&w, &mut dwell_reread) {
-                    Ok(Some(rows)) => rows,
-                    _ => return Ok(DwellPoll::Stop),
-                };
-                match game.landing_readout(
-                    &dwell_reread,
-                    rows.outline_cleaned(),
-                    pre_score,
-                    None,
-                )? {
-                    LandingReadout::Dead => {
-                        let dead_frame = std::mem::replace(
-                            &mut dwell_reread,
-                            Frame {
-                                width: 0,
-                                height: 0,
-                                bgr: Vec::new(),
-                            },
-                        );
-                        Ok(DwellPoll::Dead(Some(dead_frame)))
-                    }
-                    LandingReadout::Board(score) => Ok(DwellPoll::Score(score)),
-                    LandingReadout::Unclear => Ok(DwellPoll::Score(None)),
-                }
-            },
-        )?;
-        if let Some(dead_frame) = dead_dwell_frame {
-            if let Some(old) = landed.frame.replace(dead_frame) {
-                game.recycle_frame(old);
-            }
-            landed.detect = None;
         }
         if o.save_debug {
             game.debug(
@@ -1804,7 +1739,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         blind = match (landed.result, dist) {
             ("landed", Some(_)) => Some((hold, 0)),
-            ("landed", None) => blind,
+            ("landed", None) => blind.map(|(hold, used)| (hold, used + 1)),
             _ => None,
         };
         if landed.result == "landed" {
@@ -2048,26 +1983,10 @@ pub(crate) fn run(
         screen,
         vision,
         capturer: Default::default(),
-        raw_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
-        clean_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
-        settle_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
-        confirm_frame_scratch: Frame {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        },
+        raw_scratch: Frame::default(),
+        clean_scratch: Frame::default(),
+        settle_scratch: Frame::default(),
+        confirm_frame_scratch: Frame::default(),
         mode,
         frame_period: refresh_period(),
         round_start: None,
@@ -2593,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn g2_conditional_bonus_dwell_exits_early_and_skips_ordinary_blocks() -> Result<()> {
+    fn g2_conditional_bonus_dwell_exits_early_and_skips_ordinary_blocks() {
         // 1. Ordinary block (expected_bonus == None): 0 polls, 0 extra wait.
         let mut res = "landed";
         let mut settled = true;
@@ -2610,9 +2529,9 @@ mod tests {
             ms(150.),
             |_| {
                 polls += 1;
-                Ok(DwellPoll::Score(Some(22)))
+                DwellPoll::Score(Some(22))
             },
-        )?;
+        );
         assert_eq!((mid, polls, res), (None, 0, "landed"));
         assert!(dead_f.is_none());
 
@@ -2631,12 +2550,12 @@ mod tests {
             |_| {
                 bonus_polls += 1;
                 match bonus_polls {
-                    1 | 2 => Ok(DwellPoll::Score(Some(22))),
-                    3 => Ok(DwellPoll::Score(Some(37))),
+                    1 | 2 => DwellPoll::Score(Some(22)),
+                    3 => DwellPoll::Score(Some(37)),
                     _ => unreachable!("should exit early as soon as bonus posts"),
                 }
             },
-        )?;
+        );
         assert_eq!((mid_b, bonus_score, bonus_polls), (Some(22), Some(37), 3));
         assert!(dead_b.is_none());
 
@@ -2654,13 +2573,13 @@ mod tests {
             Duration::from_millis(2800),
             ms(150.),
             |_| {
-                Ok(DwellPoll::Dead(Some(Frame {
+                DwellPoll::Dead(Frame {
                     width: 4,
                     height: 4,
                     bgr: vec![0; 48],
-                })))
+                })
             },
-        )?;
+        );
         assert_eq!(dead_res, "dead");
         assert!(!dead_settled);
         assert_eq!(dead_score, None);
@@ -2684,12 +2603,12 @@ mod tests {
             |_| {
                 wx_polls_i += 1;
                 match wx_polls_i {
-                    1 => Ok(DwellPoll::Score(Some(106))),
-                    2 => Ok(DwellPoll::Score(Some(111))),
+                    1 => DwellPoll::Score(Some(106)),
+                    2 => DwellPoll::Score(Some(111)),
                     _ => unreachable!("should exit early once +5 posts on top of +6"),
                 }
             },
-        )?;
+        );
         assert_eq!((wx_mid_i, wx_score_i, wx_polls_i), (Some(106), Some(111), 2));
 
         // (ii) landed_score = Some(100) at entry -> poll 1 Some(106) -> poll 2 Some(111).
@@ -2707,15 +2626,15 @@ mod tests {
             |_| {
                 wx_polls_ii += 1;
                 match wx_polls_ii {
-                    1 => Ok(DwellPoll::Score(Some(106))),
-                    2 => Ok(DwellPoll::Score(Some(111))),
+                    1 => DwellPoll::Score(Some(106)),
+                    2 => DwellPoll::Score(Some(111)),
                     _ => unreachable!("should exit early once +5 posts after intermediate +6"),
                 }
             },
-        )?;
+        );
         assert_eq!((wx_mid_ii, wx_score_ii, wx_polls_ii), (Some(106), Some(111), 2));
 
-        // (iii) landed_score = Some(106) with bonus timeout stays Some(106).
+        // A late read of the takeoff score must not erase the base award during a bonus timeout.
         let mut wx_score_iii = Some(106);
         let mut wx_polls_iii = 0usize;
         let (wx_mid_iii, _) = run_bonus_dwell(
@@ -2729,11 +2648,10 @@ mod tests {
             ms(150.),
             |_| {
                 wx_polls_iii += 1;
-                Ok(DwellPoll::Score(Some(106)))
+                DwellPoll::Score(Some(100))
             },
-        )?;
+        );
         assert_eq!((wx_mid_iii, wx_score_iii, wx_polls_iii), (Some(106), Some(106), 3));
-        Ok(())
     }
 
     #[test]

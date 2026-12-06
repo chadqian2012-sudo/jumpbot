@@ -6,10 +6,7 @@ use crate::{
     masks::Masks,
     options::Options,
     records::Records,
-    residual_mlp::{
-        build_features, CleanResidualSample, CleanTruthSource, ResidualAgent, ResidualFeatureInput,
-        TinyResidualMlp,
-    },
+    residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput, TinyResidualMlp},
     screen::Screen,
     vision::{
         axis_components, classify_white_block, ripple_ring_score, Block, Detection, Vision,
@@ -65,9 +62,6 @@ pub fn run() -> Result<()> {
             &root.join("templates"),
         );
     }
-    let screen = Screen::new(&root.join("templates"), &cfg)?;
-    let mut vision = Vision::new(&cfg, cfg.s("masks_backend"))?;
-    screen.set_shared_pool(vision.shared_pool());
     if o.bench_sim {
         let report = run_offline_sim_benchmark(&cfg, cfg.s("masks_backend"))?;
         println!(
@@ -76,6 +70,9 @@ pub fn run() -> Result<()> {
         );
         return Ok(());
     }
+    let screen = Screen::new(&root.join("templates"), &cfg)?;
+    let mut vision = Vision::new(&cfg, cfg.s("masks_backend"))?;
+    screen.set_shared_pool(vision.shared_pool());
     if o.selftest {
         return selftest(&cfg, &mut vision);
     }
@@ -254,14 +251,16 @@ impl<'a> JumpTiming<'a> {
     }
 
     pub(crate) fn detection(&self, d: &Detection, explicit_ms: Option<f64>) -> Value {
-        let dist = distance_px(d, self.cfg);
-        let hold = dist
+        let distances = d.aim().map(|aim| {
+            effective_jump_distance(aim.piece, aim.target, self.cfg.f("axis_slope"))
+        });
+        let hold = distances
             .zip(d.target.as_ref())
-            .map(|(distance, target)| match explicit_ms {
+            .map(|((effective, _, _), target)| match explicit_ms {
                 Some(ms) => self.clamp_ms(ms),
-                None => self.distance_and_hold(target, distance, 0.).1,
+                None => self.distance_and_hold(target, effective, 0.).1,
             });
-        json!({"piece":d.piece,"target":d.target,"dist_px":dist,"hold_ms":hold})
+        json!({"piece":d.piece,"target":d.target,"dist_px":distances.map(|(_, along, _)| along),"hold_ms":hold})
     }
 }
 
@@ -350,6 +349,7 @@ pub struct SimBenchReport {
     pub calibrator_left_promoted: bool,
     pub calibrator_right_promoted: bool,
     pub mlp_promoted: bool,
+    pub mlp_holdout_evaluations: usize,
     pub mlp_infer_us_mean: f64,
 }
 
@@ -802,6 +802,7 @@ fn build_sim_frame(
     pawn_tpl: &Frame,
     px: f64,
     py_contact: f64,
+    stand_center: (f64, f64),
     contact_offset_px: f64,
     stand_shape: SimShape,
     target_opt: Option<(f64, f64, SimShape)>,
@@ -818,8 +819,9 @@ fn build_sim_frame(
         frame.bgr.extend_from_slice(&bg);
     }
     sim_draw_bg_textures(&mut frame, bg, bg_shift);
-    let stand_cy = py_contact;
-    sim_draw_target_shape(&mut frame, px, stand_cy, slope, bg, stand_shape);
+    sim_draw_target_shape(
+        &mut frame, stand_center.0, stand_center.1, slope, bg, stand_shape,
+    );
     if let Some((tx, ty, t_shape)) = target_opt {
         sim_draw_target_shape(&mut frame, tx, ty, slope, bg, t_shape);
     }
@@ -870,6 +872,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     let min_ms = cfg.f("press_duration_min_ms");
     let max_ms = cfg.f("press_duration_max_ms");
     let tol_px = cfg.f("center_hit_tolerance_px");
+    let score_cap = cfg.i("score_bonus_cap") as i32;
     let contact_offset_px = cfg.f("piece_anchor_dy_ratio").abs() * 1050.0;
 
     let pawn_path = find_repo_file("templates/piece.png")
@@ -886,6 +889,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
 
     let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"));
     let mut residual_agent = ResidualAgent::default();
+    let mut mlp_holdout_evaluations = 0;
 
     struct CatAcc {
         jumps: usize,
@@ -1057,6 +1061,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 &pawn_tpl,
                 c1_x + along_err * u_hat.0,
                 c1_y + along_err * u_hat.1,
+                (c1_x, c1_y),
                 contact_offset_px,
                 SimShape::Diamond {
                     bw: f64::from(t0.bbox[2]).max(80.0),
@@ -1074,34 +1079,16 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             if let Some(p1) = &d1.piece {
                 let cl_bg = vision.masks.background_row_bgr();
                 let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cl_bg, cfg);
-                if cl.reg_trusted {
-                    let prev_params = *calibrator.params(dir);
-                    calibrator.admit_closed_loop(dir, &cl, actual_hold);
-                    let cur_params = calibrator.params(dir);
-                    if cur_params.promoted
-                        && (!prev_params.promoted
-                            || (cur_params.k - prev_params.k).abs() > 1e-12
-                            || (cur_params.b - prev_params.b).abs() > 1e-12)
-                    {
-                        residual_agent = ResidualAgent::default();
-                    }
-                    let phys_actual = calibrator.predict(dir, cl.d_actual);
-                    let src = if cl.method == "dot_truth" {
-                        CleanTruthSource::WhiteDotTruth
-                    } else {
-                        CleanTruthSource::ClosedLoopE1
-                    };
-                    if let Some(s) =
-                        CleanResidualSample::from_truth(feat, actual_hold, phys_actual, src)
-                    {
-                        residual_agent.push_and_evaluate(s);
-                    }
+                if landed_ok {
+                    let outcome =
+                        residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat);
+                    mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
                 }
             }
 
             if landed_ok {
                 let step = if hit_ok {
-                    (records.streak + 1).saturating_mul(2).min(32)
+                    (records.streak + 1).saturating_mul(2).min(score_cap)
                 } else {
                     1
                 };
@@ -1111,7 +1098,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 if landed_ok { "landed" } else { "dead" },
                 landed_ok.then_some(score_sim),
                 None,
-                32,
+                score_cap,
                 None,
             );
             record_jump(
@@ -1355,6 +1342,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 &pawn_tpl,
                 px,
                 py,
+                (px, py),
                 contact_offset_px,
                 stand_shape,
                 Some((tx, ty, sc.shape)),
@@ -1388,6 +1376,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             &pawn_tpl,
             px,
             py,
+            (px, py),
             contact_offset_px,
             stand_shape,
             Some((tx, ty, sc.shape)),
@@ -1437,6 +1426,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         let diag = vision.last_target_diag().cloned();
         let (d_eff, _, cross_vec) = effective_jump_distance((p0.x, p0.y), (t0.x, t0.y), slope);
         let phys_hold = calibrator.predict(dir, d_eff).clamp(min_ms, max_ms);
+        let detected_bonus = vision.last_target_bonus().map(|b| b.points());
         let feat_pred = build_features(&ResidualFeatureInput {
             d_eff,
             dir_right: dir == JumpDir::Right,
@@ -1462,7 +1452,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
 
         // Evaluate true physical landing against exact ground-truth target (tx, ty)
         let (_, true_along, true_cross_vec) =
-            effective_jump_distance((p0.x, p0.y), (tx, ty), slope);
+            effective_jump_distance((px, py), (tx, ty), slope);
         let feat_true = build_features(&ResidualFeatureInput {
             d_eff: true_along,
             dir_right: dir == JumpDir::Right,
@@ -1483,11 +1473,10 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         });
         let (k_true, _, ideal_hold) =
             sim_true_plant(dir, true_along, &feat_true, true_cross_vec);
-        let aim_along_err = (t0.x - tx) * ux + (t0.y - ty) * uy;
-        let aim_cross_err = (t0.x - tx) * vx + (t0.y - ty) * vy;
-        let phys_along_err = (actual_hold - ideal_hold) / k_true;
-        let total_along_err = aim_along_err + phys_along_err;
-        let total_cross_err = aim_cross_err;
+        // The predicted target already affects actual_hold. The pawn travels along
+        // its jump axis, so the lateral miss comes from the true target offset.
+        let total_along_err = (actual_hold - ideal_hold) / k_true;
+        let total_cross_err = -true_cross_vec;
         let total_radial_err = total_along_err.hypot(total_cross_err);
 
         let land_half = match sc.shape {
@@ -1509,6 +1498,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             &pawn_tpl,
             p1_x,
             p1_y,
+            (c1_x, c1_y),
             contact_offset_px,
             sc.shape,
             None,
@@ -1529,35 +1519,17 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 vision.masks.background_row_bgr(),
                 cfg,
             );
-            if cl.reg_trusted {
-                let prev_params = *calibrator.params(dir);
-                calibrator.admit_closed_loop(dir, &cl, actual_hold);
-                let cur_params = calibrator.params(dir);
-                if cur_params.promoted
-                    && (!prev_params.promoted
-                        || (cur_params.k - prev_params.k).abs() > 1e-12
-                        || (cur_params.b - prev_params.b).abs() > 1e-12)
-                {
-                    residual_agent = ResidualAgent::default();
-                }
-                let phys_actual = calibrator.predict(dir, cl.d_actual);
-                let src = if cl.method == "dot_truth" {
-                    CleanTruthSource::WhiteDotTruth
-                } else {
-                    CleanTruthSource::ClosedLoopE1
-                };
-                if let Some(s) =
-                    CleanResidualSample::from_truth(feat_pred, actual_hold, phys_actual, src)
-                {
-                    residual_agent.push_and_evaluate(s);
-                }
+            if landed_ok {
+                let outcome =
+                    residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat_pred);
+                mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
             }
         }
 
         let mut mid_base = None;
         if landed_ok {
             let base_pts = if hit_ok {
-                (records.streak + 1).saturating_mul(2).min(32)
+                (records.streak + 1).saturating_mul(2).min(score_cap)
             } else {
                 1
             };
@@ -1568,13 +1540,12 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 score_sim += base_pts;
             }
         }
-        let detected_bonus = vision.last_target_bonus().map(|b| b.points());
         let (outcome, applied_bonus) = records.judge_with_dwell(
             if landed_ok { "landed" } else { "dead" },
             landed_ok.then_some(score_sim),
             mid_base,
-            32,
-            detected_bonus.or(sc.expected_bonus),
+            score_cap,
+            detected_bonus,
         );
         record_jump(
             &mut records,
@@ -1663,6 +1634,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         calibrator_left_promoted: calibrator.params(JumpDir::Left).promoted,
         calibrator_right_promoted: calibrator.params(JumpDir::Right).promoted,
         mlp_promoted: residual_agent.is_promoted(),
+        mlp_holdout_evaluations,
         mlp_infer_us_mean,
     })
 }
@@ -1763,6 +1735,13 @@ mod tests {
         let second = JumpTiming::new(&cfg, &o, 1., 1, 1);
         // Second calibration band uses k=4 and zero sweep bias, bypassing transfer and residual.
         assert_eq!(second.distance_and_hold(target, 200., 1.), (150., 755.));
+
+        let mut off_axis = d;
+        off_axis.target.as_mut().unwrap().y -= 100.;
+        let projected = second.detection(&off_axis, None);
+        assert_eq!(projected["dist_px"], 200.);
+        let target = off_axis.target.as_ref().unwrap();
+        assert_eq!(projected["hold_ms"], second.distance_and_hold(target, 208., 0.).1);
     }
 
     #[test]

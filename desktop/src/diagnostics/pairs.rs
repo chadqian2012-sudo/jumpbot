@@ -26,6 +26,8 @@ pub(super) fn paired(dir: &Path, raw: bool) -> Report<Vec<(PathBuf, PathBuf)>> {
                 continue;
             };
             before.with_file_name(format!("jump_{digits}_raw_after.png"))
+        } else if f.ends_with("_diag_before.png") {
+            continue;
         } else {
             before.with_file_name(format!(
                 "{}_after.png",
@@ -251,12 +253,22 @@ mod tests {
             "001_raw_after",
             "002_before",
             "002_after",
+            "002_diag_before",
+            "002_diag_after",
+            "003_before",
             "002_raw",
             "foo_raw",
             "foo_raw_after",
         ] {
             std::fs::write(d.path().join(format!("jump_{s}.png")), []).unwrap();
         }
+        assert_eq!(
+            super::paired(d.path(), false).unwrap(),
+            [(
+                d.path().join("jump_002_before.png"),
+                d.path().join("jump_002_after.png")
+            )]
+        );
         assert_eq!(
             super::paired(d.path(), true).unwrap(),
             [(

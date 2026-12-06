@@ -1613,14 +1613,17 @@ fn visit(
                         }
                     }
                     2 => {
-                        let dup = head_slots.iter().any(|slot| {
+                        let duplicate = head_slots.iter().position(|slot| {
                             matches!(
                                 slot,
                                 HeadSlot::Recover { bounds, fragment, .. }
                                     if *bounds == b && fragment.as_slice() == h
                             )
                         });
-                        if !dup {
+                        if let Some(index) = duplicate {
+                            // The last discovery is first in OpenCV's reversed contour order.
+                            head_slots[index..].rotate_left(1);
+                        } else {
                             rec_count += 1;
                             head_slots.push(HeadSlot::Recover {
                                 fragment: h.to_vec(),

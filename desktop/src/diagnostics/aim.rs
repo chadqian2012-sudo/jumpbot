@@ -84,6 +84,9 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
             }
         }
     }
+    files.retain(|p| {
+        !name(p).ends_with("_diag_before.png") && !name(p).ends_with("_diag_after.png")
+    });
     if max > 0 {
         files.truncate(max)
     }
@@ -116,13 +119,17 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
         let rel = find_dot_near(&f, t.x, t.y, radius, cfg)?;
         let [x, y, w, h] = t.bbox;
         let ratio = t.top_width / f64::from(w.max(1));
-        let gate = ratio < cfg.f("center_dot_ratio_gate")
-            && f64::from(w) >= cfg.f("center_dot_min_block_width");
+        let gate = dotted
+            .last_target_diag()
+            .is_some_and(|d| d.white_block.is_some());
         let pos = truth.map(|(u, v, _)| axis_components(u - p.x, v - p.y, cfg.f("axis_slope")));
-        let error = truth.map(|(u, v, _)| axis_components(t.x - u, t.y - v, cfg.f("axis_slope")));
+        let error = truth.zip(pos).map(|((u, v, _), (axis, _, _))| {
+            let (dx, dy) = (t.x - u, t.y - v);
+            (dx * axis.0 + dy * axis.1, dx * -axis.1 + dy * axis.0)
+        });
         let dist = truth.map(|(u, v, _)| (t.x - u).hypot(t.y - v));
         let round = |v: f64| (v * 100.).round_ties_even() / 100.;
-        if let (Some((_, a, b)), Some(dist)) = (error, dist) {
+        if let (Some((a, b)), Some(dist)) = (error, dist) {
             for (vec, val) in errs.iter_mut().zip([a, b, dist]) {
                 vec.push(round(val))
             }
@@ -162,8 +169,8 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
             num(truth.map(|b| b.1)),
             truth.map_or_else(String::new, |b| b.2.to_string()),
             num(dist),
+            num(error.map(|u| u.0)),
             num(error.map(|u| u.1)),
-            num(error.map(|u| u.2)),
             format!("{:.2}", p.x),
             format!("{:.2}", p.y),
             num(pos.map(|u| u.1)),
