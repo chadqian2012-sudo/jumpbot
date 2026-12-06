@@ -1374,7 +1374,7 @@ fn find_dot_if(
 #[derive(Clone, Copy)]
 struct DotCandidate {
     dot: (f64, f64, i32),
-    painted: bool,
+    primary: bool,
     contrast_margin: f64,
     fill_rate: f64,
     aspect: f64,
@@ -1389,13 +1389,18 @@ fn eval_bright_dot_candidates(
     mask: &[u8],
     min_dot_area: f64,
     max_dot_area: f64,
-    accept: &impl Fn(f64, f64) -> bool,
+    axis_pixel: Option<(i32, i32)>,
+    accept: &impl Fn(f64, f64, bool) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
 ) -> Vec<DotCandidate> {
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let regions = Mask::from_pixels(mask, w, h).regions_with(region_scratch);
     let labels = &regions.labels;
+    let axis_label = axis_pixel.and_then(|(x, y)| {
+        ((x0..x0 + bw_roi).contains(&x) && (y0..y0 + bh_roi).contains(&y))
+            .then(|| labels[(y - y0) as usize * w + (x - x0) as usize])
+    });
     let bright_delta = cfg.f("center_dot_bright_delta");
     let pixels = frame.bgr.as_chunks::<3>().0;
     let mut out = Vec::new();
@@ -1452,7 +1457,8 @@ fn eval_bright_dot_candidates(
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
-        if !accept(dx, dy) {
+        let primary = accept(dx, dy, false);
+        if !primary && !(axis_label == Some(id as i32) && accept(dx, dy, true)) {
             push_diag(false, 0.0, 0.0, Some("bounds_or_midline"));
             continue;
         }
@@ -1532,7 +1538,7 @@ fn eval_bright_dot_candidates(
         push_diag(true, dv, min_dc, None);
         out.push(DotCandidate {
             dot: (dx, dy, area),
-            painted: false,
+            primary,
             contrast_margin: dv - bright_delta,
             fill_rate,
             aspect,
@@ -1575,7 +1581,8 @@ fn find_dot_on_mask(
             mask,
             min_dot_area,
             max_dot_area,
-            accept,
+            None,
+            &|x, y, _| accept(x, y),
             None,
         );
         return cands
@@ -1864,9 +1871,11 @@ fn find_target_dot(
     cfg: &Config,
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
-    accept: &impl Fn(f64, f64) -> bool,
+    axis_pixel: Option<(i32, i32)>,
+    accepts_position: &impl Fn(f64, f64, bool) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
+    let accept = &|x, y| accepts_position(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
@@ -1954,7 +1963,8 @@ fn find_target_dot(
         mask,
         min_dot_area,
         max_dot_area,
-        accept,
+        axis_pixel,
+        accepts_position,
         Some(diags),
     );
     for d in diags.iter_mut() {
@@ -1974,11 +1984,11 @@ fn find_target_dot(
                     - 0.6 * cross_to_piece_axis
                     - 0.25 * (c.dot.1 - ty_est).abs()
             };
-            score(a).total_cmp(&score(b))
+            a.primary.cmp(&b.primary).then_with(|| score(a).total_cmp(&score(b)))
         })?;
 
     // B6: Multi-scale photometric bandwidth + elliptical ring soft-argmax refinement.
-    let (rx, ry) = if !best.painted {
+    let (rx, ry) = if best.primary {
         refine_dot_soft_argmax(frame, best.dot.0, best.dot.1, slope, scale_x, accept)
     } else {
         (best.dot.0, best.dot.1)
@@ -2011,6 +2021,7 @@ pub fn find_dot_near(
 
 struct TargetCandidate {
     block: Block,
+    marker_chord: Option<(usize, usize)>,
     strict: bool,
     small: bool,
     degenerate: bool,
@@ -2164,6 +2175,16 @@ fn find_target(
             }
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
+        let degenerate = top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
+        // Measure only the component span beneath the visible apex. It never enters target ranking.
+        let marker_chord = if degenerate && guard.mask[..parts.width].get(x.round() as usize) == Some(&1) {
+            let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
+            guard.mask.chunks_exact(parts.width).nth(row).and_then(|band| {
+                segments(band).find(|&(l, r)| l as f64 <= x && x <= r as f64)
+            })
+        } else {
+            None
+        };
         candidates.push(TargetCandidate {
             block: Block {
                 x,
@@ -2176,7 +2197,8 @@ fn find_target(
             },
             strict: strict && !bottle_shadow,
             small,
-            degenerate: top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0),
+            degenerate,
+            marker_chord,
             along,
             cross_ratio: cross / along.abs().max(1.0),
             model: face.model,
@@ -2454,17 +2476,37 @@ fn find_target(
             // B4: Vertical / perspective midline gating.
             let ty_est = chosen.top_y + 0.5 * chosen.top_width.min(width) * slope;
             let horiz_lim = (0.45 * chosen.top_width).max(16.0 * scale_x);
-            let valid = |dx: f64, dy: f64| {
+            let observed = selected.marker_chord.and_then(|(l, r)| {
+                let span = (r - l + 1) as f64;
+                let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+                let probe = Block { top_width: span, ..chosen.clone() };
+                (span > chosen.top_width
+                    && span <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&axis_y)
+                    && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
+                    .then_some((l, r, span, axis_y))
+            });
+            let valid = |dx: f64, dy: f64, at_axis: bool| {
+                let span = if at_axis {
+                    let Some((l, r, span, _)) = observed else { return false };
+                    if !(l as f64..=r as f64).contains(&dx) {
+                        return false;
+                    }
+                    span
+                } else {
+                    chosen.top_width.min(width)
+                };
+                let midline = chosen.top_y + 0.5 * span * slope;
                 if dy >= max_y {
                     return false;
                 }
-                if (dy - ty_est).abs() / scale_y > 20.0 {
+                if (dy - midline).abs() / scale_y > 20.0 {
                     return false;
                 }
                 if dy < chosen.top_y - 4.0 * scale_y {
                     return false;
                 }
-                if dy > chosen.top_y + chosen.top_width.min(width) * slope + 8.0 * scale_y {
+                if dy > chosen.top_y + span * slope + 8.0 * scale_y {
                     return false;
                 }
                 if (dx - chosen.x).abs() > horiz_lim {
@@ -2485,6 +2527,7 @@ fn find_target(
                 cfg,
                 scratch.region,
                 scratch.dot_mask,
+                observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
                 &valid,
                 &mut diag.dot_candidates,
             ) {
