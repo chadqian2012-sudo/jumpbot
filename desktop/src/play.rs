@@ -337,6 +337,7 @@ impl Game<'_> {
         reference_deadline: Option<Instant>,
     ) -> Result<Option<Landing>> {
         let previous = scores.prev;
+        let floor = scores.score_floor();
         let reference = before.motion_sample(self.c)?;
         let mut departed = false;
         let mut prev_sample = Vec::with_capacity(reference.len());
@@ -437,7 +438,7 @@ impl Game<'_> {
                 let reading = self.landing_readout(
                     frame,
                     rows.outline_cleaned(),
-                    scores.last_known_score,
+                    floor,
                     outcome.detect.as_mut(),
                 )?;
                 (outcome.result, outcome.score) =
@@ -474,7 +475,7 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                match self.reread_landing(w, &mut reread, scores.last_known_score) {
+                match self.reread_landing(w, &mut reread, floor) {
                     None => break,
                     Some(LandingReadout::Dead) => {
                         outcome.result = "dead";
@@ -573,6 +574,22 @@ impl Landing {
         }
     }
 
+    fn next_blind_hold(
+        &self,
+        previous: Option<(f64, i64)>,
+        aimed: bool,
+        hold: f64,
+    ) -> Option<(f64, i64)> {
+        if self.result != "landed" || self.detect.as_ref().is_some_and(|d| d.ambiguous_target) {
+            return None;
+        }
+        if aimed {
+            Some((hold, 0))
+        } else {
+            previous.map(|(hold, used)| (hold, used + 1))
+        }
+    }
+
     fn after_input(observation: Result<Self>) -> Self {
         observation.unwrap_or_else(|reason| Self {
             error: Some(reason),
@@ -607,7 +624,7 @@ fn settled_aim_seed(
     if detect.piece.is_none() {
         return Ok(None);
     }
-    if detect.target.is_none() && !detect.unresolved_target_shadow {
+    if detect.target.is_none() && !detect.ambiguous_target {
         vision.complete_target(after, detect)?;
     }
     Ok(detect.aim())
@@ -1505,7 +1522,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             previous_confirm = None;
             ripple_wait_start = None;
-            if d.unresolved_target_shadow {
+            if d.ambiguous_target {
                 blind = None;
             }
             game.vision.reset_prior();
@@ -1556,9 +1573,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 continue;
             }
         };
+        if let Some(score) = previous_confirm.take().and_then(|frame| frame.score) {
+            records.confirm_takeoff(score);
+        }
         let jitter_ms = actual_hold_ms - hold;
         game.vision.reset_prior();
-        previous_confirm = None;
         ripple_wait_start = None;
         game.report(
             "landing",
@@ -1647,7 +1666,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             None
         };
         // R7 (G2): Conditional bonus-block dwell (2.8 s max, 150 ms polls, 0 ms extra on normal blocks).
-        let pre_score = records.last_known_score;
+        let pre_score = records.score_floor();
         let expected_bonus = before_bonus.map(|b| b.points());
         let next_center = records
             .streak
@@ -1737,11 +1756,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 &annotated(&f, &d),
             )
         }
-        blind = match (landed.result, dist) {
-            ("landed", Some(_)) => Some((hold, 0)),
-            ("landed", None) => blind.map(|(hold, used)| (hold, used + 1)),
-            _ => None,
-        };
+        let previous_blind = blind.take();
         if landed.result == "landed" {
             alive += 1;
             death_streak = 0;
@@ -1944,6 +1959,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 });
                 seeded_confirm = true;
             }
+            // A piece-only landing can become ambiguous during target completion above.
+            blind = landed.next_blind_hold(previous_blind, dist.is_some(), hold);
         }
         if let Some(used) = landed.frame.take() {
             if seeded_confirm {
@@ -2145,6 +2162,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn delayed_points_on_the_takeoff_board_belong_to_the_previous_jump() {
+        let mut records = Records::new(PathBuf::new());
+        records.resync(Some(98));
+        let (first, bonus) = records.judge_with_bonus("landed", Some(100), 32, Some(5));
+        assert_eq!((first.hit, bonus), (Some(true), 0));
+        records.confirm_takeoff(105); // The previous platform paid its +5 before this press.
+        let mut last = None;
+        for _ in 0..2 {
+            let read = LandingReadout::board(Some(105), records.score_floor());
+            assert_eq!(
+                read.verdict(false, records.prev, &mut last),
+                ("unknown", None)
+            );
+        }
+        let (result, bonus) = records.judge_with_bonus("landed", Some(106), 32, Some(10));
+        assert_eq!((result.hit, bonus, records.streak), (Some(false), 0, 0));
+
+        records.confirm_takeoff(116);
+        assert_eq!(records.judge("landed", Some(118), 32).hit, Some(true));
+        assert_eq!(records.streak, 1);
+
+        // A stable but unexplained HUD change cannot replace a good baseline.
+        for reading in [121, 999, 8] {
+            records.confirm_takeoff(reading);
+            assert_eq!(records.prev, Some(118));
+        }
+        assert_eq!(records.judge("landed", Some(122), 32).hit, Some(true));
+    }
+
+    #[test]
     fn late_hud_requires_consecutive_gains_or_a_supported_landing() {
         let previous = Some(467);
         let mut last = None;
@@ -2287,10 +2334,10 @@ mod tests {
             assert_eq!(settled_aim_seed(&mut vision, &mut bad).unwrap(), None);
         }
 
-        // 5. Unresolved target shadow must not seed previous_aim or re-run target completion.
+        // 5. An ambiguous landing must neither seed the aim nor carry a hold into missing frames.
         let mut shadow_det = full.clone();
         shadow_det.target = None;
-        shadow_det.unresolved_target_shadow = true;
+        shadow_det.ambiguous_target = true;
         let mut shadow_landed = Landing {
             result: "landed",
             settled: true,
@@ -2302,7 +2349,30 @@ mod tests {
             settled_aim_seed(&mut vision, &mut shadow_landed).unwrap(),
             None
         );
-        assert!(shadow_landed.detect.as_ref().unwrap().unresolved_target_shadow);
+        assert!(shadow_landed.detect.as_ref().unwrap().ambiguous_target);
+        let previous = Some((450., 1));
+        assert_eq!(shadow_landed.next_blind_hold(previous, true, 600.), None);
+        assert_eq!(shadow_landed.next_blind_hold(previous, false, 450.), None);
+        assert_eq!(landed.next_blind_hold(previous, true, 600.), Some((600., 0)));
+        assert_eq!(landed.next_blind_hold(previous, false, 450.), Some((450., 2)));
+
+        // A Board landing first sees only the piece. The covered bottle marker
+        // makes target completion discover the ambiguity for the first time.
+        let mut covered = Frame::read(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/bottle-shadow/development.png"),
+        )
+        .unwrap();
+        for y in 494..=508 {
+            let start = (y * covered.width + 381) * 3;
+            covered.bgr[start..start + 39 * 3].fill(255);
+        }
+        vision.reset_prior();
+        landed.detect = Some(vision.detect_piece_only(&covered).unwrap());
+        landed.frame = Some(covered);
+        assert!(!landed.detect.as_ref().unwrap().ambiguous_target);
+        assert_eq!(settled_aim_seed(&mut vision, &mut landed).unwrap(), None);
+        assert!(landed.detect.as_ref().unwrap().ambiguous_target);
+        assert_eq!(landed.next_blind_hold(previous, true, 600.), None);
 
         // 6. Missing piece must not seed previous_aim.
         let mut no_piece = full;
@@ -2687,7 +2757,7 @@ mod tests {
                 top_width: 44.0,
                 dot: None,
             }),
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![],
             block_mask: vec![],
         };

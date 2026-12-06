@@ -2,6 +2,7 @@ use super::{
     report::{self, Row, Rows},
     Result,
 };
+use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
 use clap::{Args, Subcommand};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -137,39 +138,82 @@ fn median(v: &mut [f64]) -> f64 {
     v.sort_unstable_by(f64::total_cmp);
     (v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5
 }
+fn nanos(seconds: f64) -> Option<i64> {
+    let duration = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    i64::try_from(duration.as_nanos()).ok()
+}
+
+fn landing_interval_ns(before: &Row, after: &Row) -> Option<i64> {
+    if after.contains_key("index") {
+        let index = |r: &Row| report::text(r, "index").parse::<u64>().ok();
+        if index(before)?.checked_add(1)? != index(after)? {
+            return None;
+        }
+    }
+    let clock = |r: &Row, key| nanos(num(r, key)?);
+    if let (Some(start), Some(end)) = (
+        clock(before, "active_elapsed_s"),
+        clock(after, "active_elapsed_s"),
+    ) {
+        return Some(end - start);
+    }
+    let a = report::text(before, "timestamp");
+    let b = report::text(after, "timestamp");
+    let delta = match (a.parse::<NaiveTime>(), b.parse::<NaiveTime>()) {
+        (Ok(start), Ok(end)) if end < start => end - start + TimeDelta::days(1),
+        (Ok(start), Ok(end)) => end - start,
+        _ => {
+            let dated = |s: &str| s.replace(' ', "T").parse::<NaiveDateTime>().ok();
+            dated(b)? - dated(a)?
+        }
+    };
+    let paused = match (
+        clock(before, "pause_total_s"),
+        clock(after, "pause_total_s"),
+    ) {
+        (Some(start), Some(end)) if end >= start => end - start,
+        (None, None)
+            if [before, after]
+                .iter()
+                .all(|r| report::text(r, "pause_total_s").is_empty()) =>
+        {
+            0
+        }
+        _ => return None,
+    };
+    delta.num_nanoseconds()?.checked_sub(paused)
+}
 fn cadence(path: &Path) -> Result<Value> {
     let rows = Rows::read(path)?;
     let (mut gaps, mut holds, mut overhead) = (vec![], vec![], vec![]);
     let mut phases = BTreeMap::<&str, Vec<f64>>::new();
     let mut previous = None;
-    for r in &rows.0 {
-        if !r.get("result").is_some_and(|v| v == "landed") {
+    for after in &rows.0 {
+        if report::text(after, "result") != "landed" {
+            previous = None;
             continue;
         }
-        let Some(t) = r.get("timestamp").and_then(|s| {
-            let raw = s.rsplit(['T', ' ']).next()?;
-            let mut parts = raw.split(':');
-            let h = parts.next()?.parse::<u32>().ok()?;
-            let m = parts.next()?.parse::<u32>().ok()?;
-            let sec = parts.next()?.parse::<f64>().ok()?;
-            (h < 24 && m < 60 && (0.0..60.).contains(&sec))
-                .then_some(f64::from(h * 3600 + m * 60) + sec)
-        }) else {
-            continue;
-        };
-        if let Some((last, hold)) = previous {
-            let gap = (t - last) * 1000.;
-            if gap > 0. && gap < 20000. {
-                gaps.push(gap);
-                holds.push(hold);
-                overhead.push(gap - hold);
-            }
-        }
-        previous = Some((t, num(r, "hold_ms").unwrap_or(0.)));
         for key in ["t_acquire_ms", "t_landing_ms", "t_score_ms", "t_loop_ms"] {
-            if let Some(v) = num(r, key) {
+            if let Some(v) = num(after, key) {
                 phases.entry(key).or_default().push(v);
             }
+        }
+        let Some(before) = previous.replace(after) else {
+            continue;
+        };
+        let Some(gap) =
+            landing_interval_ns(before, after).filter(|g| (1..20_000_000_000).contains(g))
+        else {
+            continue;
+        };
+        let duration = |key| nanos(num(after, key)? / 1000.).filter(|h| *h > 0);
+        if let Some(hold) = duration("actual_hold_ms")
+            .or_else(|| duration("hold_ms"))
+            .filter(|h| *h <= gap)
+        {
+            gaps.push(gap as f64 / 1_000_000.);
+            holds.push(hold as f64 / 1_000_000.);
+            overhead.push((gap - hold) as f64 / 1_000_000.);
         }
     }
     let n = gaps.len();
@@ -271,4 +315,94 @@ pub fn run(o: Options) -> Result<bool> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn cadence_pairs_the_finishing_hold_with_adjacent_landings() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "index,result,active_elapsed_s,hold_ms,actual_hold_ms").unwrap();
+        for i in 1..=24 {
+            let result = if i == 2 { "dead" } else { "landed" };
+            writeln!(file, "{i},{result},{},400,{}", f64::from(i) * 1.5, i * 10).unwrap();
+        }
+        let stats = cadence(file.path()).unwrap();
+        assert_eq!(stats["n"], 21);
+        assert_eq!(stats["gap_med_ms"], 1500.);
+        assert_eq!(stats["hold_med_ms"], 140.);
+        assert_eq!(stats["overhead_med_ms"], 1360.);
+    }
+
+    #[test]
+    fn partial_clock_data_falls_back_without_charging_pauses_or_rounding_up_at_1200_ms() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "result,timestamp,active_elapsed_s,pause_total_s,hold_ms"
+        )
+        .unwrap();
+        for i in 0..=20 {
+            let (active, pause) = if i == 0 {
+                (String::new(), 0)
+            } else {
+                (format!("{i}.13", i = 2 * i), 6)
+            };
+            writeln!(
+                file,
+                "landed,00:00:{:02},{active},{pause},800",
+                2 * i + pause
+            )
+            .unwrap();
+        }
+        let report = cadence(file.path()).unwrap();
+        assert_eq!(report["n"], 20);
+        assert_eq!(report["over_1200ms_pct"], 0.);
+        assert_eq!(report["overhead_med_ms"], 1200.);
+    }
+
+    #[test]
+    fn inconsistent_pause_or_hold_cannot_contribute_negative_waits() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "result,timestamp,pause_total_s,actual_hold_ms,hold_ms"
+        )
+        .unwrap();
+        for (stamp, paused, held) in [
+            ("01", "-1", 100),
+            ("02", "-2", 100),
+            ("03", "", 100),
+            ("04", "", 1200),
+        ] {
+            writeln!(file, "landed,00:00:{stamp},{paused},{held},100").unwrap();
+        }
+        assert_eq!(cadence(file.path()).unwrap()["n"], 0);
+    }
+
+    #[test]
+    fn legacy_midnight_wrap_respects_explicit_dates_and_jump_numbers() {
+        let row = |i: u32, t: &str| {
+            Row::from_iter([
+                ("index".into(), i.to_string()),
+                ("timestamp".into(), t.into()),
+            ])
+        };
+        let end = row(2, "00:00:01");
+        assert_eq!(
+            landing_interval_ns(&row(1, "23:59:59"), &end),
+            Some(2_000_000_000)
+        );
+        assert_eq!(landing_interval_ns(&row(0, "23:59:59"), &end), None);
+        assert_eq!(
+            landing_interval_ns(
+                &row(1, "2026-10-01 23:59:59"),
+                &row(2, "2026-10-03T00:00:01")
+            ),
+            Some(86_402_000_000_000)
+        );
+    }
 }

@@ -18,15 +18,14 @@ pub(super) fn paired(dir: &Path, raw: bool) -> Report<Vec<(PathBuf, PathBuf)>> {
     )? {
         let f = name(&before);
         let after = if raw {
-            let Some(digits) = f
-                .strip_prefix("jump_")
-                .and_then(|s| s.strip_suffix("_raw.png"))
-                .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            let Some(stem) = f
+                .strip_suffix("_raw.png")
+                .filter(|s| super::numbered_jump(s))
             else {
                 continue;
             };
-            before.with_file_name(format!("jump_{digits}_raw_after.png"))
-        } else if f.ends_with("_diag_before.png") {
+            before.with_file_name(format!("{stem}_raw_after.png"))
+        } else if super::is_preview(f) {
             continue;
         } else {
             before.with_file_name(format!(
@@ -42,9 +41,30 @@ pub(super) fn paired(dir: &Path, raw: bool) -> Report<Vec<(PathBuf, PathBuf)>> {
 }
 
 pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -> Report<bool> {
-    let pairs = paired(dir, false)?;
-    if pairs.is_empty() && truth.is_none() {
-        return Err(format!("{} 无 *_before/_after 配对", dir.display()).into());
+    let mut pairs = Vec::new();
+    for source in [dir, &dir.join("miss")] {
+        pairs = paired(source, false)?;
+        // Shared writer directories mix misses, deaths and annotated jump previews.
+        // Historical hand-picked directories can contain arbitrary paired basenames.
+        if pairs
+            .iter()
+            .any(|(p, _)| super::saved_event(name(p)).is_some())
+        {
+            pairs.retain(|(p, _)| super::saved_event(name(p)) == Some("miss"));
+        }
+        if !pairs.is_empty() {
+            break;
+        }
+    }
+    if pairs.is_empty() {
+        let message = format!(
+            "{} 无可测的 *_before.png / *_after.png 原图对。整局 raw 原图可用 replay-test --dir \"{}\" 重放。测量未命中请指定含 miss 现场原图的目录。",
+            dir.display(), dir.display()
+        );
+        if truth.is_none() {
+            return Err(message.into());
+        }
+        println!("{message}");
     }
     let mut mask_cfg = cfg.clone();
     if mask_cfg.s("landing_method") == "flow" {
@@ -53,10 +73,10 @@ pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -
     let mut flow_cfg = cfg.clone();
     flow_cfg.0["landing_method"] = "flow".into();
     let mut vision = Vision::new(cfg, cfg.s("masks_backend"))?;
-    let (mut valid, mut mask_available, mut flow_available, mut mask_hits, mut flow_hits) =
-        (0, 0, 0, 0, 0);
+    let total = pairs.len();
+    let (mut mask_available, mut flow_available, mut mask_hits, mut flow_hits) = (0, 0, 0, 0);
     let (mut estimates, mut observed) = (vec![], vec![]);
-    println!("配对 {} 组", pairs.len());
+    println!("配对 {total} 组");
     for (before, after) in pairs {
         let (Ok(f), Ok(g)) = (Frame::read(&before), Frame::read(&after)) else {
             println!("{} 读图失败", name(&before));
@@ -75,10 +95,14 @@ pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -
         };
         let (axis, _, _) = axis_components(t.x - p.x, t.y - p.y, cfg.f("axis_slope"));
         let mask = landing::error(&f, &g, &end, &t, &mask_cfg, axis).map(|a| a.0);
-        valid += 1;
         mask_available += usize::from(mask.is_some());
         if let Some(list) = truth {
-            let Some(est) = mask else { continue };
+            let Some(est) = mask else {
+                if list {
+                    println!("{} 掩码缺测", name(&before));
+                }
+                continue;
+            };
             let anchor = land.y;
             let center = (land.x - est * axis.0, anchor - est * axis.1);
             if let Some((x, y, _)) = find_dot_near(&g, center.0, center.1, 70., cfg)? {
@@ -98,18 +122,21 @@ pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -
             flow_available += usize::from(flow.is_some());
             mask_hits += usize::from(mask.is_some_and(|v| v.abs() < tol));
             flow_hits += usize::from(flow.is_some_and(|v| v.abs() < tol));
+            let reading = |v: Option<f64>| v.map_or_else(|| "缺测".into(), |e| format!("{e:.1}"));
             println!(
-                "{} mask={:.1} phase={:.1}",
+                "{} mask={} phase={}",
                 name(&before),
-                mask.unwrap_or(f64::NAN),
-                flow.unwrap_or(f64::NAN)
+                reading(mask),
+                reading(flow)
             );
         }
     }
-    let percent = |n: usize, d: usize| 100. * n as f64 / d.max(1) as f64;
     if truth.is_some() {
         let n = observed.len();
-        println!("有估计误差 {mask_available} 帧，其中白点 {n}");
+        println!(
+            "有估计误差 {mask_available} 帧，其中白点 {n}，掩码缺测 {} 组",
+            total - mask_available
+        );
         if n > 0 {
             let abs: Vec<_> = observed.iter().map(|x| x.abs()).collect();
             println!(
@@ -121,10 +148,27 @@ pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -
                 median(&abs)
             );
             let over = abs.iter().filter(|v| **v > tol).count();
-            println!("真实偏移超过 {tol}px {over}/{n} ({:.1}%)", percent(over, n));
+            println!(
+                "真实偏移超过 {tol}px {over}/{n} ({:.1}%)",
+                100. * over as f64 / n as f64
+            );
         }
     } else {
-        println!("真实未命中 {valid} 组内误判命中（阈值 {tol}px） 掩码 {mask_hits}/{valid} ({:.1}%) 相位 {flow_hits}/{valid} ({:.1}%)；相位可用 {flow_available}/{valid}",percent(mask_hits,valid),percent(flow_hits,valid))
+        println!("估计偏移绝对值小于 {tol}px 的比例（各按可测样本计算）");
+        for (method, hits, available) in [
+            ("掩码", mask_hits, mask_available),
+            ("相位", flow_hits, flow_available),
+        ] {
+            let missing = total - available;
+            if available == 0 {
+                println!("{method} 无可测样本，缺测 {missing} 组");
+            } else {
+                println!(
+                    "{method} {hits}/{available}（{:.1}%），缺测 {missing} 组",
+                    100. * hits as f64 / available as f64
+                );
+            }
+        }
     }
     Ok(true)
 }
@@ -246,28 +290,52 @@ pub(super) fn replay(cfg: &Config, debug: &Path, dir: Option<&Path>, limit: usiz
 #[cfg(test)]
 mod tests {
     #[test]
-    fn replay_uses_only_complete_numbered_raw_pairs() {
-        let d = tempfile::tempdir().unwrap();
-        for s in [
-            "001_raw",
-            "001_raw_after",
-            "002_before",
-            "002_after",
-            "002_diag_before",
-            "002_diag_after",
-            "003_before",
-            "002_raw",
-            "foo_raw",
-            "foo_raw_after",
+    fn distinguishes_saved_events_from_named_samples_and_previews() {
+        use crate::diagnostics::saved_event;
+        for (file, expected) in [
+            ("miss_20261001_032322_before.png", Some("miss")),
+            ("dead_20261206_171900_768933000_after.png", Some("dead")),
+            ("miss_20261206_171900_768933000_diag_before.png", None),
+            ("miss_20261406_171900_before.png", None),
+            ("dead_leaves_before.png", None),
+            ("jump_024_before.png", None),
         ] {
-            std::fs::write(d.path().join(format!("jump_{s}.png")), []).unwrap();
+            assert_eq!(saved_event(file), expected, "{file}");
+        }
+    }
+
+    #[test]
+    fn measurement_excludes_previews_and_replay_requires_numbered_raw_pairs() {
+        let d = tempfile::tempdir().unwrap();
+        for stem in [
+            "jump_001_raw",
+            "jump_001_raw_after",
+            "jump_002_before",
+            "jump_002_after",
+            "jump_2_before",
+            "jump_2_after",
+            "miss_71_diag_before",
+            "miss_71_diag_after",
+            "jump_003_before",
+            "jump_002_raw",
+            "jump_foo_raw",
+            "jump_foo_raw_after",
+            "jump_foo_before",
+            "jump_foo_after",
+            "miss_71_before",
+            "miss_71_after",
+            "garden_before",
+            "garden_after",
+            "orphan_before",
+        ] {
+            std::fs::write(d.path().join(format!("{stem}.png")), []).unwrap();
         }
         assert_eq!(
             super::paired(d.path(), false).unwrap(),
-            [(
-                d.path().join("jump_002_before.png"),
-                d.path().join("jump_002_after.png")
-            )]
+            ["garden", "jump_foo", "miss_71"].map(|s| (
+                d.path().join(format!("{s}_before.png")),
+                d.path().join(format!("{s}_after.png")),
+            ))
         );
         assert_eq!(
             super::paired(d.path(), true).unwrap(),

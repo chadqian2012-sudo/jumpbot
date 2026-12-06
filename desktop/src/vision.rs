@@ -28,7 +28,7 @@ pub struct Block {
 pub struct Detection {
     pub piece: Option<Piece>,
     pub target: Option<Block>,
-    pub unresolved_target_shadow: bool,
+    pub ambiguous_target: bool,
     pub piece_mask: Vec<u8>,
     pub block_mask: Vec<u8>,
 }
@@ -622,39 +622,23 @@ fn face_center_on_mask_ext(
     }
 
     let narrow = (0.30 * bw as f64).max(8.0);
-    let mut stack_corners = [0.0f64; 16];
-    let mut stack_len = 0usize;
-    let mut heap_corners = Vec::new();
     segments_bridged(band(0), gap, &mut seg_buf);
-    for &(l, r) in &seg_buf {
-        if (r - l + 1) as f64 <= narrow {
-            let mid = (l + r) as f64 * 0.5;
-            if heap_corners.is_empty() && stack_len < stack_corners.len() {
-                stack_corners[stack_len] = mid;
-                stack_len += 1;
-            } else {
-                if heap_corners.is_empty() {
-                    heap_corners.extend_from_slice(&stack_corners[..stack_len]);
-                }
-                heap_corners.push(mid);
-            }
-        }
-    }
     let first_row_width = seg_buf
         .iter()
         .map(|&(l, r)| (r - l + 1) as f64)
         .fold(0.0f64, f64::max);
-    let corners: &[f64] = if heap_corners.is_empty() {
-        &stack_corners[..stack_len]
-    } else {
-        &heap_corners
-    };
+    let corners = seg_buf
+        .iter()
+        .copied()
+        .filter(|&(l, r)| (r - l + 1) as f64 <= narrow);
+    let first = corners.clone().next().map(|(l, r)| (l + r) as f64 * 0.5);
 
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tolerance = (0.025 * bw as f64).max(3.0);
     let limit = (bh - 1).min((0.6 * bw as f64 * dx_per_dy) as usize + 4);
     let mut best_fit: Option<(f64, f64, f64)> = None;
-    for &corner in corners {
+    for (l, r) in corners {
+        let corner = (l + r) as f64 * 0.5;
         if corner <= 10.0 || corner >= w as f64 - 10.0 {
             if let Some(el) = fit_upper_half_ellipse(&row_spans, w, bw, bh, slope) {
                 return Some(FaceCenterResult {
@@ -677,8 +661,30 @@ fn face_center_on_mask_ext(
             return fallback(corner);
         }
         // The row range is inclusive and fits in the initialized mask.
-        let row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
-        let width = 2.0 * row as f64 * dx_per_dy;
+        let mut row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
+        let mut width = 2.0 * row as f64 * dx_per_dy;
+        // A finite top chord can stop the point fit before either lateral vertex.
+        // Accept its endpoints only when both edges trace continuously to the full observed width.
+        let projected_span = (r - l + 1) as f64 + width;
+        if row >= 0 && l < r && projected_span + 2.0 * tolerance < bw as f64 {
+            for (i, &(y, left, right)) in row_spans.iter().enumerate() {
+                let delta = y as f64 * dx_per_dy;
+                if y != i
+                    || y > limit
+                    || left <= 1
+                    || right + 2 >= w
+                    || (left as f64 - (l as f64 - delta)).abs() > tolerance
+                    || (right as f64 - (r as f64 + delta)).abs() > tolerance
+                {
+                    break;
+                }
+                if right - left + 1 == bw {
+                    row = y as isize;
+                    width = bw as f64;
+                    break;
+                }
+            }
+        }
         if row >= 0 && width >= 0.30 * bw as f64 && best_fit.is_none_or(|(_, _, best)| width > best)
         {
             best_fit = Some((corner, by as f64 + row as f64, width));
@@ -697,6 +703,7 @@ fn face_center_on_mask_ext(
 
     if let Some((cx_d, cy_d_abs, tw_d)) = best_fit {
         let cy_d_rel = cy_d_abs - by as f64;
+        let span_offset = tw_d - 2.0 * cy_d_rel * dx_per_dy;
         if let Some((cx_e, cy_e_rel, tw_e, rms_e)) = ellipse_fit {
             // Compare chord-width RMS of diamond vs ellipse on the active upper arc.
             let mut d_err = 0.0;
@@ -708,7 +715,7 @@ fn face_center_on_mask_ext(
                 }
                 if l > 1 && r + 2 < w {
                     let hw = (r - l + 1) as f64 * 0.5;
-                    let pred = yf * dx_per_dy;
+                    let pred = yf * dx_per_dy + 0.5 * span_offset;
                     d_err += (hw - pred).powi(2);
                     d_cnt += 1;
                 }
@@ -739,7 +746,7 @@ fn face_center_on_mask_ext(
                 continue;
             }
             let yf = y as f64;
-            let w_exp = 2.0 * yf.min(2.0 * cy_d_rel - yf).max(0.0) * dx_per_dy;
+            let w_exp = (2.0 * yf.min(2.0 * cy_d_rel - yf) * dx_per_dy + span_offset).max(0.0);
             if w_exp >= 4.0 && (((r - l + 1) as f64) - w_exp).abs() <= chord_tol {
                 refit_mids.push((l + r) as f64 * 0.5);
             }
@@ -778,7 +785,7 @@ fn face_center_on_mask_ext(
         });
     }
 
-    let Some(&first) = corners.first() else {
+    let Some(first) = first else {
         let (sum, n) = seg_buf.iter().fold((0.0, 0), |(sum, n), &(l, r)| {
             let count = r - l + 1;
             (sum + (l + r) as f64 * 0.5 * count as f64, n + count)
@@ -1361,16 +1368,67 @@ fn find_dot_if(
         region_scratch,
         mask,
         &accept,
+        |_, _, _, _| {},
     ))
 }
 
 #[derive(Clone, Copy)]
 struct DotCandidate {
     dot: (f64, f64, i32),
-    painted: bool,
+    primary: bool,
+    projected_only: bool,
     contrast_margin: f64,
     fill_rate: f64,
     aspect: f64,
+}
+
+// The ring is the two-pixel Chebyshev dilation of this component, clipped to its search ROI.
+fn visit_dot_ring(
+    frame: &Frame,
+    bounds: [i32; 4],
+    labels: &[i32],
+    id: usize,
+    [x, y, bw, bh]: [i32; 4],
+    mut visit: impl FnMut(i32, i32, [u8; 3]),
+) {
+    let [x0, y0, width, _] = bounds;
+    let w = width as usize;
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    for yy in (y - 2).max(0)..(y + bh + 2).min(bounds[3]) {
+        let label_row = &labels[yy as usize * w..][..w];
+        let ry0 = (yy - 2).max(0);
+        let ry1 = (yy + 2).min(bounds[3] - 1);
+        let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
+        for xx in (x - 2).max(0)..(x + bw + 2).min(bounds[2]) {
+            if label_row[xx as usize] == id as i32 {
+                continue;
+            }
+            let rx0 = (xx - 2).max(0) as usize;
+            let rx1 = (xx + 2).min(bounds[2] - 1) as usize;
+            if (ry0..=ry1).any(|ry| labels[ry as usize * w..][rx0..=rx1].contains(&(id as i32)))
+            {
+                let p = pixels[frame_row_start + xx as usize];
+                visit(xx + x0, yy + y0, p);
+            }
+        }
+    }
+}
+
+fn filled_dot_ellipse(
+    labels: &[i32], w: usize, id: i32, [x, y, bw, bh]: [i32; 4], cx: f64, cy: f64,
+) -> bool {
+    let (rx, ry) = (f64::from(bw) * 0.5, f64::from(bh) * 0.5);
+    let matches = |emx: f64, emy: f64| {
+        (y..y + bh).all(|yy| {
+            let dy_n = (f64::from(yy) - emy) / ry;
+            (x..x + bw).all(|xx| {
+                let radial = ((f64::from(xx) - emx) / rx).hypot(dy_n);
+                let filled = labels[yy as usize * w + xx as usize] == id;
+                filled == (radial <= 1.) || (radial - 1.).abs() * ry <= 1.
+            })
+        })
+    };
+    matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1382,13 +1440,19 @@ fn eval_bright_dot_candidates(
     mask: &[u8],
     min_dot_area: f64,
     max_dot_area: f64,
-    accept: &impl Fn(f64, f64) -> bool,
+    axis_pixel: Option<(i32, i32)>,
+    accept: &impl Fn(f64, f64, bool) -> bool,
+    projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
 ) -> Vec<DotCandidate> {
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let regions = Mask::from_pixels(mask, w, h).regions_with(region_scratch);
     let labels = &regions.labels;
+    let axis_label = axis_pixel.and_then(|(x, y)| {
+        ((x0..x0 + bw_roi).contains(&x) && (y0..y0 + bh_roi).contains(&y))
+            .then(|| labels[(y - y0) as usize * w + (x - x0) as usize])
+    });
     let bright_delta = cfg.f("center_dot_bright_delta");
     let pixels = frame.bgr.as_chunks::<3>().0;
     let mut out = Vec::new();
@@ -1445,7 +1509,10 @@ fn eval_bright_dot_candidates(
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
-        if !accept(dx, dy) {
+        let primary = accept(dx, dy, false);
+        let regular = primary || (axis_label == Some(id as i32) && accept(dx, dy, true));
+        let on_projection = projected_marker(dx, dy, bw, bh);
+        if !regular && !on_projection {
             push_diag(false, 0.0, 0.0, Some("bounds_or_midline"));
             continue;
         }
@@ -1459,44 +1526,29 @@ fn eval_bright_dot_candidates(
         let mut ring_v_sq = 0f64;
         let mut ring_count = 0usize;
 
-        for yy in (y - 2).max(0)..(y + bh + 2).min(bounds[3]) {
-            let label_row = &labels[yy as usize * w..][..w];
-            let ry0 = (yy - 2).max(0);
-            let ry1 = (yy + 2).min(bounds[3] - 1);
-            let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
-            let fy = f64::from(yy + y0);
-            for xx in (x - 2).max(0)..(x + bw + 2).min(bounds[2]) {
-                if label_row[xx as usize] == id as i32 {
-                    continue;
-                }
-                let rx0 = (xx - 2).max(0) as usize;
-                let rx1 = (xx + 2).min(bounds[2] - 1) as usize;
-                if (ry0..=ry1).any(|ry| labels[ry as usize * w..][rx0..=rx1].contains(&(id as i32)))
-                {
-                    let p = pixels[frame_row_start + xx as usize];
-                    let v = f64::from(p[0].max(p[1]).max(p[2]));
-                    ring_sum[0] += i64::from(p[0]);
-                    ring_sum[1] += i64::from(p[1]);
-                    ring_sum[2] += i64::from(p[2]);
-                    ring_v_sum += v;
-                    ring_v_sq += v * v;
-                    ring_count += 1;
-                    let fx = f64::from(xx + x0);
-                    if fx < dx - rx_q {
-                        q_left += 1;
-                    }
-                    if fx > dx + rx_q {
-                        q_right += 1;
-                    }
-                    if fy < dy - ry_q {
-                        q_top += 1;
-                    }
-                    if fy > dy + ry_q {
-                        q_bot += 1;
-                    }
-                }
+        visit_dot_ring(frame, bounds, labels, id, [x, y, bw, bh], |fx, fy, p| {
+            let v = f64::from(p[0].max(p[1]).max(p[2]));
+            ring_sum[0] += i64::from(p[0]);
+            ring_sum[1] += i64::from(p[1]);
+            ring_sum[2] += i64::from(p[2]);
+            ring_v_sum += v;
+            ring_v_sq += v * v;
+            ring_count += 1;
+            let fx = f64::from(fx);
+            if fx < dx - rx_q {
+                q_left += 1;
             }
-        }
+            if fx > dx + rx_q {
+                q_right += 1;
+            }
+            let fy = f64::from(fy);
+            if fy < dy - ry_q {
+                q_top += 1;
+            }
+            if fy > dy + ry_q {
+                q_bot += 1;
+            }
+        });
 
         if ring_count < 8 || q_left < 2 || q_right < 2 || q_top < 2 || q_bot < 2 {
             push_diag(false, 0.0, 0.0, Some("ring_quadrant"));
@@ -1509,11 +1561,11 @@ fn eval_bright_dot_candidates(
         let ring_var = (ring_v_sq / rc - mean_v_ring * mean_v_ring).max(0.0);
         let ring_std = ring_var.sqrt();
         let dv = mean_v_dot - mean_v_ring;
-        let min_dc = (0..3)
-            .map(|c| dot_sum[c] as f64 / area_f - ring_sum[c] as f64 / rc)
-            .fold(f64::INFINITY, f64::min);
+        let channel_delta = (0..3).map(|c| dot_sum[c] as f64 / area_f - ring_sum[c] as f64 / rc);
+        let min_dc = channel_delta.clone().fold(f64::INFINITY, f64::min);
 
-        if dv < bright_delta {
+        // A saturated face can match the white dot in its brightest channel.
+        if dv < bright_delta && !(on_projection && channel_delta.sum::<f64>() >= 3.0 * bright_delta) {
             push_diag(false, dv, min_dc, Some("low_contrast"));
             continue;
         }
@@ -1522,10 +1574,18 @@ fn eval_bright_dot_candidates(
             continue;
         }
 
+        let projected_only = !regular || dv < bright_delta;
+        if projected_only && !filled_dot_ellipse(
+            labels, w, id as i32, [x, y, bw, bh], sx as f64 / area_f, sy as f64 / area_f,
+        ) {
+            push_diag(false, dv, min_dc, Some("shape"));
+            continue;
+        }
         push_diag(true, dv, min_dc, None);
         out.push(DotCandidate {
             dot: (dx, dy, area),
-            painted: false,
+            primary: primary && !projected_only,
+            projected_only,
             contrast_margin: dv - bright_delta,
             fill_rate,
             aspect,
@@ -1534,6 +1594,7 @@ fn eval_bright_dot_candidates(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_dot_on_mask(
     frame: &Frame,
     query: DotQuery,
@@ -1542,6 +1603,7 @@ fn find_dot_on_mask(
     region_scratch: &mut RegionScratch,
     mask: &[u8],
     accept: &impl Fn(f64, f64) -> bool,
+    on_painted: impl FnOnce((f64, f64, i32), [i32; 4], usize, &[i32]),
 ) -> Option<(f64, f64, i32)> {
     let DotQuery {
         cx,
@@ -1568,7 +1630,9 @@ fn find_dot_on_mask(
             mask,
             min_dot_area,
             max_dot_area,
-            accept,
+            None,
+            &|x, y, _| accept(x, y),
+            &|_, _, _, _| false,
             None,
         );
         return cands
@@ -1661,29 +1725,19 @@ fn find_dot_on_mask(
                 continue;
             }
         }
-        let ellipse = |emx: f64, emy: f64| {
-            (y..y + bh).all(|yy| {
-                let dy_n = (f64::from(yy) - emy) / ry;
-                (x..x + bw).all(|xx| {
-                    let radial = ((f64::from(xx) - emx) / rx).hypot(dy_n);
-                    let filled = labels[yy as usize * w + xx as usize] == id as i32;
-                    filled == (radial <= 1.) || (radial - 1.).abs() * ry <= 1.
-                })
-            })
-        };
-        let ellipse = ellipse(mx, my)
-            || ellipse(
-                sx_acc as f64 / f64::from(area),
-                sy_acc as f64 / f64::from(area),
-            );
-        if ellipse {
+        if filled_dot_ellipse(
+            labels, w, id as i32, [x, y, bw, bh], sx_acc as f64 / f64::from(area), sy_acc as f64 / f64::from(area),
+        ) {
             if nearest.is_some() {
                 return None;
             }
-            nearest = Some((dx, dy, area));
+            nearest = Some(((dx, dy, area), id));
         }
     }
-    nearest
+    let (dot, id) = nearest?;
+    let [x, y, bw, bh, _] = regions.stats[id];
+    on_painted(dot, [x, y, bw, bh], id, labels);
+    Some(dot)
 }
 
 /// R2 (B6): Multi-scale photometric bandwidth + elliptical kernel/ring soft-argmax subpixel refinement.
@@ -1857,9 +1911,12 @@ fn find_target_dot(
     cfg: &Config,
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
-    accept: &impl Fn(f64, f64) -> bool,
+    axis_pixel: Option<(i32, i32)>,
+    accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
+    let accept = &|x, y| accepts_position(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
@@ -1912,25 +1969,36 @@ fn find_target_dot(
             region_scratch,
             &painted_mask,
             accept,
+            |dot, bbox, id, labels| {
+                // The ink decision is already final. Measure its ring for the report only.
+                let mut count = 0usize;
+                let mut sum_v = 0i64;
+                let mut sum = [0i64; 3];
+                visit_dot_ring(frame, bounds, labels, id, bbox, |_, _, p| {
+                    count += 1;
+                    sum_v += i64::from(p[0].max(p[1]).max(p[2]));
+                    for c in 0..3 {
+                        sum[c] += i64::from(p[c]);
+                    }
+                });
+                // Accepted ink lies strictly inside the search ROI, so the ring is nonempty.
+                let contrast = |sum: i64| 245.0 - sum as f64 / count as f64;
+                let [x, y, bw, bh] = bbox;
+                diags.push(DotCandidateDiagnostics {
+                    cx: dot.0,
+                    cy: dot.1,
+                    bbox: [x0 + x, y0 + y, bw, bh],
+                    area: dot.2,
+                    aspect: f64::from(bw) / f64::from(bh),
+                    fill_rate: f64::from(dot.2) / (f64::from(bw) * f64::from(bh)),
+                    outer_ring_dv: contrast(sum_v),
+                    outer_ring_min_dc: contrast(*sum.iter().max().unwrap()),
+                    midline_dy: dot.1 - ty_est,
+                    accepted: true,
+                    reject_reason: None,
+                });
+            },
         ) {
-            diags.push(DotCandidateDiagnostics {
-                cx: dot.0,
-                cy: dot.1,
-                bbox: [
-                    dot.0.round() as i32 - 4,
-                    dot.1.round() as i32 - 3,
-                    9,
-                    6,
-                ],
-                area: dot.2,
-                aspect: 1.5,
-                fill_rate: 0.785,
-                outer_ring_dv: 20.0,
-                outer_ring_min_dc: 20.0,
-                midline_dy: dot.1 - ty_est,
-                accepted: true,
-                reject_reason: None,
-            });
             return Some(dot);
         }
     }
@@ -1947,7 +2015,9 @@ fn find_target_dot(
         mask,
         min_dot_area,
         max_dot_area,
-        accept,
+        axis_pixel,
+        accepts_position,
+        projected_marker,
         Some(diags),
     );
     for d in diags.iter_mut() {
@@ -1955,9 +2025,8 @@ fn find_target_dot(
     }
 
     // B5: 30-degree perspective-axis multi-candidate selection.
-    let best = cands
-        .into_iter()
-        .filter(|c| (c.dot.0 - chosen.x).hypot(c.dot.1 - chosen.y) <= radius)
+    let in_range = cands.iter().filter(|c| (c.dot.0 - chosen.x).hypot(c.dot.1 - chosen.y) <= radius);
+    let best = in_range.clone().filter(|c| !c.projected_only)
         .max_by(|a, b| {
             let score = |c: &DotCandidate| {
                 let cross_to_piece_axis =
@@ -1967,11 +2036,17 @@ fn find_target_dot(
                     - 0.6 * cross_to_piece_axis
                     - 0.25 * (c.dot.1 - ty_est).abs()
             };
-            score(a).total_cmp(&score(b))
+            a.primary.cmp(&b.primary).then_with(|| score(a).total_cmp(&score(b)))
+        })
+        .or_else(|| {
+            // No regular dot qualified. Two projected discs are ambiguous.
+            let mut projected = in_range;
+            let only = projected.next()?;
+            projected.next().is_none().then_some(only)
         })?;
 
     // B6: Multi-scale photometric bandwidth + elliptical ring soft-argmax refinement.
-    let (rx, ry) = if !best.painted {
+    let (rx, ry) = if best.primary {
         refine_dot_soft_argmax(frame, best.dot.0, best.dot.1, slope, scale_x, accept)
     } else {
         (best.dot.0, best.dot.1)
@@ -2004,6 +2079,7 @@ pub fn find_dot_near(
 
 struct TargetCandidate {
     block: Block,
+    marker_chord: Option<(usize, usize)>,
     strict: bool,
     small: bool,
     degenerate: bool,
@@ -2019,8 +2095,8 @@ enum TargetSelection {
         block: Block,
         strict: bool,
     },
-    Missing,
-    UnresolvedShadow,
+    Missing { detached: Option<[Option<[i32; 4]>; 2]> },
+    Ambiguous,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2049,6 +2125,12 @@ fn find_target(
     let min_area = cfg.f("block_min_area_ratio") * (w * h);
     let max_area = cfg.f("block_max_area_ratio") * (w * h);
     let low_gate = cfg.f("low_ratio_gate");
+    let foot_bottom_y = if piece.bbox[3] > 0 {
+        f64::from(piece.bbox[1] + piece.bbox[3])
+    } else {
+        piece.y
+    };
+    let mut origin = None;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
         let [mut bx, mut by, mut bw, mut bh, mut area] = stats;
@@ -2156,7 +2238,47 @@ fn find_target(
                 y = cy;
             }
         }
+        // A threshold cut inside a translucent ring has no visible edge above the apparent face.
+        let top = &guard.mask[..parts.width];
+        let foot_x = piece.x.round();
+        let aim_x = x.round();
+        let mirror_x = (2.0 * piece.x - x).round();
+        if by > 0
+            && [foot_x, aim_x, mirror_x].into_iter().all(|v| (0.0..w).contains(&v))
+            && (top_y..top_y + eff_height).contains(&foot_bottom_y)
+        {
+            let (fx, ax, mx) = (foot_x as usize, aim_x as usize, mirror_x as usize);
+            let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * parts.width + x];
+            let ty = by as usize;
+            let glow: [u8; 3] = pixel(ax, ty);
+            let threshold_edge = y == top_y
+                && block_mask[ty * parts.width + ax] != 0
+                && block_mask[(ty - 1) * parts.width + ax] == 0;
+            if top[fx] == 0
+                && top[ax] != 0
+                && glow.iter().zip(row_bg_bgr_at(frame, row_bg, ty)).all(|(&v, bg)| v > bg)
+                && glow.iter().zip(pixel(ax, ty - 1)).all(|(&v, above)| v.abs_diff(above) <= 1)
+                && (threshold_edge
+                    || (top[mx] != 0
+                        && (foot_bottom_y as usize..(by + bh) as usize)
+                            .take_while(|&row| block_mask[row * parts.width + fx] != 0)
+                            .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)))
+            {
+                origin = Some([bx, by, bw, bh]);
+                continue;
+            }
+        }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
+        let degenerate = top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
+        // Measure only the component span beneath the visible apex. It never enters target ranking.
+        let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
+            let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
+            guard.mask.chunks_exact(parts.width).nth(row).and_then(|band| {
+                segments(band).find(|&(l, r)| l as f64 <= x && x <= r as f64)
+            })
+        } else {
+            None
+        };
         candidates.push(TargetCandidate {
             block: Block {
                 x,
@@ -2169,7 +2291,8 @@ fn find_target(
             },
             strict: strict && !bottle_shadow,
             small,
-            degenerate: top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0),
+            degenerate,
+            marker_chord,
             along,
             cross_ratio: cross / along.abs().max(1.0),
             model: face.model,
@@ -2177,18 +2300,15 @@ fn find_target(
             bottle_shadow,
         });
     }
-    drop(parts);
-
     let min_dist = cfg.f("min_jump_dist_ratio") * w;
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
-    let foot_bottom_y = if piece.bbox[3] > 0 {
-        f64::from(piece.bbox[1] + piece.bbox[3])
-    } else {
-        piece.y
-    };
     let max_y = foot_bottom_y - cfg.f("target_min_up_ratio") * h;
-    // Preserve the three Python passes and their stable component-order ties.
+    // Prefer a face whose bounding rectangle meets the jump axis, then the nearer candidate.
+    let misses_axis = |b: &Block| {
+        let axis_y = piece.y - (b.x - piece.x).abs() * slope;
+        (b.y - axis_y).abs() > (b.y - b.top_y) + 0.5 * b.top_width * slope
+    };
     let choose = |tier: u8, min: f64, ratio: f64| {
         candidates
             .iter()
@@ -2206,7 +2326,8 @@ fn find_target(
             .min_by(|a, b| {
                 a.degenerate
                     .cmp(&b.degenerate)
-                    .then(a.along.total_cmp(&b.along))
+                    .then_with(|| misses_axis(&a.block).cmp(&misses_axis(&b.block)))
+                    .then_with(|| a.along.total_cmp(&b.along))
             })
     };
     let (mut lower, mut ratio) = (min_dist, cross_limit);
@@ -2218,7 +2339,10 @@ fn find_target(
             choose(2, lower, ratio)
         });
     let Some(selected) = selected else {
-        return Ok(TargetSelection::Missing);
+        let detached = origin.map(|bbox| crate::special_blocks::detached_regions(
+            frame, row_bg, piece, bbox, &parts.stats[1..], cfg,
+        ));
+        return Ok(TargetSelection::Missing { detached });
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
@@ -2249,7 +2373,7 @@ fn find_target(
                 && 255.0 * spread <= cfg.f("block_white_sat_max") * value
         });
         if !white {
-            return Ok(TargetSelection::UnresolvedShadow);
+            return Ok(TargetSelection::Ambiguous);
         }
         let on_face = |x, y| {
             let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
@@ -2287,7 +2411,7 @@ fn find_target(
                 strict: false,
             });
         }
-        return Ok(TargetSelection::UnresolvedShadow);
+        return Ok(TargetSelection::Ambiguous);
     }
 
     let width = chosen.bbox[2] as f64;
@@ -2352,7 +2476,7 @@ fn find_target(
                         && 255.0 * spread <= cfg.f("block_white_sat_max") * value
                 });
                 if !white {
-                    return Ok(TargetSelection::UnresolvedShadow);
+                    return Ok(TargetSelection::Ambiguous);
                 }
                 let on_face = |x, y| {
                     let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
@@ -2391,7 +2515,7 @@ fn find_target(
                     });
                 }
             }
-            return Ok(TargetSelection::UnresolvedShadow);
+            return Ok(TargetSelection::Ambiguous);
         }
     }
     let aspect = cfg.f("item_rescue_min_aspect");
@@ -2447,24 +2571,57 @@ fn find_target(
             // B4: Vertical / perspective midline gating.
             let ty_est = chosen.top_y + 0.5 * chosen.top_width.min(width) * slope;
             let horiz_lim = (0.45 * chosen.top_width).max(16.0 * scale_x);
-            let valid = |dx: f64, dy: f64| {
-                if dy >= max_y {
-                    return false;
-                }
-                if (dy - ty_est).abs() / scale_y > 20.0 {
+            let observed = selected.marker_chord.and_then(|(l, r)| {
+                let span = (r - l + 1) as f64;
+                let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+                let probe = Block { top_width: span, ..chosen.clone() };
+                (span > chosen.top_width
+                    && span <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&axis_y)
+                    && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
+                    .then_some((l, r, span, axis_y))
+            });
+            let reachable = |dx: f64, dy: f64| {
+                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+            };
+            let valid = |dx: f64, dy: f64, at_axis: bool| {
+                let span = if at_axis {
+                    let Some((l, r, span, _)) = observed else { return false };
+                    if !(l as f64..=r as f64).contains(&dx) {
+                        return false;
+                    }
+                    span
+                } else {
+                    chosen.top_width.min(width)
+                };
+                let midline = chosen.top_y + 0.5 * span * slope;
+                if (dy - midline).abs() / scale_y > 20.0 {
                     return false;
                 }
                 if dy < chosen.top_y - 4.0 * scale_y {
                     return false;
                 }
-                if dy > chosen.top_y + chosen.top_width.min(width) * slope + 8.0 * scale_y {
+                if dy > chosen.top_y + span * slope + 8.0 * scale_y {
                     return false;
                 }
                 if (dx - chosen.x).abs() > horiz_lim {
                     return false;
                 }
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+                reachable(dx, dy)
+            };
+            // The rendered landing disc is 18 px wide at reference scale. The jump
+            // diagonal must cross that disc on the upper face of the selected block.
+            let projected_marker = |x: f64, y: f64, bw: i32, bh: i32| {
+                let rx = 0.5 * f64::from(bw);
+                let ry = 0.5 * f64::from(bh);
+                let axis_y = piece.y - (x - piece.x).abs() * slope;
+                (rx - 9.0 * scale_x).abs() <= 1.0
+                    && (ry - rx * slope).abs() <= 1.0
+                    && (y - axis_y).abs() <= ry.hypot(rx * slope)
+                    && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
+                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&y)
+                    && reachable(x, y)
             };
 
             if let Some(dot) = find_target_dot(
@@ -2478,7 +2635,9 @@ fn find_target(
                 cfg,
                 scratch.region,
                 scratch.dot_mask,
+                observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
                 &valid,
+                &projected_marker,
                 &mut diag.dot_candidates,
             ) {
                 chosen.x = dot.0;
@@ -2910,7 +3069,7 @@ impl Vision {
         }
         out.piece = self.find_piece(frame, &mut out.piece_mask, &mut out.block_mask)?;
         out.target = None;
-        out.unresolved_target_shadow = false;
+        out.ambiguous_target = false;
         if want_target {
             self.complete_target(frame, out)?;
         }
@@ -2970,20 +3129,21 @@ impl Vision {
                 (max_y - top_y).max(8),
             ];
             match selection {
-                TargetSelection::UnresolvedShadow => {
-                    d.unresolved_target_shadow = true;
+                TargetSelection::Ambiguous => {
+                    d.ambiguous_target = true;
                     d.target = None;
                 }
-                TargetSelection::Missing => {
-                    d.unresolved_target_shadow = false;
-                    if let Some(spec) = crate::special_blocks::recover_special_target(
-                        frame,
-                        row_bg,
-                        &d.block_mask,
-                        p,
-                        search_roi,
-                        &self.cfg,
-                    ) {
+                TargetSelection::Missing { detached } => {
+                    let regions = detached.unwrap_or([Some(search_roi), None]);
+                    let special = regions.into_iter().flatten().filter_map(|roi| {
+                        let hit = crate::special_blocks::recover_special_target(
+                            frame, row_bg, &d.block_mask, p, None, roi, &self.cfg,
+                        )?;
+                        let [x, y, w, h] = hit.block.bbox;
+                        (detached.is_none() || (x >= roi[0] && y >= roi[1]
+                            && x + w <= roi[0] + roi[2] && y + h <= roi[1] + roi[3])).then_some(hit)
+                    }).min_by(|a, b| b.confidence.total_cmp(&a.confidence));
+                    if let Some(spec) = special {
                         self.last_target_bonus = spec.bonus;
                         diag.special_kind = Some(spec.kind);
                         diag.bonus = spec.bonus;
@@ -2993,13 +3153,14 @@ impl Vision {
                     } else {
                         d.target = None;
                     }
+                    d.ambiguous_target = detached.is_some() && d.target.is_none();
                 }
                 TargetSelection::Found {
                     block: mut chosen,
                     strict: chosen_strict,
                     ..
                 } => {
-                    d.unresolved_target_shadow = false;
+                    d.ambiguous_target = false;
                     let scale_x = frame.width as f64 / 553.0;
                     // Fragment recovery if target is small/fragmented (e.g. single cube sticker/awning stripe).
                     let fragmented = !chosen_strict
@@ -3007,19 +3168,20 @@ impl Vision {
                         || (chosen.bbox[2] as f64)
                             < self.cfg.f("block_min_width_ratio") * frame.width as f64;
                     let mut recovered = false;
-                    if fragmented {
+                    if fragmented && chosen.dot.is_none() {
                         if let Some(spec) = crate::special_blocks::recover_special_target(
                             frame,
                             row_bg,
                             &d.block_mask,
                             p,
+                            Some(&chosen),
                             search_roi,
                             &self.cfg,
                         ) {
                             let [cx, cy, cw, ch] = chosen.bbox;
                             let [sx, sy, sw, sh] = spec.block.bbox;
                             let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
-                            if overlaps && chosen.dot.is_none() {
+                            if overlaps {
                                 self.last_target_bonus = spec.bonus;
                                 diag.special_kind = Some(spec.kind);
                                 diag.bonus = spec.bonus;
@@ -3034,6 +3196,7 @@ impl Vision {
                         if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
+                            p,
                             &chosen,
                             &self.cfg,
                         ) {
@@ -3247,7 +3410,7 @@ mod dark_board_tests {
                 serde_json::json!(sampled.target),
                 serde_json::json!(d.target)
             );
-            assert_eq!(sampled.unresolved_target_shadow, d.unresolved_target_shadow);
+            assert_eq!(sampled.ambiguous_target, d.ambiguous_target);
             assert_eq!(screen.dark_board_score(&f, &cfg, &sampled), Some(3458));
             assert!(
                 clear_dark_board(&f, &d, &cfg),
@@ -3565,7 +3728,7 @@ mod tests {
                 let cap = seen.target.unwrap();
                 assert!(cap.area <= cap.bbox[2] * cap.bbox[3], "{name}: area exceeds bounds");
                 assert!(
-                    !seen.unresolved_target_shadow && cap.dot.is_some() == dots,
+                    !seen.ambiguous_target && cap.dot.is_some() == dots,
                     "{name}, dots={dots}"
                 );
                 assert!((cap.x - x as f64).hypot(cap.y - y as f64) <= 2.);
@@ -3584,7 +3747,7 @@ mod tests {
                 assert!(
                     rejected.piece.is_some()
                         && rejected.target.is_none()
-                        && rejected.unresolved_target_shadow,
+                        && rejected.ambiguous_target,
                     "{name}, dots={dots}"
                 );
                 covered.bgr.fill(200);
@@ -3599,7 +3762,7 @@ mod tests {
                 assert!(
                     missing.piece.is_some()
                         && missing.target.is_none()
-                        && !missing.unresolved_target_shadow
+                        && !missing.ambiguous_target
                 );
             }
         }
@@ -3820,6 +3983,31 @@ mod tests {
     }
 
     #[test]
+    fn painted_marker_report_matches_ink_on_a_brighter_face() -> Result<(), String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/skin-gold-cardboard-bonus.png");
+        let before = Frame::read(&path)?;
+        let mut vision = Vision::new(&Config::default(), "cpu")?;
+        let det = vision.detect(&before)?;
+        let report = vision.last_target_diag().unwrap();
+        let [marker] = report.dot_candidates.as_slice() else {
+            panic!("expected one painted marker");
+        };
+        assert!(marker.accepted);
+        assert_eq!(
+            det.target.unwrap().dot,
+            Some((marker.cx, marker.cy, marker.area))
+        );
+        assert_eq!((marker.bbox, marker.area), ([369, 509, 18, 10], 145));
+        assert_eq!(marker.aspect, 18.0 / 10.0);
+        assert_eq!(marker.fill_rate, 145.0 / 180.0);
+        // The two-pixel ring has 128 pixels. Red is the brightest channel throughout.
+        assert_eq!(marker.outer_ring_dv, 245.0 - 32051.0 / 128.0);
+        assert_eq!(marker.outer_ring_min_dc, marker.outer_ring_dv);
+        Ok(())
+    }
+
+    #[test]
     fn narrow_and_full_width_diamond_dots_unlocked() {
         let cfg = Config::default();
         let slope = cfg.f("axis_slope");
@@ -3828,7 +4016,7 @@ mod tests {
         // 1. Narrow pylon fixture (bw = 91 < 120): unlocked by center_dot_min_block_width = 40.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures/skin-gold-narrow-pylon.png");
-        let narrow_frame = Frame::read(&path).unwrap();
+        let mut narrow_frame = Frame::read(&path).unwrap();
         let narrow_det = vision.detect(&narrow_frame).unwrap();
         let narrow_tgt = narrow_det.target.expect("narrow pylon target");
         assert!(narrow_tgt.bbox[2] < 120);
@@ -3843,6 +4031,12 @@ mod tests {
             narrow_tgt.x,
             narrow_tgt.y
         );
+
+        // A nearer upright decoration misses the jump axis. Keep the narrow pylon's marker.
+        draw_dot_ellipse(&mut narrow_frame, 330.0, 622.0, 44.0, 55.0, [140, 160, 75]);
+        vision.reset_prior();
+        let competing = vision.detect(&narrow_frame).unwrap().target.unwrap();
+        assert_eq!(competing.dot, narrow_tgt.dot);
 
         // 2. Full-width diamond (top_width >= bw): unlocked by ratio <= 1.0 + 2*scale_x.
         let mut full_frame = make_synthetic_frame(553, 1050, [195, 200, 210]);
@@ -3870,6 +4064,30 @@ mod tests {
             full_tgt.x,
             full_tgt.y
         );
+    }
+
+    #[test]
+    fn saturated_face_uses_only_a_unique_projected_dot() {
+        let cfg = Config::default();
+        let mut vision = Vision::new(&cfg, "cpu").unwrap();
+        let mut platform = make_synthetic_frame(553, 1050, [200, 205, 210]);
+        draw_pawn_for_test(&mut platform, 160, 640);
+        // Red is nearly as bright as the white dots, so ordinary brightness contrast is low.
+        draw_diamond_for_test(
+            &mut platform, 360.0, 520.0, 70.0, cfg.f("axis_slope"), [70, 145, 245], [50, 80, 140],
+        );
+
+        let dots = [(350.0, 516.0), (370.0, 505.0)];
+        for visible in [&dots[..1], &dots[1..], &dots[..]] {
+            let mut frame = platform.clone();
+            for &(x, y) in visible {
+                draw_dot_ellipse(&mut frame, x, y, 9.0, 5.0, [249; 3]);
+            }
+            vision.reset_prior();
+            let target = vision.detect(&frame).unwrap().target.expect("diamond target");
+            let expected = (visible.len() == 1).then_some(visible[0]);
+            assert_eq!(target.dot.map(|_| (target.x, target.y)), expected, "visible {visible:?}");
+        }
     }
 
     #[test]
@@ -3977,6 +4195,30 @@ mod tests {
         let tgt = det.target.unwrap();
         assert!(tgt.dot.is_some());
         assert!((tgt.x - 364.3).abs() <= 1.5 && (tgt.y - 521.4).abs() <= 1.5);
+    }
+
+    #[test]
+    fn finite_top_chord_requires_both_edges_to_reach_full_width() {
+        let (w, h, bw) = (128, 32, 107);
+        for notch in [0, 8] {
+            let mut mask = vec![0u8; w * h];
+            for y in 0..h {
+                // A seven-pixel top widens by just over two pixels per side per row.
+                let half = 3 + 25 * y.min(24) / 12;
+                let left = 64 - half + if y == 18 { notch } else { 0 };
+                mask[y * w + left..=y * w + 64 + half].fill(1);
+            }
+            let face = face_center_on_mask_ext(&mask, w, 0, bw, h, 0.5, None).unwrap();
+            if notch == 0 {
+                assert_eq!(
+                    (face.model, face.x, face.y, face.top_width),
+                    ("diamond", 64.0, 24.0, bw as f64)
+                );
+            } else {
+                // The right edge and widest row still match, but the left edge breaks early.
+                assert!(face.y < 24.0 && face.top_width < bw as f64);
+            }
+        }
     }
 
     #[test]
@@ -4172,6 +4414,84 @@ mod tests {
     }
 
     #[test]
+    fn starting_ring_cannot_become_the_next_platform() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/skin-gold-narrow-pylon.png");
+        let mut frame = Frame::read(&path).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        let clean = vision.detect(&frame).unwrap().target.unwrap();
+        let mut left_arc = frame.clone();
+        // Draw the translucent elliptical band measured on a landed pawn.
+        for (i, pixel) in frame.bgr.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let x = (i % frame.width) as f64 - 166.0;
+            let y = (i / frame.width) as f64 - 622.0;
+            if (x / 134.0).powi(2) + (y / 77.0).powi(2) <= 1.0
+                && (x / 98.0).powi(2) + (y / 57.0).powi(2) >= 1.0
+            {
+                for c in pixel.iter_mut() {
+                    *c = (0.57 * f64::from(*c) + 0.43 * 255.0).round_ties_even() as u8;
+                }
+                if x <= -78.0 {
+                    left_arc.bgr[i * 3..i * 3 + 3].copy_from_slice(pixel);
+                }
+            }
+        }
+        for input in [&frame, &left_arc] {
+            vision.reset_prior();
+            let with_ring = vision.detect(input).unwrap().target.unwrap();
+            assert_eq!((with_ring.x, with_ring.y), (clean.x, clean.y));
+        }
+
+        // Leave the starting platform and its ring visible, but remove the remote target.
+        for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(410).take(230) {
+            let background = [row[0], row[1], row[2]];
+            row[315 * 3..].as_chunks_mut::<3>().0.fill(background);
+        }
+        let small_capture = |source: &Frame| {
+            let mut small = Config::default();
+            small.0["window_ref_width"] = 360.into();
+            small.0["window_ref_height"] = 684.into();
+            source.resized_for_recognition(&small).unwrap().0.unwrap()
+                .for_recognition(&Config::default()).unwrap()
+        };
+        for input in [&frame, &small_capture(&frame)] {
+            vision.reset_prior();
+            let alone = vision.detect(input).unwrap();
+            assert!(alone.piece.is_some() && alone.target.is_none() && alone.ambiguous_target,
+                "empty ring: {:?}, ambiguous={}", alone.target, alone.ambiguous_target);
+        }
+
+        // Three disconnected awning stripes are too small for the ordinary block pass.
+        for y in 495..513 {
+            for (x, color) in [(354, [35, 35, 235]), (366, [35, 225, 245]), (378, [35, 35, 235])] {
+                frame.bgr[(y * frame.width + x) * 3..][..8 * 3]
+                    .as_chunks_mut::<3>().0.fill(color);
+            }
+        }
+        for input in [&frame, &small_capture(&frame)] {
+            vision.reset_prior();
+            let with_store = vision.detect(input).unwrap();
+            assert!(!with_store.ambiguous_target);
+            let store = with_store.target.unwrap();
+            assert!(points_close((store.x, store.y), (370.0, 504.0), 2.0));
+            assert_eq!(
+                vision.last_target_bonus(),
+                Some(crate::special_blocks::BonusBlock::ConvenienceStore)
+            );
+        }
+
+        // A one-level antialiased lip crosses the same mask threshold on a real platform.
+        let mut pale = make_synthetic_frame(553, 1050, [200; 3]);
+        draw_pawn_for_test(&mut pale, 160, 640);
+        for (cy, shade) in [(567.0, 215), (568.0, 216)] {
+            draw_diamond_for_test(&mut pale, 265.0, cy, 82.0, 0.5774, [shade; 3], [170; 3]);
+        }
+        vision.reset_prior();
+        let platform = vision.detect(&pale).unwrap().target.expect("pale diamond");
+        assert!(points_close((platform.x, platform.y), (265.0, 568.0), 2.0));
+    }
+
+    #[test]
     fn d1_ripple_ring_detection_and_vector_stable() {
         let cfg = Config::default();
         let slope = cfg.f("axis_slope");
@@ -4342,7 +4662,7 @@ mod tests {
             vision.reset_prior();
             let det = vision.detect(f).unwrap();
             assert!(
-                !det.unresolved_target_shadow,
+                !det.ambiguous_target,
                 "{label}: must not trigger unresolved BottleShadow"
             );
             let tgt = det.target.expect("target must remain detected");

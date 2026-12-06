@@ -1468,7 +1468,7 @@ mod tests {
         let d1 = Detection {
             piece: Some(p1.clone()),
             target: None,
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: mask1,
         };
@@ -1564,7 +1564,7 @@ mod tests {
         let d1 = Detection {
             piece: Some(p1.clone()),
             target: None,
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: vec![0; w * h],
         };
@@ -1629,7 +1629,7 @@ mod tests {
         let d1 = Detection {
             piece: Some(p1.clone()),
             target: None,
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: mask1,
         };
@@ -1676,7 +1676,7 @@ mod tests {
         let d1 = Detection {
             piece: Some(p1.clone()),
             target: None,
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: vec![0; w * h],
         };

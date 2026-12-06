@@ -47,7 +47,9 @@ pub(crate) struct Records {
     /// Baseline for one jump. A missing or late score update breaks the delta chain.
     pub prev: Option<i32>,
     /// Same-game lower bound, including across unreadable jumps.
-    pub last_known_score: Option<i32>,
+    last_known_score: Option<i32>,
+    /// Expected HUD total and combo if the last platform pays before the next press.
+    delayed_bonus: Option<(i32, i32)>,
     pub streak: i32,
     pub stalled: i32,
     best_streak: i32,
@@ -71,6 +73,7 @@ impl Records {
             index: 0,
             prev: None,
             last_known_score: None,
+            delayed_bonus: None,
             streak: 0,
             stalled: 0,
         }
@@ -85,9 +88,32 @@ impl Records {
         // Seeing the pre-gap value again does not recover a missing jump's score.
         self.prev = score.filter(|_| self.prev.is_some() || score != self.last_known_score);
         self.last_known_score = score.or(self.last_known_score);
+        self.delayed_bonus = None;
         self.streak = 0;
         self.stalled = 0;
     }
+    pub fn confirm_takeoff(&mut self, score: i32) {
+        if let Some((_, streak)) = self
+            .delayed_bonus
+            .take()
+            .filter(|&(total, _)| total == score)
+        {
+            self.prev = Some(score);
+            self.streak = streak;
+            self.update_bests(score);
+        }
+    }
+
+    fn update_bests(&mut self, score: i32) {
+        self.best_score = Some(self.best_score.map_or(score, |old| old.max(score)));
+        self.best_streak = self.best_streak.max(self.streak);
+    }
+
+    pub fn score_floor(&self) -> Option<i32> {
+        // A takeoff adjustment applies to this press until a landing confirms the new floor.
+        self.prev.or(self.last_known_score)
+    }
+
     pub fn judge(&mut self, result: &'static str, score: Option<i32>, cap: i32) -> Outcome {
         self.judge_with_bonus(result, score, cap, None).0
     }
@@ -109,24 +135,28 @@ impl Records {
         expected_bonus: Option<i32>,
     ) -> (Outcome, i32) {
         const KNOWN_BONUSES: [i32; 4] = [30, 15, 10, 5];
-        let score = same_game_score(self.last_known_score, score);
+        let floor = self.score_floor();
+        let score = same_game_score(floor, score);
         let mut hit = None;
         let mut applied_bonus = 0;
+        self.delayed_bonus = None;
         if let ("landed", Some(now)) = (result, score) {
-            let advanced = self.last_known_score != Some(now);
+            let advanced = floor != Some(now);
             if advanced {
                 self.stalled = 0;
                 if let Some(prev) = self.prev {
                     let delta = now - prev;
                     let next_center = self.streak.saturating_add(1).saturating_mul(2).min(cap);
                     let expected = expected_bonus.filter(|&b| b > 0);
-                    let mut resolved = false;
+                    // +6 can mean a third center, or a normal landing (+1) and a +5 reward.
+                    let ambiguous_reward = delta == next_center
+                        && expected == Some(delta - 1)
+                        && intermediate_base_score != prev.checked_add(1);
 
                     if delta == 1 {
                         hit = Some(false);
                         self.streak = 0;
-                        resolved = true;
-                    } else if let Some(mid) = intermediate_base_score {
+                    } else if let Some(mid) = intermediate_base_score.filter(|_| !ambiguous_reward) {
                         let base = mid - prev;
                         let bonus_part = now - mid;
                         let bonus_matches = expected.map_or_else(
@@ -138,22 +168,19 @@ impl Records {
                                 hit = Some(false);
                                 self.streak = 0;
                                 applied_bonus = bonus_part;
-                                resolved = true;
                             } else if base <= 200 && base == next_center {
                                 hit = Some(true);
                                 self.streak = self.streak.saturating_add(1);
                                 applied_bonus = bonus_part;
-                                resolved = true;
                             } else if (4..=cap.min(200)).contains(&base) && base % 2 == 0 {
                                 hit = Some(true);
                                 self.streak = base / 2;
                                 applied_bonus = bonus_part;
-                                resolved = true;
                             }
                         }
                     }
 
-                    if !resolved {
+                    if hit.is_none() && !ambiguous_reward {
                         if let Some(b) = expected {
                             if delta <= b {
                                 if delta <= 200 && delta == next_center {
@@ -213,6 +240,12 @@ impl Records {
                             }
                         }
                     }
+                    if (hit.is_some() || ambiguous_reward) && applied_bonus == 0 {
+                        let streak_if_paid = self.streak.saturating_add(i32::from(ambiguous_reward));
+                        self.delayed_bonus = expected
+                            .and_then(|bonus| now.checked_add(bonus))
+                            .map(|total| (total, streak_if_paid));
+                    }
                 } else {
                     self.streak = 0;
                 }
@@ -221,8 +254,7 @@ impl Records {
             }
             self.prev = advanced.then_some(now);
             self.last_known_score = Some(now);
-            self.best_score = Some(self.best_score.map_or(now, |old| old.max(now)));
-            self.best_streak = self.best_streak.max(self.streak);
+            self.update_bests(now);
         } else if result == "dead" {
             self.resync(None);
         } else {
@@ -439,8 +471,17 @@ mod tests {
         let mut r = Records::new(PathBuf::new());
         r.resync(Some(10));
         assert_eq!(r.judge("landed", Some(10), 32).hit, None);
+        r.confirm_takeoff(10);
         assert_eq!(r.judge("landed", Some(14), 32).hit, None);
         assert_eq!(r.judge("landed", Some(15), 32).hit, Some(false));
+
+        // A missing landing cannot predict a delayed reward or restore the combo.
+        r.resync(Some(98));
+        r.judge_with_bonus("landed", Some(100), 32, Some(5));
+        r.judge("landed", None, 32);
+        r.confirm_takeoff(104);
+        let (outcome, bonus) = r.judge_with_bonus("landed", Some(110), 32, Some(5));
+        assert_eq!((outcome.hit, bonus), (None, 0));
     }
     #[test]
     fn csv_roundtrips_geometry_and_bounded_stats() -> Result<()> {
@@ -624,14 +665,20 @@ mod tests {
         assert_eq!(o_post.hit, Some(true));
         assert_eq!(r_post.streak, 3);
         assert_eq!(b_post, 5);
+        r_post.confirm_takeoff(116);
+        assert_eq!(r_post.prev, Some(111)); // The +5 was already recorded.
 
-        // 2) Center hit (+6) with +5 bonus timing out -> mid=106, now=106.
-        let mut r_timeout = setup_streak_two();
-        let (o_timeout, b_timeout) =
-            r_timeout.judge_with_dwell("landed", Some(106), Some(106), 32, Some(5));
-        assert_eq!(o_timeout.hit, Some(true));
-        assert_eq!(r_timeout.streak, 3);
-        assert_eq!(b_timeout, 0);
+        // 2) A single +6 total cannot distinguish a center from a +1 landing with +5 paid.
+        for mid in [None, Some(106)] {
+            let mut r = setup_streak_two();
+            let (outcome, bonus) = r.judge_with_dwell("landed", Some(106), mid, 32, Some(5));
+            assert_eq!((outcome.hit, bonus), (None, 0));
+            r.confirm_takeoff(111);
+            assert_eq!((r.prev, r.streak), (Some(111), 3));
+            assert_eq!(r.fields()["best_life_score"], 111);
+            assert_eq!(r.judge("landed", Some(112), 32).hit, Some(false));
+            assert_eq!(r.fields()["best_streak"], 3);
+        }
 
         // 3) Off-center (+1) with +5 bonus timing out -> mid=101, now=101.
         let mut r_miss = setup_streak_two();
@@ -640,6 +687,9 @@ mod tests {
         assert_eq!(o_miss.hit, Some(false));
         assert_eq!(r_miss.streak, 0);
         assert_eq!(b_miss, 0);
+        r_miss.resync_same_game(Some(101));
+        r_miss.confirm_takeoff(106);
+        assert_eq!(r_miss.prev, Some(101)); // Resume starts a new observation interval.
     }
     #[test]
     fn bonus_timeout_falls_back_to_next_center() {
