@@ -1872,9 +1872,10 @@ fn find_target_dot(
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
-    accept: &impl Fn(f64, f64, bool) -> bool,
+    accepts_position: &impl Fn(f64, f64, bool) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
+    let accept = &|x, y| accepts_position(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
@@ -1926,7 +1927,7 @@ fn find_target_dot(
             cfg,
             region_scratch,
             &painted_mask,
-            &|x, y| accept(x, y, false),
+            accept,
         ) {
             diags.push(DotCandidateDiagnostics {
                 cx: dot.0,
@@ -1963,7 +1964,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        accept,
+        accepts_position,
         Some(diags),
     );
     for d in diags.iter_mut() {
@@ -1988,7 +1989,7 @@ fn find_target_dot(
 
     // B6: Multi-scale photometric bandwidth + elliptical ring soft-argmax refinement.
     let (rx, ry) = if best.primary {
-        refine_dot_soft_argmax(frame, best.dot.0, best.dot.1, slope, scale_x, &|x, y| accept(x, y, false))
+        refine_dot_soft_argmax(frame, best.dot.0, best.dot.1, slope, scale_x, accept)
     } else {
         (best.dot.0, best.dot.1)
     };
