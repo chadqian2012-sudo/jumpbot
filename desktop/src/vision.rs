@@ -2180,8 +2180,7 @@ fn find_target(
                 y = cy;
             }
         }
-        // A threshold cut through a translucent ring leaves two symmetric arms
-        // across the pawn, with that colour continuing above the apparent top edge.
+        // A threshold cut inside a translucent ring has no visible edge above the apparent face.
         let top = &guard.mask[..parts.width];
         let foot_x = piece.x.round();
         let aim_x = x.round();
@@ -2194,15 +2193,18 @@ fn find_target(
             let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * parts.width + x];
             let ty = by as usize;
             let glow: [u8; 3] = pixel(ax, ty);
+            let threshold_edge = y == top_y
+                && block_mask[ty * parts.width + ax] != 0
+                && block_mask[(ty - 1) * parts.width + ax] == 0;
             if top[fx] == 0
                 && top[ax] != 0
-                && top[mx] != 0
                 && glow.iter().zip(row_bg_bgr_at(frame, row_bg, ty)).all(|(&v, bg)| v > bg)
                 && glow.iter().zip(pixel(ax, ty - 1)).all(|(&v, above)| v.abs_diff(above) <= 1)
-                // Follow uninterrupted raw support past the pixels removed around the pawn.
-                && (foot_bottom_y as usize..(by + bh) as usize)
-                    .take_while(|&row| block_mask[row * parts.width + fx] != 0)
-                    .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)
+                && (threshold_edge
+                    || (top[mx] != 0
+                        && (foot_bottom_y as usize..(by + bh) as usize)
+                            .take_while(|&row| block_mask[row * parts.width + fx] != 0)
+                            .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)))
             {
                 origin = Some([bx, by, bw, bh]);
                 continue;
@@ -4286,6 +4288,7 @@ mod tests {
         let mut frame = Frame::read(&path).unwrap();
         let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
         let clean = vision.detect(&frame).unwrap().target.unwrap();
+        let mut left_arc = frame.clone();
         // Draw the translucent elliptical band measured on a landed pawn.
         for (i, pixel) in frame.bgr.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let x = (i % frame.width) as f64 - 166.0;
@@ -4293,14 +4296,19 @@ mod tests {
             if (x / 134.0).powi(2) + (y / 77.0).powi(2) <= 1.0
                 && (x / 98.0).powi(2) + (y / 57.0).powi(2) >= 1.0
             {
-                for c in pixel {
+                for c in pixel.iter_mut() {
                     *c = (0.57 * f64::from(*c) + 0.43 * 255.0).round_ties_even() as u8;
+                }
+                if x <= -78.0 {
+                    left_arc.bgr[i * 3..i * 3 + 3].copy_from_slice(pixel);
                 }
             }
         }
-        vision.reset_prior();
-        let with_ring = vision.detect(&frame).unwrap().target.unwrap();
-        assert_eq!((with_ring.x, with_ring.y), (clean.x, clean.y));
+        for input in [&frame, &left_arc] {
+            vision.reset_prior();
+            let with_ring = vision.detect(input).unwrap().target.unwrap();
+            assert_eq!((with_ring.x, with_ring.y), (clean.x, clean.y));
+        }
 
         // Leave the starting platform and its ring visible, but remove the remote target.
         for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(410).take(230) {
@@ -4339,6 +4347,16 @@ mod tests {
                 Some(crate::special_blocks::BonusBlock::ConvenienceStore)
             );
         }
+
+        // A one-level antialiased lip crosses the same mask threshold on a real platform.
+        let mut pale = make_synthetic_frame(553, 1050, [200; 3]);
+        draw_pawn_for_test(&mut pale, 160, 640);
+        for (cy, shade) in [(567.0, 215), (568.0, 216)] {
+            draw_diamond_for_test(&mut pale, 265.0, cy, 82.0, 0.5774, [shade; 3], [170; 3]);
+        }
+        vision.reset_prior();
+        let platform = vision.detect(&pale).unwrap().target.expect("pale diamond");
+        assert!(points_close((platform.x, platform.y), (265.0, 568.0), 2.0));
     }
 
     #[test]
