@@ -2981,6 +2981,7 @@ impl Vision {
                         row_bg,
                         &d.block_mask,
                         p,
+                        None,
                         search_roi,
                         &self.cfg,
                     ) {
@@ -3013,6 +3014,7 @@ impl Vision {
                             row_bg,
                             &d.block_mask,
                             p,
+                            Some(&chosen),
                             search_roi,
                             &self.cfg,
                         ) {
@@ -3034,6 +3036,7 @@ impl Vision {
                         if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
+                            p,
                             &chosen,
                             &self.cfg,
                         ) {

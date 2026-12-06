@@ -946,59 +946,27 @@ mod tests {
 
     #[test]
     fn holdout_promotion_passes_on_true_nonlinear_residual_and_rejects_noise() {
-        // 1. Pure zero-mean noise must NOT promote.
+        let mut signal_agent = ResidualAgent::default();
         let mut noise_agent = ResidualAgent::default();
         let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
-        for i in 0..75 {
-            let d = 140.0 + (i as f64) * 3.0;
-            let f = build_features(&ResidualFeatureInput {
-                d_eff: d,
-                dir_right: i % 2 == 0,
-                top_width: 110.0,
-                bbox_w: 150.0,
-                bbox_h: 140.0,
-                scale_x: 1.0,
-                scale_y: 1.0,
-                cross_vec: ((i % 7) as f64 - 3.0) * 2.0,
-                white_bg_dist: 30.0,
-                is_ellipse: i % 3 == 0,
-                shadow_stripped: false,
-            });
-            let noise = rng.next_signed_unit() * 1.8;
-            let sample = CleanResidualSample {
-                features: f,
-                target_residual_ms: noise,
-                physics_hold_ms: 500.0,
-                source: CleanTruthSource::ClosedLoopE1,
-            };
-            noise_agent.push_sample(sample);
-        }
-        let noise_outcome = noise_agent.evaluate_promotion();
-        assert!(noise_outcome.evaluated);
-        assert!(!noise_outcome.promoted, "noise must be rejected: {noise_outcome:?}");
-        assert!(!noise_agent.is_promoted());
-
-        // 2. True nonlinear residual must pass chronological 2/3-train / 1/3-holdout gate.
-        let mut signal_agent = ResidualAgent::default();
         for i in 0..90 {
-            let d = 140.0 + (i % 30) as f64 * 8.0;
+            // Train on either side of each distance, then validate at the midpoint.
+            let offset = [-2.0, 2.0, 0.0][i / 30];
             let dir_right = i % 2 == 0;
             let is_ellipse = i % 3 == 0;
-            let cross = ((i % 5) as f64 - 2.0) * 4.0;
             let f = build_features(&ResidualFeatureInput {
-                d_eff: d,
+                d_eff: 140.0 + (i % 30) as f64 * 8.0 + offset,
                 dir_right,
                 top_width: 115.0 + (i % 4) as f64 * 8.0,
                 bbox_w: 160.0,
                 bbox_h: 150.0,
                 scale_x: 1.0,
                 scale_y: 1.0,
-                cross_vec: cross,
+                cross_vec: ((i % 5) as f64 - 2.0) * 4.0,
                 white_bg_dist: 32.0,
                 is_ellipse,
                 shadow_stripped: false,
             });
-            // Strong true nonlinear residual depending on distance, direction, and ellipse geometry.
             let true_res = 6.0 * f[0].tanh()
                 + if dir_right { 3.5 } else { -2.5 }
                 + if is_ellipse { 2.0 } else { -1.0 };
@@ -1006,19 +974,61 @@ mod tests {
                 features: f,
                 target_residual_ms: true_res,
                 physics_hold_ms: 500.0,
-                source: if i % 2 == 0 {
+                source: if dir_right {
                     CleanTruthSource::ClosedLoopE1
                 } else {
                     CleanTruthSource::WhiteDotTruth
                 },
             };
-            signal_agent.push_sample(sample);
+            assert!(signal_agent.push_sample(sample));
+            assert!(noise_agent.push_sample(CleanResidualSample {
+                target_residual_ms: rng.next_signed_unit() * 8.0,
+                ..sample
+            }));
         }
+        // With identical training data, changing only holdout labels cannot affect the fit.
+        let mut relabeled = signal_agent.clone();
+        relabeled.history[60..].copy_from_slice(&noise_agent.history[60..]);
+        relabeled.evaluate_promotion();
         let sig_outcome = signal_agent.evaluate_promotion();
-        assert!(sig_outcome.evaluated);
-        assert_eq!(sig_outcome.sample_count, 90);
-        assert_eq!(sig_outcome.train_count, 60);
-        assert_eq!(sig_outcome.holdout_count, 30);
+        for s in &signal_agent.history[60..] {
+            assert_eq!(
+                signal_agent.shadow.forward_raw(&s.features),
+                relabeled.shadow.forward_raw(&s.features),
+                "holdout labels changed the fitted model"
+            );
+        }
+        let noise_outcome = noise_agent.evaluate_promotion();
+        for (agent, outcome) in [(&signal_agent, sig_outcome), (&noise_agent, noise_outcome)] {
+            assert!(outcome.evaluated);
+            assert_eq!(
+                (outcome.sample_count, outcome.train_count, outcome.holdout_count),
+                (90, 60, 30)
+            );
+            let (train, holdout) = agent.history.split_at(outcome.train_count);
+            let (min, max) = ResidualAgent::compute_coverage(train);
+            let mut sum_squared_error = 0.0;
+            for s in holdout {
+                assert!(
+                    train.iter().all(|t| t.features != s.features),
+                    "repeated holdout input: {:?}", s.features
+                );
+                assert!(
+                    (0..IN_DIM).all(|j| (min[j]..=max[j]).contains(&s.features[j])),
+                    "holdout outside training range: {:?}", s.features
+                );
+                let prediction = agent.shadow.predict_clamped(&s.features, s.physics_hold_ms);
+                sum_squared_error += (prediction - s.target_residual_ms).powi(2);
+            }
+            let expected_rmse = (sum_squared_error / holdout.len() as f64).sqrt();
+            assert!((outcome.rmse_shadow - expected_rmse).abs() < 1e-12, "{outcome:?}");
+        }
+        assert!(
+            noise_outcome.rmse_active > PROMOTE_MIN_ABS_MS,
+            "noise too small to test promotion: {noise_outcome:?}"
+        );
+        assert!(!noise_outcome.promoted, "noise must be rejected: {noise_outcome:?}");
+        assert!(!noise_agent.is_promoted());
         assert!(
             sig_outcome.promoted,
             "true nonlinear residual should promote: {sig_outcome:?}"
@@ -1029,7 +1039,7 @@ mod tests {
         assert!(signal_agent.coverage_bounds().is_some());
         assert_eq!(signal_agent.source_counts(), (45, 45));
 
-        // 3. Out-of-coverage fallback must return exactly 0.0.
+        // Out-of-coverage fallback must return exactly 0.0.
         let in_cov = build_features(&ResidualFeatureInput {
             d_eff: 260.0,
             dir_right: true,
@@ -1046,7 +1056,7 @@ mod tests {
         assert_ne!(signal_agent.predict_residual_ms(&in_cov, 600.0), 0.0);
 
         let out_of_cov_distance = build_features(&ResidualFeatureInput {
-            d_eff: 780.0, // far outside [140..372]
+            d_eff: 780.0, // far outside the training distances
             dir_right: true,
             top_width: 120.0,
             bbox_w: 160.0,

@@ -42,7 +42,23 @@ pub(super) fn paired(dir: &Path, raw: bool) -> Report<Vec<(PathBuf, PathBuf)>> {
 }
 
 pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -> Report<bool> {
-    let pairs = paired(dir, false)?;
+    let mut pairs = Vec::new();
+    for source in [dir, &dir.join("miss")] {
+        pairs = paired(source, false)?;
+        // Shared writer directories mix misses, deaths and annotated jump previews.
+        // Historical hand-picked directories can contain arbitrary paired basenames.
+        if pairs.iter().any(|(p, _)| {
+            matches!(
+                name(p).split('_').next(),
+                Some("miss" | "dead" | "unknown" | "landed" | "stopped")
+            )
+        }) {
+            pairs.retain(|(p, _)| name(p).starts_with("miss_"));
+        }
+        if !pairs.is_empty() {
+            break;
+        }
+    }
     if pairs.is_empty() && truth.is_none() {
         return Err(format!("{} 无 *_before/_after 配对", dir.display()).into());
     }
