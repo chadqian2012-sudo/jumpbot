@@ -419,21 +419,6 @@ fn clamp_roi(frame: &Frame, roi: [i32; 4]) -> Option<[usize; 4]> {
     Some([x0, y0, x1 - x0, y1 - y0])
 }
 
-fn default_search_roi(frame: &Frame, piece: &Piece, cfg: &Config) -> Option<[usize; 4]> {
-    let top = (cfg.f("top_bar_ratio") * frame.height as f64).ceil() as usize;
-    let max_y = (piece.y - cfg.f("target_min_up_ratio") * frame.height as f64)
-        .floor()
-        .max(0.0) as usize;
-    let y0 = top.min(frame.height.saturating_sub(1));
-    let y1 = max_y.min(frame.height);
-    let x0 = (frame.width * 3 / 100).min(frame.width.saturating_sub(1));
-    let x1 = frame.width.saturating_sub(x0);
-    if x1 <= x0 + 8 || y1 <= y0 + 8 {
-        return None;
-    }
-    Some([x0, y0, x1 - x0, y1 - y0])
-}
-
 fn valid_target_geometry(frame: &Frame, piece: &Piece, cx: f64, cy: f64, cfg: &Config) -> bool {
     let w = frame.width as f64;
     let h = frame.height as f64;
@@ -460,6 +445,7 @@ fn detect_silver_pillar(
     frame: &Frame,
     bg: &[u8],
     roi: [usize; 4],
+    face_x: Option<f64>,
     cfg: &Config,
 ) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
     let [rx0, ry0, rw, rh] = roi;
@@ -528,6 +514,11 @@ fn detect_silver_pillar(
 
     for &outer in &candidates {
         let [ox, oy, obw, obh] = outer.bbox;
+        // A merged bounding box can also contain the combo ring around the starting platform.
+        let left = (rx0 + ox) as f64;
+        if face_x.is_some_and(|x| !(left..left + obw as f64).contains(&x)) {
+            continue;
+        }
         let (ocx_local, ocy_local) = outer.centroid();
         let o_bbox_cx = ox as f64 + (obw - 1) as f64 * 0.5;
         let o_bbox_cy = oy as f64 + (obh - 1) as f64 * 0.5;
@@ -1508,6 +1499,52 @@ fn detect_music_box(
 // Public Hooks for M3 vision.rs
 // -----------------------------------------------------------------------------
 
+/// Bound the search by independent foreground evidence already labelled by the block pass.
+pub(super) fn detached_regions(
+    frame: &Frame,
+    bg: &[u8],
+    piece: &Piece,
+    [ox, oy, ow, oh]: [i32; 4],
+    parts: &[[i32; 5]],
+    cfg: &Config,
+) -> [Option<[i32; 4]>; 2] {
+    let clear = |x, y| bg_dist(bgr_at(frame, x, y), row_bg_at(frame, bg, y)) < 8;
+    let clear_border = |l, t, r, b| {
+        (l..=r).all(|x| clear(x, t) && clear(x, b))
+            && (t..=b).all(|y| clear(l, y) && clear(r, y))
+    };
+    let score = [0, 1, 2, 3].map(|i| {
+        (cfg.at("score_roi", i) * if i % 2 == 0 { frame.width } else { frame.height } as f64) as i32
+    });
+    let mut sides: [Option<[usize; 4]>; 2] = [None, None];
+    for &[x, y, w, h, _] in parts {
+        let cx = f64::from(x) + 0.5 * f64::from(w);
+        let cy = f64::from(y) + 0.5 * f64::from(h);
+        if (x < ox + ow && x + w > ox && y < oy + oh && y + h > oy)
+            || (x >= score[0] && y >= score[1] && x + w <= score[2] && y + h <= score[3])
+            || !valid_target_geometry(frame, piece, cx, cy, cfg)
+        {
+            continue;
+        }
+        // A thresholded arc can look detached. Check the raw background just
+        // outside the component before combining fragments on the same side.
+        let Some([l, t, rw, rh]) = clamp_roi(frame, [x - 2, y - 2, w + 4, h + 4]) else {
+            continue;
+        };
+        let (r, b) = (l + rw - 1, t + rh - 1);
+        if clear_border(l, t, r, b) {
+            let side = sides[usize::from(cx >= piece.x)].get_or_insert([l, t, r, b]);
+            *side = [side[0].min(l), side[1].min(t), side[2].max(r), side[3].max(b)];
+        }
+    }
+    sides.map(|side| {
+        let [l, t, r, b] = side?;
+        let [x, y, w, h] = [l, t, r - l + 1, b - t + 1].map(|v| v as i32);
+        ((x + w <= ox || x >= ox + ow || y + h <= oy || y >= oy + oh)
+            && clear_border(l, t, r, b)).then_some([x, y, w, h])
+    })
+}
+
 /// Fragment-recovery pass invoked when standard `find_target` yields `Missing` or fragmented blocks.
 pub fn recover_special_target(
     frame: &Frame,
@@ -1521,7 +1558,7 @@ pub fn recover_special_target(
     if !frame.valid() {
         return None;
     }
-    let roi = clamp_roi(frame, search_roi).or_else(|| default_search_roi(frame, piece, cfg))?;
+    let roi = clamp_roi(frame, search_roi)?;
 
     let mut best: Option<SpecialDetection> = None;
     let mut consider = |kind: SpecialKind,
@@ -1561,7 +1598,7 @@ pub fn recover_special_target(
     );
     consider(
         SpecialKind::SilverPillar,
-        detect_silver_pillar(frame, bg, roi, cfg),
+        detect_silver_pillar(frame, bg, roi, None, cfg),
     );
     consider(
         SpecialKind::MedicineBottle,
@@ -1646,7 +1683,7 @@ pub fn refine_and_classify_target(
     // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_silver_pillar(frame, bg, roi, cfg)
+            detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::SilverPillar,
@@ -1815,6 +1852,9 @@ mod tests {
 
         let det = recover_special_target(&frame, &bg, &[], &piece, None, [270, 360, 160, 220], &cfg)
             .expect("SilverPillar should be recovered");
+        for roi in [[0, 0, 0, 0], [347, 417, 4, 4], [560, 410, 30, 30]] {
+            assert!(recover_special_target(&frame, &bg, &[], &piece, None, roi, &cfg).is_none());
+        }
         assert_eq!(det.kind, SpecialKind::SilverPillar);
         assert_eq!(det.bonus, None);
         assert!((det.block.x - tx).abs() <= 2.5, "got x={}", det.block.x);
@@ -2104,6 +2144,16 @@ mod tests {
         assert_eq!(sp_ref.kind, SpecialKind::SilverPillar);
         assert!((sp_ref.x - 350.0).abs() <= 2.5);
         assert!((sp_ref.y - 420.0).abs() <= 2.5);
+
+        // A larger set of rings inside the same component bounds belongs to another face.
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 58.0, 33.0, [225; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 40.0, 23.0, [120; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 25.0, 14.0, [222; 3]);
+        let merged = Block { bbox: [164, 390, 240, 140], ..sp_block };
+        let refined = refine_and_classify_target(&sp_frame, &sp_bg, &default_piece(), &merged, &cfg)
+            .expect("selected silver pillar");
+        assert_eq!(refined.kind, SpecialKind::SilverPillar);
+        assert_eq!((refined.x, refined.y), (sp_ref.x, sp_ref.y));
 
         // MedicineBottle refinement
         let (mut mb_frame, mb_bg) = make_frame(553, 1050, [205, 200, 195]);

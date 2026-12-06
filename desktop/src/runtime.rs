@@ -1703,7 +1703,7 @@ mod tests {
                 top_width: 20.,
                 dot: None,
             }),
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![],
             block_mask: vec![],
         };
