@@ -80,7 +80,9 @@ impl Rows {
         Self::read(&paths[0])
     }
     pub fn report(&self) -> Value {
-        json!({"stats":analyze(&self.0),"recent100":analyze(&self.0[self.0.len().saturating_sub(100)..])})
+        let judged: Vec<_> = iter_labels(&self.0).collect();
+        let start = judged.len().saturating_sub(100);
+        json!({"stats": analyze(&judged), "recent100": analyze(&judged[start..])})
     }
     pub fn recorded_counts(&self) -> Result<Value> {
         let (mut attempts, mut landed, mut deaths, mut hits, mut misses) = (0, 0, 0, 0, 0);
@@ -119,7 +121,6 @@ pub(super) fn iter_labels(rows: &[Row]) -> impl Iterator<Item = (&Row, Option<i8
         let result = text(r, "result");
         let mut label = None;
         if result != "landed" {
-            prev = None;
             streak = 0;
         } else if r.contains_key("mask_backend") {
             let note = text(r, "note");
@@ -130,27 +131,26 @@ pub(super) fn iter_labels(rows: &[Row]) -> impl Iterator<Item = (&Row, Option<i8
                 streak = 0;
                 label = Some(if note.contains("[miss]") { 0 } else { -1 });
             }
-            prev = score;
-        } else if let Some(now) = score {
-            if let Some(last) = prev {
-                let delta = now - last;
-                if delta < 0 {
-                    streak = 0;
-                } else if delta == 1 {
-                    streak = 0;
-                    label = Some(0);
-                } else if delta == (2 * (streak + 1)).min(32) {
-                    streak += 1;
-                    label = Some(1);
-                } else if (4..=32).contains(&delta) && delta % 2 == 0 {
-                    streak = delta / 2;
-                    label = Some(1);
-                } else {
-                    label = Some(-1);
-                }
+        } else if let (Some(now), Some(last)) = (score, prev) {
+            let delta = now - last;
+            if delta < 0 {
+                streak = 0;
+            } else if delta == 1 {
+                streak = 0;
+                label = Some(0);
+            } else if delta == (2 * (streak + 1)).min(32) {
+                streak += 1;
+                label = Some(1);
+            } else if (4..=32).contains(&delta) && delta % 2 == 0 {
+                streak = delta / 2;
+                label = Some(1);
+            } else {
+                label = Some(-1);
             }
-            prev = Some(now);
+        } else {
+            streak = 0;
         }
+        prev = if result == "landed" { score } else { None };
         (r, label, streak)
     })
 }
@@ -161,14 +161,14 @@ pub(super) fn labels(rows: &[Row]) -> impl Iterator<Item = Option<bool>> + '_ {
         _ => None,
     })
 }
-pub fn analyze(rows: &[Row]) -> Value {
+fn analyze(rows: &[(&Row, Option<i8>, i64)]) -> Value {
     let (mut attempts, mut landed, mut hits, mut misses, mut unknown, mut died) =
         (0, 0, 0, 0, 0, 0);
     let (mut best_streak, mut alive, mut best_alive) = (0i64, 0, 0);
     let (mut prev_score, mut best_score) = (None, None::<i64>);
     let (mut deaths, mut false_deaths, mut resets) = (vec![], vec![], vec![]);
     let (mut errors, mut distances, mut holds) = (vec![], vec![], vec![]);
-    for (i, (r, label, streak)) in iter_labels(rows).enumerate() {
+    for (i, &(r, label, streak)) in rows.iter().enumerate() {
         let result = text(r, "result");
         let score = integer(r.get("score"));
         let idx = integer(r.get("index"));
@@ -186,7 +186,7 @@ pub fn analyze(rows: &[Row]) -> Value {
                 let after = rows[i + 1..]
                     .iter()
                     .take(2)
-                    .find_map(|r| integer(r.get("score")));
+                    .find_map(|(r, _, _)| integer(r.get("score")));
                 if score.zip(after).is_some_and(|(a, b)| b > a) {
                     false_deaths.push(idx);
                 }
@@ -393,7 +393,7 @@ mod tests {
             row(5, "unknown", 37, "", true),
             row(6, "dead", 37, "", true),
         ];
-        let s = analyze(&rows);
+        let s = Rows(rows.into()).report()["stats"].clone();
         assert_eq!(s["score_hits"], 1);
         assert_eq!(s["score_misses"], 1);
         assert_eq!(s["score_unknown"], 3);
@@ -402,6 +402,36 @@ mod tests {
         assert_eq!(wilson(0, 1), Some([0., 79.35]));
         assert_eq!(round(-0.35, 10.), -0.3);
     }
+    #[test]
+    fn legacy_recent_window_retains_the_previous_score_and_streak() {
+        let mut score = 0;
+        let rows = (0..=100)
+            .map(|i| {
+                score += (2 * i).min(32);
+                row(i + 1, "landed", score, "", false)
+            })
+            .collect();
+        let report = Rows(rows).report();
+        assert_eq!(report["stats"]["score_unknown"], 1);
+        assert_eq!(report["recent100"]["score_hits"], 100);
+        assert_eq!(report["recent100"]["best_streak"], 100);
+        assert_eq!(report["recent100"]["rows"], 100);
+    }
+
+    #[test]
+    fn legacy_missing_score_breaks_the_comparison_between_jumps() {
+        let mut rows: Vec<_> = [10, 12, 0, 16, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, score)| row(i as i64 + 1, "landed", score, "", false))
+            .collect();
+        rows[2].remove("score");
+        assert_eq!(
+            labels(&rows).collect::<Vec<_>>(),
+            [None, Some(true), None, None, Some(true)]
+        );
+    }
+
     #[test]
     fn csv_quotes_bom_short_rows_and_last_hundred() {
         use std::io::Write;
