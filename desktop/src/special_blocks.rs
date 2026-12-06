@@ -152,62 +152,46 @@ pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
             if mask[idx] == 0 {
                 continue;
             }
-            let mut nbrs = [0u32; 4];
-            let mut n_cnt = 0usize;
-            if x > 0 {
-                let l = labels[idx - 1];
-                if l != 0 {
-                    nbrs[n_cnt] = l;
-                    n_cnt += 1;
-                }
+            // With eight-way connectivity, a filled pixel above already connects
+            // all occupied neighbours in the previous row and on the left.
+            if y > 0 && labels[idx - w] != 0 {
+                labels[idx] = labels[idx - w];
+                continue;
             }
-            if y > 0 {
-                let up_off = idx - w;
-                if x > 0 {
-                    let l = labels[up_off - 1];
-                    if l != 0 {
-                        nbrs[n_cnt] = l;
-                        n_cnt += 1;
-                    }
-                }
-                let l = labels[up_off];
-                if l != 0 {
-                    nbrs[n_cnt] = l;
-                    n_cnt += 1;
-                }
-                if x + 1 < w {
-                    let l = labels[up_off + 1];
-                    if l != 0 {
-                        nbrs[n_cnt] = l;
-                        n_cnt += 1;
-                    }
-                }
-            }
-
-            if n_cnt == 0 {
-                let id = parent.len() as u32;
-                parent.push(id);
-                labels[idx] = id;
+            let left = if x > 0 { labels[idx - 1] } else { 0 };
+            let left_group = if left == 0 && x > 0 && y > 0 {
+                labels[idx - w - 1]
             } else {
-                let mut root = uf_find(&mut parent, nbrs[0]);
-                for &lbl in &nbrs[1..n_cnt] {
-                    root = uf_union(&mut parent, root, lbl);
+                left
+            };
+            let upper_right = if y > 0 && x + 1 < w {
+                labels[idx - w + 1]
+            } else {
+                0
+            };
+            labels[idx] = match (left_group, upper_right) {
+                (0, 0) => {
+                    let id = parent.len() as u32;
+                    parent.push(id);
+                    id
                 }
-                labels[idx] = root;
-            }
+                (id, 0) | (0, id) => id,
+                (a, b) => uf_union(&mut parent, a, b),
+            };
         }
     }
 
-    // Equivalence resolution & sequential ID remapping.
-    let mut remap = vec![0u32; parent.len()];
+    // Unions always point at a smaller label. In this order every non-root
+    // can reuse its parent's final component ID.
     let mut count = 0u32;
     for i in 1..parent.len() {
-        let r = uf_find(&mut parent, i as u32);
-        parent[i] = r;
-        if remap[r as usize] == 0 {
+        let ancestor = parent[i] as usize;
+        parent[i] = if ancestor == i {
             count += 1;
-            remap[r as usize] = count;
-        }
+            count
+        } else {
+            parent[ancestor]
+        };
     }
 
     let mut min_x = vec![usize::MAX; count as usize];
@@ -226,7 +210,7 @@ pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
             if lbl == 0 {
                 continue;
             }
-            let new_id = remap[parent[lbl as usize] as usize];
+            let new_id = parent[lbl as usize];
             labels[row_off + x] = new_id;
             let k = (new_id - 1) as usize;
             area[k] += 1;
@@ -435,21 +419,6 @@ fn clamp_roi(frame: &Frame, roi: [i32; 4]) -> Option<[usize; 4]> {
     Some([x0, y0, x1 - x0, y1 - y0])
 }
 
-fn default_search_roi(frame: &Frame, piece: &Piece, cfg: &Config) -> Option<[usize; 4]> {
-    let top = (cfg.f("top_bar_ratio") * frame.height as f64).ceil() as usize;
-    let max_y = (piece.y - cfg.f("target_min_up_ratio") * frame.height as f64)
-        .floor()
-        .max(0.0) as usize;
-    let y0 = top.min(frame.height.saturating_sub(1));
-    let y1 = max_y.min(frame.height);
-    let x0 = (frame.width * 3 / 100).min(frame.width.saturating_sub(1));
-    let x1 = frame.width.saturating_sub(x0);
-    if x1 <= x0 + 8 || y1 <= y0 + 8 {
-        return None;
-    }
-    Some([x0, y0, x1 - x0, y1 - y0])
-}
-
 fn valid_target_geometry(frame: &Frame, piece: &Piece, cx: f64, cy: f64, cfg: &Config) -> bool {
     let w = frame.width as f64;
     let h = frame.height as f64;
@@ -476,6 +445,7 @@ fn detect_silver_pillar(
     frame: &Frame,
     bg: &[u8],
     roi: [usize; 4],
+    face_x: Option<f64>,
     cfg: &Config,
 ) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
     let [rx0, ry0, rw, rh] = roi;
@@ -507,7 +477,7 @@ fn detect_silver_pillar(
                     }
                 }
                 if d_bg >= 10 || local_dark {
-                    mask[ly * rw + lx] = 255;
+                    mask[ly * rw + lx] = mn as u8;
                     fg_count += 1;
                 }
             }
@@ -519,7 +489,36 @@ fn detect_silver_pillar(
         return None;
     }
 
-    let ccl = two_pass_ccl(&mask, rw, rh);
+    let match_rings = |mask: &[u8], highlights_only| {
+        silver_ring_pair(frame, roi, face_x, sx, sy, min_area, mask, highlights_only)
+    };
+    match_rings(&mask, false).or_else(|| {
+        // A pale glow or a light grey groove can join both rings at the first level.
+        // Split the highlights only on an already selected face with bright support.
+        const HIGHLIGHT: u8 = 235;
+        let x = (face_x?.floor() as usize).checked_sub(rx0)?;
+        if x >= rw || !mask.chunks_exact(rw).any(|row| row[x] >= HIGHLIGHT) {
+            return None;
+        }
+        for value in &mut mask {
+            *value = u8::from(*value >= HIGHLIGHT);
+        }
+        match_rings(&mask, true)
+    })
+}
+
+fn silver_ring_pair(
+    frame: &Frame,
+    roi: [usize; 4],
+    face_x: Option<f64>,
+    sx: f64,
+    sy: f64,
+    min_area: usize,
+    mask: &[u8],
+    highlights_only: bool,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [rx0, ry0, rw, rh] = roi;
+    let ccl = two_pass_ccl(mask, rw, rh);
     let min_bw = (10.0 * sx).round().max(5.0) as usize;
     let min_bh = (5.0 * sy).round().max(3.0) as usize;
 
@@ -544,6 +543,11 @@ fn detect_silver_pillar(
 
     for &outer in &candidates {
         let [ox, oy, obw, obh] = outer.bbox;
+        // A merged bounding box can also contain the combo ring around the starting platform.
+        let left = (rx0 + ox) as f64;
+        if face_x.is_some_and(|x| !(left..left + obw as f64).contains(&x)) {
+            continue;
+        }
         let (ocx_local, ocy_local) = outer.centroid();
         let o_bbox_cx = ox as f64 + (obw - 1) as f64 * 0.5;
         let o_bbox_cy = oy as f64 + (obh - 1) as f64 * 0.5;
@@ -640,8 +644,14 @@ fn detect_silver_pillar(
                 continue;
             }
 
-            let cx = rx0 as f64 + 0.5 * (ocx_local + icx_local);
-            let cy = ry0 as f64 + 0.5 * (ocy_local + icy_local);
+            // The outer highlight may include the lit sidewall; the inner disc lies on the face.
+            let (center_x, center_y) = if highlights_only {
+                (icx_local, icy_local)
+            } else {
+                (0.5 * (ocx_local + icx_local), 0.5 * (ocy_local + icy_local))
+            };
+            let cx = rx0 as f64 + center_x;
+            let cy = ry0 as f64 + center_y;
             let top_y = (ry0 + oy) as f64;
             let top_width = obw as f64;
             let bbox = [
@@ -1524,6 +1534,52 @@ fn detect_music_box(
 // Public Hooks for M3 vision.rs
 // -----------------------------------------------------------------------------
 
+/// Bound the search by independent foreground evidence already labelled by the block pass.
+pub(super) fn detached_regions(
+    frame: &Frame,
+    bg: &[u8],
+    piece: &Piece,
+    [ox, oy, ow, oh]: [i32; 4],
+    parts: &[[i32; 5]],
+    cfg: &Config,
+) -> [Option<[i32; 4]>; 2] {
+    let clear = |x, y| bg_dist(bgr_at(frame, x, y), row_bg_at(frame, bg, y)) < 8;
+    let clear_border = |l, t, r, b| {
+        (l..=r).all(|x| clear(x, t) && clear(x, b))
+            && (t..=b).all(|y| clear(l, y) && clear(r, y))
+    };
+    let score = [0, 1, 2, 3].map(|i| {
+        (cfg.at("score_roi", i) * if i % 2 == 0 { frame.width } else { frame.height } as f64) as i32
+    });
+    let mut sides: [Option<[usize; 4]>; 2] = [None, None];
+    for &[x, y, w, h, _] in parts {
+        let cx = f64::from(x) + 0.5 * f64::from(w);
+        let cy = f64::from(y) + 0.5 * f64::from(h);
+        if (x < ox + ow && x + w > ox && y < oy + oh && y + h > oy)
+            || (x >= score[0] && y >= score[1] && x + w <= score[2] && y + h <= score[3])
+            || !valid_target_geometry(frame, piece, cx, cy, cfg)
+        {
+            continue;
+        }
+        // A thresholded arc can look detached. Check the raw background just
+        // outside the component before combining fragments on the same side.
+        let Some([l, t, rw, rh]) = clamp_roi(frame, [x - 2, y - 2, w + 4, h + 4]) else {
+            continue;
+        };
+        let (r, b) = (l + rw - 1, t + rh - 1);
+        if clear_border(l, t, r, b) {
+            let side = sides[usize::from(cx >= piece.x)].get_or_insert([l, t, r, b]);
+            *side = [side[0].min(l), side[1].min(t), side[2].max(r), side[3].max(b)];
+        }
+    }
+    sides.map(|side| {
+        let [l, t, r, b] = side?;
+        let [x, y, w, h] = [l, t, r - l + 1, b - t + 1].map(|v| v as i32);
+        ((x + w <= ox || x >= ox + ow || y + h <= oy || y >= oy + oh)
+            && clear_border(l, t, r, b)).then_some([x, y, w, h])
+    })
+}
+
 /// Fragment-recovery pass invoked when standard `find_target` yields `Missing` or fragmented blocks.
 pub fn recover_special_target(
     frame: &Frame,
@@ -1537,7 +1593,7 @@ pub fn recover_special_target(
     if !frame.valid() {
         return None;
     }
-    let roi = clamp_roi(frame, search_roi).or_else(|| default_search_roi(frame, piece, cfg))?;
+    let roi = clamp_roi(frame, search_roi)?;
 
     let mut best: Option<SpecialDetection> = None;
     let mut consider = |kind: SpecialKind,
@@ -1577,7 +1633,7 @@ pub fn recover_special_target(
     );
     consider(
         SpecialKind::SilverPillar,
-        detect_silver_pillar(frame, bg, roi, cfg),
+        detect_silver_pillar(frame, bg, roi, None, cfg),
     );
     consider(
         SpecialKind::MedicineBottle,
@@ -1662,7 +1718,7 @@ pub fn refine_and_classify_target(
     // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_silver_pillar(frame, bg, roi, cfg)
+            detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::SilverPillar,
@@ -1831,6 +1887,9 @@ mod tests {
 
         let det = recover_special_target(&frame, &bg, &[], &piece, None, [270, 360, 160, 220], &cfg)
             .expect("SilverPillar should be recovered");
+        for roi in [[0, 0, 0, 0], [347, 417, 4, 4], [560, 410, 30, 30]] {
+            assert!(recover_special_target(&frame, &bg, &[], &piece, None, roi, &cfg).is_none());
+        }
         assert_eq!(det.kind, SpecialKind::SilverPillar);
         assert_eq!(det.bonus, None);
         assert!((det.block.x - tx).abs() <= 2.5, "got x={}", det.block.x);
@@ -2120,6 +2179,16 @@ mod tests {
         assert_eq!(sp_ref.kind, SpecialKind::SilverPillar);
         assert!((sp_ref.x - 350.0).abs() <= 2.5);
         assert!((sp_ref.y - 420.0).abs() <= 2.5);
+
+        // A larger set of rings inside the same component bounds belongs to another face.
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 58.0, 33.0, [225; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 40.0, 23.0, [120; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 25.0, 14.0, [222; 3]);
+        let merged = Block { bbox: [164, 390, 240, 140], ..sp_block };
+        let refined = refine_and_classify_target(&sp_frame, &sp_bg, &default_piece(), &merged, &cfg)
+            .expect("selected silver pillar");
+        assert_eq!(refined.kind, SpecialKind::SilverPillar);
+        assert_eq!((refined.x, refined.y), (sp_ref.x, sp_ref.y));
 
         // MedicineBottle refinement
         let (mut mb_frame, mb_bg) = make_frame(553, 1050, [205, 200, 195]);
