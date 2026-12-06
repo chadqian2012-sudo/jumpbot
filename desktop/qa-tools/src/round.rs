@@ -129,7 +129,7 @@ fn could_own_input(name: &str, line: &str) -> bool {
     }
     let mut offline = false;
     while let Some(a) = it.next() {
-        if matches!(a, "--selftest" | "--harvest-score") {
+        if matches!(a, "--selftest" | "--harvest-score" | "--bench-sim") {
             offline = true;
             continue;
         }

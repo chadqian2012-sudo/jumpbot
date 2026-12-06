@@ -39,6 +39,7 @@ pub(super) unsafe fn row(
     let has_bright = threshold[13] != 0;
     let zero = splat(0);
     let byte = splat(255);
+    let c11 = splat(11);
     let c25 = splat(25);
     let c110 = splat(110);
     let c180 = splat(180);
@@ -46,10 +47,11 @@ pub(super) unsafe fn row(
     let all_ones = splat(-1);
     let invert = |a| _mm256_xor_si256(a, all_ones);
     // Exact outputs for pixels identical to the row background color (`p == bg`).
-    let [base_h, base_s, base_v] = base;
+    // Because `p == bg` has `white_dist == 0 < 12`, the white-foreground branch is always false.
+    let [base_h, base_s, _base_v] = base;
     let bg_piece_byte = 255u8
         * u8::from(
-            ((base_s > threshold[9] && base_v < threshold[10]) || (base_v < 110 && base_s > 25))
+            ((base_s > threshold[9] && _base_v < threshold[10]) || (_base_v < 110 && base_s > 25))
                 && base_h >= threshold[11]
                 && base_h <= threshold[12],
         );
@@ -59,7 +61,6 @@ pub(super) unsafe fn row(
                 || (0 > threshold[2] && base_s > threshold[3])
                 || 0 > threshold[4]
                 || 0 > threshold[5]
-                || (base_s < threshold[6] && base_v > threshold[7])
                 || 0 > threshold[0]
                 || (has_bright && 0 > threshold[8]),
         );
@@ -105,13 +106,14 @@ pub(super) unsafe fn row(
         };
         let s = scale(delta, v, 0);
         let piece_sv = or(and(gt(s, t[9]), gt(t[10], v)), and(gt(s, c25), gt(c110, v)));
-        let diff = add(
-            abs(sub(blue, bg0)),
-            add(abs(sub(green, bg1)), abs(sub(red, bg2))),
-        );
+        let db = abs(sub(blue, bg0));
+        let dg = abs(sub(green, bg1));
+        let dr = abs(sub(red, bg2));
+        let diff = add(db, add(dg, dr));
+        let white_dist = _mm256_max_epi32(db, _mm256_max_epi32(dg, dr));
         let dark = gt(sub(bv, v), t[1]);
         let chroma = or(gt(sub(s, bs), t[4]), gt(sub(bs, s), t[5]));
-        let white = and(gt(t[6], s), gt(v, t[7]));
+        let white = and(and(gt(t[6], s), gt(v, t[7])), gt(white_dist, c11));
         let mut block_no_hue = or(dark, or(chroma, or(white, gt(diff, t[0]))));
         if has_bright {
             block_no_hue = or(block_no_hue, and(gt(sub(v, bv), t[8]), invert(gt(s, bs))));
@@ -133,7 +135,9 @@ pub(super) unsafe fn row(
         let h = scale(raw, delta, 256);
         let h = add(h, and(gt(zero, h), c180));
         let piece_bits = and(piece_sv, invert(or(gt(t[11], h), gt(h, t[12]))));
-        let hue = and(gt(abs(sub(h, bh)), t[2]), gt(s, t[3]));
+        let dh = abs(sub(h, bh));
+        let hue_diff = _mm256_min_epi32(dh, sub(c180, dh));
+        let hue = and(gt(hue_diff, t[2]), gt(s, t[3]));
         let block_bits = or(block_no_hue, hue);
         store_mask(piece_bits, piece.as_mut_ptr().add(x).cast());
         store_mask(block_bits, block.as_mut_ptr().add(x).cast());

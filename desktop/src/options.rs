@@ -97,6 +97,8 @@ pub(crate) struct Options {
     pub harvest_score: bool,
     #[arg(long)]
     pub score_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub bench_sim: bool,
 }
 impl Options {
     pub fn apply(&self, c: &mut Config) -> Result<()> {

@@ -1,18 +1,28 @@
 mod calibration;
+#[allow(dead_code, clippy::too_many_arguments)]
+mod closed_loop;
 mod control;
+#[allow(dead_code)]
+mod diag_bundle;
 pub mod diagnostics;
 mod harvest;
 mod landing;
 mod masks;
 mod options;
+#[allow(dead_code)]
 mod platform;
 mod play;
 pub mod profile;
+#[allow(dead_code)]
 mod records;
 mod regions;
+#[allow(dead_code)]
+mod residual_mlp;
 pub mod runtime;
 mod screen;
 mod skin;
+#[allow(clippy::type_complexity, clippy::implicit_saturating_sub)]
+mod special_blocks;
 mod template;
 mod vision;
 

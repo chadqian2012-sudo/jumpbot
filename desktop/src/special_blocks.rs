@@ -1,0 +1,2115 @@
+use crate::vision::{axis_components, Block, Piece};
+use crate::{Config, Frame};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum BonusBlock {
+    MusicBox,
+    ConvenienceStore,
+    RubiksCube,
+    WeChatPay,
+}
+
+impl BonusBlock {
+    #[allow(dead_code)]
+    pub fn points(self) -> i32 {
+        match self {
+            Self::MusicBox => 30,
+            Self::ConvenienceStore => 15,
+            Self::RubiksCube => 10,
+            Self::WeChatPay => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum SpecialKind {
+    SilverPillar,
+    VinylRecord,
+    RubiksCube,
+    ConvenienceStore,
+    MedicineBottle,
+    MusicBox,
+    WeChatPay,
+}
+
+impl SpecialKind {
+    pub fn bonus(self) -> Option<BonusBlock> {
+        match self {
+            Self::MusicBox => Some(BonusBlock::MusicBox),
+            Self::ConvenienceStore => Some(BonusBlock::ConvenienceStore),
+            Self::RubiksCube => Some(BonusBlock::RubiksCube),
+            Self::WeChatPay => Some(BonusBlock::WeChatPay),
+            Self::SilverPillar | Self::VinylRecord | Self::MedicineBottle => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentStats {
+    pub id: u32,
+    pub bbox: [usize; 4], // [x, y, bw, bh]
+    pub area: usize,
+    pub sum_x: u64,
+    pub sum_y: u64,
+}
+
+impl ComponentStats {
+    pub fn centroid(&self) -> (f64, f64) {
+        let a = self.area.max(1) as f64;
+        (self.sum_x as f64 / a, self.sum_y as f64 / a)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct CclResult {
+    pub width: usize,
+    pub height: usize,
+    pub labels: Vec<u32>,
+    pub stats: Vec<ComponentStats>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct SpecialDetection {
+    pub kind: SpecialKind,
+    pub bonus: Option<BonusBlock>,
+    pub block: Block,
+    pub confidence: f64,
+    pub contour: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct SpecialRefinement {
+    pub kind: SpecialKind,
+    pub bonus: Option<BonusBlock>,
+    pub x: f64,
+    pub y: f64,
+    pub top_y: f64,
+    pub top_width: f64,
+    pub confidence: f64,
+    pub contour: Vec<(f64, f64)>,
+}
+
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    let mut root = x;
+    while parent[root as usize] != root {
+        root = parent[root as usize];
+    }
+    while parent[x as usize] != root {
+        let next = parent[x as usize];
+        parent[x as usize] = root;
+        x = next;
+    }
+    root
+}
+
+fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    if ra < rb {
+        parent[rb as usize] = ra;
+        ra
+    } else {
+        parent[ra as usize] = rb;
+        rb
+    }
+}
+
+/// Pure-Rust 8-connected two-pass connected-component labeling with union-find equivalence resolution.
+pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
+    let Some(total) = w.checked_mul(h) else {
+        return CclResult {
+            width: w,
+            height: h,
+            labels: Vec::new(),
+            stats: Vec::new(),
+        };
+    };
+    if w == 0 || h == 0 || mask.len() < total {
+        return CclResult {
+            width: w,
+            height: h,
+            labels: Vec::new(),
+            stats: Vec::new(),
+        };
+    }
+
+    let mut labels = vec![0u32; total];
+    let mut parent = Vec::with_capacity(64);
+    parent.push(0u32);
+
+    // Pass 1: provisional labels & equivalence recording.
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            if mask[idx] == 0 {
+                continue;
+            }
+            let mut nbrs = [0u32; 4];
+            let mut n_cnt = 0usize;
+            if x > 0 {
+                let l = labels[idx - 1];
+                if l != 0 {
+                    nbrs[n_cnt] = l;
+                    n_cnt += 1;
+                }
+            }
+            if y > 0 {
+                let up_off = idx - w;
+                if x > 0 {
+                    let l = labels[up_off - 1];
+                    if l != 0 {
+                        nbrs[n_cnt] = l;
+                        n_cnt += 1;
+                    }
+                }
+                let l = labels[up_off];
+                if l != 0 {
+                    nbrs[n_cnt] = l;
+                    n_cnt += 1;
+                }
+                if x + 1 < w {
+                    let l = labels[up_off + 1];
+                    if l != 0 {
+                        nbrs[n_cnt] = l;
+                        n_cnt += 1;
+                    }
+                }
+            }
+
+            if n_cnt == 0 {
+                let id = parent.len() as u32;
+                parent.push(id);
+                labels[idx] = id;
+            } else {
+                let mut root = uf_find(&mut parent, nbrs[0]);
+                for &lbl in &nbrs[1..n_cnt] {
+                    root = uf_union(&mut parent, root, lbl);
+                }
+                labels[idx] = root;
+            }
+        }
+    }
+
+    // Equivalence resolution & sequential ID remapping.
+    let mut remap = vec![0u32; parent.len()];
+    let mut count = 0u32;
+    for i in 1..parent.len() {
+        let r = uf_find(&mut parent, i as u32);
+        parent[i] = r;
+        if remap[r as usize] == 0 {
+            count += 1;
+            remap[r as usize] = count;
+        }
+    }
+
+    let mut min_x = vec![usize::MAX; count as usize];
+    let mut min_y = vec![usize::MAX; count as usize];
+    let mut max_x = vec![0usize; count as usize];
+    let mut max_y = vec![0usize; count as usize];
+    let mut area = vec![0usize; count as usize];
+    let mut sum_x = vec![0u64; count as usize];
+    let mut sum_y = vec![0u64; count as usize];
+
+    // Pass 2: relabel & accumulate stats.
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let lbl = labels[row_off + x];
+            if lbl == 0 {
+                continue;
+            }
+            let new_id = remap[parent[lbl as usize] as usize];
+            labels[row_off + x] = new_id;
+            let k = (new_id - 1) as usize;
+            area[k] += 1;
+            sum_x[k] += x as u64;
+            sum_y[k] += y as u64;
+            if x < min_x[k] {
+                min_x[k] = x;
+            }
+            if x > max_x[k] {
+                max_x[k] = x;
+            }
+            if y < min_y[k] {
+                min_y[k] = y;
+            }
+            if y > max_y[k] {
+                max_y[k] = y;
+            }
+        }
+    }
+
+    let mut stats = Vec::with_capacity(count as usize);
+    for k in 0..count as usize {
+        stats.push(ComponentStats {
+            id: (k + 1) as u32,
+            bbox: [
+                min_x[k],
+                min_y[k],
+                max_x[k] - min_x[k] + 1,
+                max_y[k] - min_y[k] + 1,
+            ],
+            area: area[k],
+            sum_x: sum_x[k],
+            sum_y: sum_y[k],
+        });
+    }
+
+    CclResult {
+        width: w,
+        height: h,
+        labels,
+        stats,
+    }
+}
+
+fn cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+/// Pure-Rust 2D convex hull (Andrew's monotone chain) returning CCW vertices.
+pub fn convex_hull_2d(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut clean: Vec<(f64, f64)> = pts
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    clean.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut uniq: Vec<(f64, f64)> = Vec::with_capacity(clean.len());
+    for p in clean {
+        if uniq
+            .last()
+            .is_none_or(|q| (p.0 - q.0).abs() > 1e-9 || (p.1 - q.1).abs() > 1e-9)
+        {
+            uniq.push(p);
+        }
+    }
+    if uniq.len() <= 2 {
+        return uniq;
+    }
+
+    let mut lower: Vec<(f64, f64)> = Vec::with_capacity(uniq.len());
+    for &p in &uniq {
+        while lower.len() >= 2 && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1e-12 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<(f64, f64)> = Vec::with_capacity(uniq.len());
+    for &p in uniq.iter().rev() {
+        while upper.len() >= 2 && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1e-12 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn hull_summary(hull: &[(f64, f64)]) -> Option<(f64, f64, f64, f64, [i32; 4])> {
+    if hull.is_empty() {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in hull {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let top_width = (max_x - min_x).max(1.0);
+    let mut area2 = 0.0;
+    let (mut cx_acc, mut cy_acc) = (0.0, 0.0);
+    if hull.len() >= 3 {
+        for i in 0..hull.len() {
+            let (x0, y0) = hull[i];
+            let (x1, y1) = hull[(i + 1) % hull.len()];
+            let c = x0 * y1 - x1 * y0;
+            area2 += c;
+            cx_acc += (x0 + x1) * c;
+            cy_acc += (y0 + y1) * c;
+        }
+    }
+    let (cx, cy) = if area2.abs() > 1e-6 {
+        (cx_acc / (3.0 * area2), cy_acc / (3.0 * area2))
+    } else {
+        let n = hull.len() as f64;
+        let sx: f64 = hull.iter().map(|p| p.0).sum();
+        let sy: f64 = hull.iter().map(|p| p.1).sum();
+        (sx / n, sy / n)
+    };
+    let bx = min_x.floor() as i32;
+    let by = min_y.floor() as i32;
+    let bw = (max_x.ceil() as i32 - bx + 1).max(1);
+    let bh = (max_y.ceil() as i32 - by + 1).max(1);
+    Some((cx, cy, min_y, top_width, [bx, by, bw, bh]))
+}
+
+#[inline]
+fn bgr_at(frame: &Frame, x: usize, y: usize) -> [u8; 3] {
+    let idx = (y * frame.width + x) * 3;
+    [frame.bgr[idx], frame.bgr[idx + 1], frame.bgr[idx + 2]]
+}
+
+fn row_bg_at(frame: &Frame, bg: &[u8], y: usize) -> [u8; 3] {
+    if bg.len() >= (y + 1) * 3 {
+        [bg[y * 3], bg[y * 3 + 1], bg[y * 3 + 2]]
+    } else if frame.width >= 6 {
+        let l = bgr_at(frame, 2, y);
+        let r = bgr_at(frame, frame.width - 3, y);
+        [
+            ((u16::from(l[0]) + u16::from(r[0])) / 2) as u8,
+            ((u16::from(l[1]) + u16::from(r[1])) / 2) as u8,
+            ((u16::from(l[2]) + u16::from(r[2])) / 2) as u8,
+        ]
+    } else {
+        bgr_at(frame, 0, y)
+    }
+}
+
+/// OpenCV-compatible integer HSV: H in [0, 179], S in [0, 255], V in [0, 255].
+#[inline]
+fn bgr_to_hsv(p: [u8; 3]) -> (i32, i32, i32, i32) {
+    let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+    let v = b.max(g).max(r);
+    let mn = b.min(g).min(r);
+    let d = v - mn;
+    let s = if v == 0 { 0 } else { (d * 255 + v / 2) / v };
+    let h = if d == 0 {
+        0
+    } else {
+        let raw = if v == r {
+            (30 * (g - b)) / d
+        } else if v == g {
+            60 + (30 * (b - r)) / d
+        } else {
+            120 + (30 * (r - g)) / d
+        };
+        if raw < 0 {
+            raw + 180
+        } else {
+            raw % 180
+        }
+    };
+    (h, s, v, mn)
+}
+
+#[inline]
+fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
+    p[0].abs_diff(bg[0])
+        .max(p[1].abs_diff(bg[1]))
+        .max(p[2].abs_diff(bg[2])) as i32
+}
+
+fn scale_factors(frame: &Frame, cfg: &Config) -> (f64, f64, f64) {
+    let rw = cfg.f("window_ref_width");
+    let rh = cfg.f("window_ref_height");
+    let sx = frame.width as f64 / if rw > 1.0 { rw } else { 553.0 };
+    let sy = frame.height as f64 / if rh > 1.0 { rh } else { 1050.0 };
+    (sx, sy, 0.5 * (sx + sy))
+}
+
+fn clamp_roi(frame: &Frame, roi: [i32; 4]) -> Option<[usize; 4]> {
+    let x0 = roi[0].max(0) as usize;
+    let y0 = roi[1].max(0) as usize;
+    let x1 = roi[0].saturating_add(roi[2]).min(frame.width as i32).max(0) as usize;
+    let y1 = roi[1].saturating_add(roi[3]).min(frame.height as i32).max(0) as usize;
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return None;
+    }
+    Some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn default_search_roi(frame: &Frame, piece: &Piece, cfg: &Config) -> Option<[usize; 4]> {
+    let top = (cfg.f("top_bar_ratio") * frame.height as f64).ceil() as usize;
+    let max_y = (piece.y - cfg.f("target_min_up_ratio") * frame.height as f64)
+        .floor()
+        .max(0.0) as usize;
+    let y0 = top.min(frame.height.saturating_sub(1));
+    let y1 = max_y.min(frame.height);
+    let x0 = (frame.width * 3 / 100).min(frame.width.saturating_sub(1));
+    let x1 = frame.width.saturating_sub(x0);
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return None;
+    }
+    Some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn valid_target_geometry(frame: &Frame, piece: &Piece, cx: f64, cy: f64, cfg: &Config) -> bool {
+    let w = frame.width as f64;
+    let h = frame.height as f64;
+    let slope = cfg.f("axis_slope");
+    let max_y = piece.y - cfg.f("target_min_up_ratio") * h;
+    if cy >= max_y || cy < cfg.f("top_bar_ratio") * h || cx <= 4.0 || cx >= w - 4.0 {
+        return false;
+    }
+    let [px, py, pw, ph] = piece.bbox.map(f64::from);
+    if (px - 2.0..=px + pw + 2.0).contains(&cx) && (py - 2.0..=py + ph + 2.0).contains(&cy) {
+        return false;
+    }
+    let (_, along, cross) = axis_components(cx - piece.x, cy - piece.y, slope);
+    let min_d = cfg.f("min_jump_dist_ratio") * 0.45 * w;
+    let max_d = cfg.f("max_jump_dist_ratio") * w;
+    let max_cross = cfg.f("axis_max_cross_ratio").max(0.55);
+    (min_d..=max_d).contains(&along) && cross / along.abs().max(1.0) <= max_cross
+}
+
+// -----------------------------------------------------------------------------
+// 1. SilverPillar (concentric neutral metallic elliptical rings via two-pass CCL)
+// -----------------------------------------------------------------------------
+fn detect_silver_pillar(
+    frame: &Frame,
+    bg: &[u8],
+    roi: [usize; 4],
+    cfg: &Config,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [rx0, ry0, rw, rh] = roi;
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+    let mut mask = vec![0u8; rw * rh];
+    let mut fg_count = 0usize;
+
+    for ly in 0..rh {
+        let y = ry0 + ly;
+        let bg_y = row_bg_at(frame, bg, y);
+        for lx in 0..rw {
+            let x = rx0 + lx;
+            let p = bgr_at(frame, x, y);
+            let (_, s, v, mn) = bgr_to_hsv(p);
+            if s <= 32 && v >= 175 && (v - mn) <= 24 {
+                let d_bg = bg_dist(p, bg_y);
+                let mut local_dark = false;
+                if d_bg < 10 {
+                    for &(dx, dy) in &[(-4isize, 0isize), (4, 0), (0, -3), (0, 3)] {
+                        let nx = (x as isize + dx).clamp(0, frame.width as isize - 1) as usize;
+                        let ny = (y as isize + dy).clamp(0, frame.height as isize - 1) as usize;
+                        let np = bgr_at(frame, nx, ny);
+                        let nv = i32::from(np[0].max(np[1]).max(np[2]));
+                        if v - nv >= 18 {
+                            local_dark = true;
+                            break;
+                        }
+                    }
+                }
+                if d_bg >= 10 || local_dark {
+                    mask[ly * rw + lx] = 255;
+                    fg_count += 1;
+                }
+            }
+        }
+    }
+
+    let min_area = (14.0 * s_area).round().max(6.0) as usize;
+    if fg_count < min_area * 2 {
+        return None;
+    }
+
+    let ccl = two_pass_ccl(&mask, rw, rh);
+    let min_bw = (10.0 * sx).round().max(5.0) as usize;
+    let min_bh = (5.0 * sy).round().max(3.0) as usize;
+
+    let candidates: Vec<&ComponentStats> = ccl
+        .stats
+        .iter()
+        .filter(|st| {
+            let [_, _, bw, bh] = st.bbox;
+            let aspect = bw as f64 / bh.max(1) as f64;
+            st.area >= min_area && bw >= min_bw && bh >= min_bh && (1.15..=2.80).contains(&aspect)
+        })
+        .collect();
+
+    if candidates.len() < 2 {
+        return None;
+    }
+
+    let mut best: Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> = None;
+    let tol_x = (4.0 * sx).max(2.5);
+    let tol_y = (4.0 * sy).max(2.5);
+    let pad = 3usize;
+
+    for &outer in &candidates {
+        let [ox, oy, obw, obh] = outer.bbox;
+        let (ocx_local, ocy_local) = outer.centroid();
+        let o_bbox_cx = ox as f64 + (obw - 1) as f64 * 0.5;
+        let o_bbox_cy = oy as f64 + (obh - 1) as f64 * 0.5;
+
+        for &inner in &candidates {
+            if outer.id == inner.id {
+                continue;
+            }
+            let [ix, iy, ibw, ibh] = inner.bbox;
+            if (obw as f64) < (ibw as f64) * 1.25 || (obh as f64) < (ibh as f64) * 1.20 {
+                continue;
+            }
+            if ix + pad < ox
+                || iy + pad < oy
+                || ix + ibw > ox + obw + pad
+                || iy + ibh > oy + obh + pad
+            {
+                continue;
+            }
+            let (icx_local, icy_local) = inner.centroid();
+            let i_bbox_cx = ix as f64 + (ibw - 1) as f64 * 0.5;
+            let i_bbox_cy = iy as f64 + (ibh - 1) as f64 * 0.5;
+
+            let dx_c = (ocx_local - icx_local)
+                .abs()
+                .min((o_bbox_cx - i_bbox_cx).abs());
+            let dy_c = (ocy_local - icy_local)
+                .abs()
+                .min((o_bbox_cy - i_bbox_cy).abs());
+            if dx_c > tol_x || dy_c > tol_y {
+                continue;
+            }
+
+            // Compute outer mean V and verify there is an intermediate darker metallic groove.
+            let mut o_v_sum = 0u64;
+            let mut o_cnt = 0u64;
+            for ly in oy..oy + obh {
+                for lx in ox..ox + obw {
+                    if ccl.labels[ly * rw + lx] == outer.id {
+                        let p = bgr_at(frame, rx0 + lx, ry0 + ly);
+                        o_v_sum += u64::from(p[0].max(p[1]).max(p[2]));
+                        o_cnt += 1;
+                    }
+                }
+            }
+            let outer_mean_v = o_v_sum as f64 / o_cnt.max(1) as f64;
+
+            let mid_cx = 0.5 * (o_bbox_cx + i_bbox_cx);
+            let mid_cy = 0.5 * (o_bbox_cy + i_bbox_cy);
+            let r_in_x = 0.5 * ibw as f64;
+            let r_in_y = 0.5 * ibh as f64;
+            let r_out_x = 0.5 * obw as f64;
+            let r_out_y = 0.5 * obh as f64;
+            let mut groove_rays_with_gap = 0usize;
+            let mut groove_dark_rays = 0usize;
+            let mut groove_v_min_sum = 0.0;
+            for k in 0..16 {
+                let ang = std::f64::consts::TAU * (k as f64) / 16.0;
+                let ca = ang.cos();
+                let sa = ang.sin();
+                let mut ray_min_v = f64::INFINITY;
+                let mut found_gap = false;
+                for frac in [0.22, 0.38, 0.54, 0.70] {
+                    let rx_s = r_in_x + frac * (r_out_x - r_in_x);
+                    let ry_s = r_in_y + frac * (r_out_y - r_in_y);
+                    let gx = (mid_cx + rx_s * ca).round() as isize;
+                    let gy = (mid_cy + ry_s * sa).round() as isize;
+                    if gx >= 0 && gy >= 0 && (gx as usize) < rw && (gy as usize) < rh {
+                        let g_lbl = ccl.labels[gy as usize * rw + gx as usize];
+                        if g_lbl != outer.id && g_lbl != inner.id {
+                            let p = bgr_at(frame, rx0 + gx as usize, ry0 + gy as usize);
+                            let gv = f64::from(p[0].max(p[1]).max(p[2]));
+                            found_gap = true;
+                            if gv < ray_min_v {
+                                ray_min_v = gv;
+                            }
+                        }
+                    }
+                }
+                if found_gap {
+                    groove_rays_with_gap += 1;
+                    groove_v_min_sum += ray_min_v;
+                    if ray_min_v <= outer_mean_v - 10.0 {
+                        groove_dark_rays += 1;
+                    }
+                }
+            }
+            if groove_rays_with_gap < 6 {
+                continue;
+            }
+            let groove_mean_v = groove_v_min_sum / groove_rays_with_gap as f64;
+            let groove_frac = groove_dark_rays as f64 / groove_rays_with_gap as f64;
+            if groove_frac < 0.45 || outer_mean_v - groove_mean_v < 12.0 {
+                continue;
+            }
+
+            let cx = rx0 as f64 + 0.5 * (ocx_local + icx_local);
+            let cy = ry0 as f64 + 0.5 * (ocy_local + icy_local);
+            let top_y = (ry0 + oy) as f64;
+            let top_width = obw as f64;
+            let bbox = [
+                (rx0 + ox) as i32,
+                (ry0 + oy) as i32,
+                obw as i32,
+                obh as i32,
+            ];
+            let score = (outer.area + inner.area) as f64 + 25.0 * groove_frac - 5.0 * (dx_c + dy_c);
+            let conf = (0.65 + 0.35 * groove_frac).clamp(0.0, 1.0);
+            let mut contour = Vec::with_capacity(16);
+            for k in 0..16 {
+                let ang = std::f64::consts::TAU * (k as f64) / 16.0;
+                contour.push((
+                    cx + 0.5 * obw as f64 * ang.cos(),
+                    cy + 0.5 * obh as f64 * ang.sin(),
+                ));
+            }
+            if best.as_ref().is_none_or(|b| score > b.5) {
+                best = Some((cx, cy, top_y, top_width, bbox, score.max(conf), contour));
+            }
+        }
+    }
+
+    best.map(|(cx, cy, top_y, tw, bbox, score, contour)| {
+        let conf = (0.7 + (score / 1000.0).min(0.28)).clamp(0.0, 0.99);
+        (cx, cy, top_y, tw, bbox, conf, contour)
+    })
+}
+
+// -----------------------------------------------------------------------------
+// 2. VinylRecord (dark disc + saturated red label CCL + dy_comp = -1.5 * scale_y)
+// -----------------------------------------------------------------------------
+fn detect_vinyl_record(
+    frame: &Frame,
+    bg: &[u8],
+    chosen: &Block,
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
+    if bw_i < 16 || bh_i < 10 {
+        return None;
+    }
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+    let x0 = bx_i.max(0) as usize;
+    let y0 = by_i.max(0) as usize;
+    let x1 = (bx_i + bw_i).min(frame.width as i32).max(0) as usize;
+    let max_disc_h = ((0.85 * bw_i as f64).ceil() as usize).min(bh_i as usize);
+    let y1 = (y0 + max_disc_h).min(frame.height);
+    if x1 <= x0 + 8 || y1 <= y0 + 6 {
+        return None;
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+
+    let mut red_mask = vec![0u8; rw * rh];
+    let mut dark_mask = vec![0u8; rw * rh];
+    let mut red_cnt = 0usize;
+    let mut dark_cnt = 0usize;
+
+    for ly in 0..rh {
+        let y = y0 + ly;
+        let bg_y = row_bg_at(frame, bg, y);
+        for lx in 0..rw {
+            let x = x0 + lx;
+            let p = bgr_at(frame, x, y);
+            let (h, s, v, _) = bgr_to_hsv(p);
+            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+            if (h <= 14 || h >= 165) && s >= 90 && r > g + 35 && r > b + 35 {
+                red_mask[ly * rw + lx] = 255;
+                red_cnt += 1;
+            }
+            if v <= 75 && (bg_dist(p, bg_y) >= 12 || v <= 60) {
+                dark_mask[ly * rw + lx] = 255;
+                dark_cnt += 1;
+            }
+        }
+    }
+
+    let min_red_area = (10.0 * s_area).round().max(6.0) as usize;
+    let min_disc_area = (60.0 * s_area).round().max(30.0) as usize;
+    if red_cnt < min_red_area || dark_cnt < min_disc_area {
+        return None;
+    }
+
+    let red_ccl = two_pass_ccl(&red_mask, rw, rh);
+    let best_red = red_ccl
+        .stats
+        .iter()
+        .filter(|st| {
+            let [_, _, rbw, rbh] = st.bbox;
+            let aspect = rbw as f64 / rbh.max(1) as f64;
+            let (rcx_l, _) = st.centroid();
+            let rcx = x0 as f64 + rcx_l;
+            st.area >= min_red_area
+                && (0.85..=3.20).contains(&aspect)
+                && (rcx - chosen.x).abs() <= 0.35 * bw_i as f64
+        })
+        .max_by_key(|st| st.area)?;
+
+    let dark_ccl = two_pass_ccl(&dark_mask, rw, rh);
+    let [rlx, rly, rlbw, rlbh] = best_red.bbox;
+    let pad = 4usize;
+    let disc = dark_ccl
+        .stats
+        .iter()
+        .filter(|st| {
+            let [dx, dy, dbw, dbh] = st.bbox;
+            let aspect = dbw as f64 / dbh.max(1) as f64;
+            st.area >= min_disc_area
+                && (1.20..=2.55).contains(&aspect)
+                && dbw as f64 >= rlbw as f64 * 1.75
+                && dx <= rlx + pad
+                && dy <= rly + pad
+                && dx + dbw + pad >= rlx + rlbw
+                && dy + dbh + pad >= rly + rlbh
+        })
+        .max_by_key(|st| st.area)?;
+
+    let (rl_cx, rl_cy) = best_red.centroid();
+    let (dc_cx, dc_cy) = disc.centroid();
+    let label_cx = x0 as f64 + rl_cx;
+    let label_cy = y0 as f64 + rl_cy;
+    let disc_cx = x0 as f64 + dc_cx;
+    let disc_cy = y0 as f64 + dc_cy;
+
+    let dy_comp = -1.5 * sy;
+    let cx = 0.65 * label_cx + 0.35 * disc_cx;
+    let top_y = (y0 + disc.bbox[1]) as f64;
+    let cy = (0.65 * label_cy + 0.35 * disc_cy + dy_comp).max(top_y + 1.0);
+    let top_width = disc.bbox[2] as f64;
+
+    let contour = vec![
+        ((x0 + disc.bbox[0]) as f64, top_y),
+        ((x0 + disc.bbox[0] + disc.bbox[2]) as f64, top_y),
+        (
+            (x0 + disc.bbox[0] + disc.bbox[2]) as f64,
+            (y0 + disc.bbox[1] + disc.bbox[3]) as f64,
+        ),
+        (
+            (x0 + disc.bbox[0]) as f64,
+            (y0 + disc.bbox[1] + disc.bbox[3]) as f64,
+        ),
+    ];
+
+    Some(SpecialRefinement {
+        kind: SpecialKind::VinylRecord,
+        bonus: None,
+        x: cx,
+        y: cy,
+        top_y,
+        top_width,
+        confidence: 0.92,
+        contour,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// 3. RubiksCube (isometric (u, v) 3x3 lattice merging + convex hull, +10)
+// -----------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct CubeCell {
+    bbox: [usize; 4], // frame coords [x, y, bw, bh]
+    cx: f64,
+    cy: f64,
+    u: f64,
+    v: f64,
+    color_bucket: u8,
+}
+
+fn classify_sticker_bucket(h: i32, s: i32, v: i32) -> u8 {
+    if s < 40 && v >= 175 {
+        0 // white/silver sticker
+    } else if h <= 10 || h >= 166 {
+        1 // red
+    } else if h <= 24 {
+        2 // orange
+    } else if h <= 40 {
+        3 // yellow
+    } else if h <= 85 {
+        4 // green
+    } else {
+        5 // blue/purple
+    }
+}
+
+fn detect_rubiks_cube(
+    frame: &Frame,
+    bg: &[u8],
+    roi: [usize; 4],
+    cfg: &Config,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [rx0, ry0, rw, rh] = roi;
+    let (sx, sy, s_avg) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+    let slope = cfg.f("axis_slope");
+
+    let mut mask = vec![0u8; rw * rh];
+    let mut fg_cnt = 0usize;
+    for ly in 0..rh {
+        let y = ry0 + ly;
+        let bg_y = row_bg_at(frame, bg, y);
+        for lx in 0..rw {
+            let x = rx0 + lx;
+            let p = bgr_at(frame, x, y);
+            let (_, s, v, _) = bgr_to_hsv(p);
+            if bg_dist(p, bg_y) >= 16 && v >= 85 && (s >= 45 || v >= 175) {
+                mask[ly * rw + lx] = 255;
+                fg_cnt += 1;
+            }
+        }
+    }
+
+    let min_cell_area = (14.0 * s_area).round().max(6.0) as usize;
+    if fg_cnt < min_cell_area * 4 {
+        return None;
+    }
+
+    let ccl = two_pass_ccl(&mask, rw, rh);
+    let max_cell_area = (1800.0 * s_area).round() as usize;
+    let min_cw = (4.0 * sx).round().max(3.0) as usize;
+    let max_cw = (56.0 * sx).round() as usize;
+    let min_ch = (3.0 * sy).round().max(2.0) as usize;
+    let max_ch = (42.0 * sy).round() as usize;
+
+    let mut cells: Vec<CubeCell> = Vec::new();
+    for st in &ccl.stats {
+        let [lx, ly, cbw, cbh] = st.bbox;
+        if st.area < min_cell_area
+            || st.area > max_cell_area
+            || cbw < min_cw
+            || cbw > max_cw
+            || cbh < min_ch
+            || cbh > max_ch
+        {
+            continue;
+        }
+        let (cx_l, cy_l) = st.centroid();
+        let cx = rx0 as f64 + cx_l;
+        let cy = ry0 as f64 + cy_l;
+        let sample_x = (rx0 + lx + cbw / 2).min(frame.width - 1);
+        let sample_y = (ry0 + ly + cbh / 2).min(frame.height - 1);
+        let p = bgr_at(frame, sample_x, sample_y);
+        let (h, s, v, _) = bgr_to_hsv(p);
+        cells.push(CubeCell {
+            bbox: [rx0 + lx, ry0 + ly, cbw, cbh],
+            cx,
+            cy,
+            u: cx * slope + cy,
+            v: -cx * slope + cy,
+            color_bucket: classify_sticker_bucket(h, s, v),
+        });
+    }
+
+    if cells.len() < 4 {
+        return None;
+    }
+
+    let step_lo = 12.0 * s_avg;
+    let step_hi = 34.0 * s_avg;
+    let mut step_cands: Vec<f64> = Vec::with_capacity(24);
+    for k in 0..=11 {
+        step_cands.push(step_lo + (step_hi - step_lo) * (k as f64) / 11.0);
+    }
+    for i in 0..cells.len().min(32) {
+        for j in (i + 1)..cells.len().min(32) {
+            let du = (cells[i].u - cells[j].u).abs();
+            let dv = (cells[i].v - cells[j].v).abs();
+            for d in [du, dv] {
+                if (step_lo..=step_hi).contains(&d)
+                    && step_cands.len() < 40
+                    && step_cands.iter().all(|&s| (s - d).abs() > 0.75 * s_avg)
+                {
+                    step_cands.push(d);
+                }
+            }
+        }
+    }
+
+    let mut best_indices: Vec<usize> = Vec::new();
+    let mut best_score = f64::NEG_INFINITY;
+
+    for (anchor_idx, anchor) in cells.iter().enumerate() {
+        for &step in &step_cands {
+            let tol = 0.45 * step;
+            let mut matched: [(i32, i32, usize, f64); 32] = [(0, 0, 0, 0.0); 32];
+            let mut m_len = 0usize;
+
+            for (j, c) in cells.iter().enumerate() {
+                if (c.cx - anchor.cx).abs() > 3.5 * step / slope.max(0.3)
+                    || (c.cy - anchor.cy).abs() > 3.5 * step
+                {
+                    continue;
+                }
+                let ku = ((c.u - anchor.u) / step).round() as i32;
+                let kv = ((c.v - anchor.v) / step).round() as i32;
+                if ku.abs() > 2 || kv.abs() > 2 {
+                    continue;
+                }
+                let eu = (c.u - (anchor.u + f64::from(ku) * step)).abs();
+                let ev = (c.v - (anchor.v + f64::from(kv) * step)).abs();
+                if eu <= tol && ev <= tol && m_len < matched.len() {
+                    matched[m_len] = (ku, kv, j, (eu + ev) / step);
+                    m_len += 1;
+                }
+            }
+            if m_len < 4 {
+                continue;
+            }
+
+            // Evaluate 3x3 lattice windows [ku0..=ku0+2] x [kv0..=kv0+2] containing anchor (0, 0).
+            for ku0 in -2..=0 {
+                for kv0 in -2..=0 {
+                    let mut grid = [None::<(usize, f64)>; 9];
+                    let mut slots = 0usize;
+                    let mut err_sum = 0.0;
+                    let mut bucket_mask = 0u8;
+                    for &(ku, kv, idx, err) in &matched[..m_len] {
+                        if (ku0..=ku0 + 2).contains(&ku) && (kv0..=kv0 + 2).contains(&kv) {
+                            let slot = ((ku - ku0) * 3 + (kv - kv0)) as usize;
+                            match grid[slot] {
+                                None => {
+                                    grid[slot] = Some((idx, err));
+                                    slots += 1;
+                                    err_sum += err;
+                                    bucket_mask |= 1u8 << cells[idx].color_bucket;
+                                }
+                                Some((_, prev_err)) if err < prev_err => {
+                                    err_sum = err_sum - prev_err + err;
+                                    grid[slot] = Some((idx, err));
+                                    bucket_mask |= 1u8 << cells[idx].color_bucket;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let color_count = bucket_mask.count_ones();
+                    if slots >= 4 && color_count >= 2 {
+                        let score =
+                            slots as f64 * 100.0 + f64::from(color_count) * 12.0 - err_sum * 15.0;
+                        if score > best_score {
+                            best_score = score;
+                            best_indices.clear();
+                            for item in grid.into_iter().flatten() {
+                                best_indices.push(item.0);
+                            }
+                            if !best_indices.contains(&anchor_idx) && best_indices.len() >= 4 {
+                                // Keep grid cells as matched.
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best_indices.len() < 4 {
+        return None;
+    }
+
+    let mut pts = Vec::with_capacity(best_indices.len() * 4);
+    for &idx in &best_indices {
+        let [x, y, w, h] = cells[idx].bbox;
+        let x0 = x as f64;
+        let y0 = y as f64;
+        let x1 = (x + w) as f64;
+        let y1 = (y + h) as f64;
+        pts.push((x0, y0));
+        pts.push((x1, y0));
+        pts.push((x1, y1));
+        pts.push((x0, y1));
+    }
+
+    let hull = convex_hull_2d(&pts);
+    let (cx, cy, top_y, top_width, bbox) = hull_summary(&hull)?;
+    if top_width < 24.0 * sx || top_width > 260.0 * sx {
+        return None;
+    }
+    let conf = (0.72 + 0.03 * (best_indices.len() as f64)).clamp(0.0, 0.99);
+    Some((cx, cy, top_y, top_width, bbox, conf, hull))
+}
+
+// -----------------------------------------------------------------------------
+// 4. ConvenienceStore (red/yellow stripe clustering + convex hull, +15)
+// -----------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct StripeFrag {
+    bbox: [usize; 4], // frame coords
+    cx: f64,
+    cy: f64,
+    area: usize,
+    is_red: bool,
+}
+
+fn bbox_gap(a: [usize; 4], b: [usize; 4]) -> f64 {
+    let ax1 = a[0] + a[2];
+    let ay1 = a[1] + a[3];
+    let bx1 = b[0] + b[2];
+    let by1 = b[1] + b[3];
+    let dx = if ax1 < b[0] {
+        b[0] - ax1
+    } else if bx1 < a[0] {
+        a[0] - bx1
+    } else {
+        0
+    };
+    let dy = if ay1 < b[1] {
+        b[1] - ay1
+    } else if by1 < a[1] {
+        a[1] - by1
+    } else {
+        0
+    };
+    (dx as f64).hypot(dy as f64)
+}
+
+fn detect_convenience_store(
+    frame: &Frame,
+    bg: &[u8],
+    roi: [usize; 4],
+    est_w: f64,
+    cfg: &Config,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [rx0, ry0, rw, rh] = roi;
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+
+    let mut red_mask = vec![0u8; rw * rh];
+    let mut yel_mask = vec![0u8; rw * rh];
+    let (mut red_cnt, mut yel_cnt) = (0usize, 0usize);
+
+    for ly in 0..rh {
+        let y = ry0 + ly;
+        let bg_y = row_bg_at(frame, bg, y);
+        for lx in 0..rw {
+            let x = rx0 + lx;
+            let p = bgr_at(frame, x, y);
+            if bg_dist(p, bg_y) < 15 {
+                continue;
+            }
+            let (h, s, v, _) = bgr_to_hsv(p);
+            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+            if (h <= 14 || h >= 165)
+                && s >= 110
+                && v >= 75
+                && r > g + 50
+                && r > b + 55
+                && b * 10 <= r * 5
+            {
+                red_mask[ly * rw + lx] = 255;
+                red_cnt += 1;
+            } else if (15..=35).contains(&h) && s >= 75 && v >= 95 && r > b + 25 && g > b + 15 {
+                yel_mask[ly * rw + lx] = 255;
+                yel_cnt += 1;
+            }
+        }
+    }
+
+    let min_frag_area = (8.0 * s_area).round().max(4.0) as usize;
+    if red_cnt < min_frag_area || yel_cnt < min_frag_area {
+        return None;
+    }
+
+    let red_ccl = two_pass_ccl(&red_mask, rw, rh);
+    let yel_ccl = two_pass_ccl(&yel_mask, rw, rh);
+    let mut frags: Vec<StripeFrag> = Vec::new();
+
+    for (ccl, is_red) in [(&red_ccl, true), (&yel_ccl, false)] {
+        for st in &ccl.stats {
+            if st.area >= min_frag_area {
+                let (cx_l, cy_l) = st.centroid();
+                frags.push(StripeFrag {
+                    bbox: [rx0 + st.bbox[0], ry0 + st.bbox[1], st.bbox[2], st.bbox[3]],
+                    cx: rx0 as f64 + cx_l,
+                    cy: ry0 as f64 + cy_l,
+                    area: st.area,
+                    is_red,
+                });
+            }
+        }
+    }
+    if frags.len() < 2 {
+        return None;
+    }
+
+    let prox_gap = if est_w > 1.0 {
+        (0.35 * est_w).max(12.0 * sx)
+    } else {
+        (48.0 * sx).max(16.0)
+    };
+    let max_span = if est_w > 1.0 {
+        (1.35 * est_w).max(60.0 * sx)
+    } else {
+        260.0 * sx
+    };
+
+    let mut visited = vec![false; frags.len()];
+    let mut best_cluster: Option<(Vec<usize>, usize)> = None;
+    let min_color_area = (12.0 * s_area).round().max(6.0) as usize;
+
+    for i in 0..frags.len() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut queue = vec![i];
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            for j in 0..frags.len() {
+                if visited[j] {
+                    continue;
+                }
+                let gap = bbox_gap(frags[cur].bbox, frags[j].bbox);
+                let cdist = (frags[cur].cx - frags[j].cx).hypot(frags[cur].cy - frags[j].cy);
+                if gap <= prox_gap && cdist <= max_span {
+                    visited[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+
+        let mut r_area = 0usize;
+        let mut y_area = 0usize;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        for &idx in &queue {
+            let f = &frags[idx];
+            if f.is_red {
+                r_area += f.area;
+            } else {
+                y_area += f.area;
+            }
+            min_x = min_x.min(f.bbox[0]);
+            min_y = min_y.min(f.bbox[1]);
+            max_x = max_x.max(f.bbox[0] + f.bbox[2]);
+            max_y = max_y.max(f.bbox[1] + f.bbox[3]);
+        }
+        let span_w = (max_x - min_x) as f64;
+        let span_h = (max_y - min_y).max(1) as f64;
+        let aspect = span_w / span_h;
+        if r_area >= min_color_area
+            && y_area >= min_color_area
+            && span_w >= 28.0 * sx
+            && span_w <= 260.0 * sx
+            && (0.70..=4.50).contains(&aspect)
+        {
+            let total_area = r_area + y_area;
+            if best_cluster.as_ref().is_none_or(|b| total_area > b.1) {
+                best_cluster = Some((queue, total_area));
+            }
+        }
+    }
+
+    let (cluster, total_area) = best_cluster?;
+    let mut pts = Vec::with_capacity(cluster.len() * 4);
+    for idx in cluster {
+        let [x, y, w, h] = frags[idx].bbox;
+        pts.push((x as f64, y as f64));
+        pts.push(((x + w) as f64, y as f64));
+        pts.push(((x + w) as f64, (y + h) as f64));
+        pts.push((x as f64, (y + h) as f64));
+    }
+    let hull = convex_hull_2d(&pts);
+    let (cx, cy, top_y, top_width, bbox) = hull_summary(&hull)?;
+    let conf = (0.76 + (total_area as f64 / (1500.0 * s_area)).min(0.22)).clamp(0.0, 0.99);
+    Some((cx, cy, top_y, top_width, bbox, conf, hull))
+}
+
+// -----------------------------------------------------------------------------
+// 5. MedicineBottle (tall bottle top ellipse ring enhancement in upper 0.35*bw band)
+// -----------------------------------------------------------------------------
+fn enhance_bottle_cap_in_bbox(
+    frame: &Frame,
+    bg: &[u8],
+    bbox: [i32; 4],
+    expected_cx: f64,
+    cfg: &Config,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let [bx, by, bw, bh] = bbox;
+    if bw < 14 || bh <= 0 || (bh as f64) <= 1.2 * (bw as f64) {
+        return None;
+    }
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+
+    let pad_x = (4.0 * sx).round() as i32;
+    let ext_up = (0.50 * bw as f64).round() as i32;
+    let band_h = ((0.35 * bw as f64).ceil() as i32).max(10);
+
+    let x0 = (bx - pad_x).max(0) as usize;
+    let x1 = (bx + bw + pad_x).min(frame.width as i32).max(0) as usize;
+    let y0 = (by - ext_up).max(0) as usize;
+    let y1 = (by + band_h).min(frame.height as i32).max(0) as usize;
+    if x1 <= x0 + 6 || y1 <= y0 + 4 {
+        return None;
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+
+    let mut mask = vec![0u8; rw * rh];
+    let mut fg_cnt = 0usize;
+    for ly in 0..rh {
+        let y = y0 + ly;
+        let bg_y = row_bg_at(frame, bg, y);
+        for lx in 0..rw {
+            let x = x0 + lx;
+            let p = bgr_at(frame, x, y);
+            let (_, s, v, _) = bgr_to_hsv(p);
+            if v >= 195 && s <= 55 {
+                let d_bg = bg_dist(p, bg_y);
+                let mut grad = 0i32;
+                if x > 0 && x + 1 < frame.width && y > 0 && y + 1 < frame.height {
+                    let pl = bgr_at(frame, x - 1, y);
+                    let pr = bgr_at(frame, x + 1, y);
+                    let pu = bgr_at(frame, x, y - 1);
+                    let pd = bgr_at(frame, x, y + 1);
+                    let vl = i32::from(pl[0].max(pl[1]).max(pl[2]));
+                    let vr = i32::from(pr[0].max(pr[1]).max(pr[2]));
+                    let vu = i32::from(pu[0].max(pu[1]).max(pu[2]));
+                    let vd = i32::from(pd[0].max(pd[1]).max(pd[2]));
+                    grad = (vr - vl).abs() + (vd - vu).abs();
+                }
+                if d_bg >= 8 || grad >= 12 {
+                    mask[ly * rw + lx] = 255;
+                    fg_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let min_area = (18.0 * s_area).round().max(10.0) as usize;
+    if fg_cnt < min_area {
+        return None;
+    }
+
+    let ccl = two_pass_ccl(&mask, rw, rh);
+    let cap = ccl
+        .stats
+        .iter()
+        .filter(|st| {
+            let [_, cy_l, cbw, cbh] = st.bbox;
+            let aspect = cbw as f64 / cbh.max(1) as f64;
+            let (ccx_l, _) = st.centroid();
+            let ccx = x0 as f64 + ccx_l;
+            let cap_bot = (y0 + cy_l + cbh) as i32;
+            st.area >= min_area
+                && cap_bot >= by - 4
+                && (cbw as f64) >= 0.40 * (bw as f64)
+                && (cbw as f64) <= 1.15 * (bw as f64) + 4.0
+                && (1.10..=3.50).contains(&aspect)
+                && (ccx - expected_cx).abs() <= 0.28 * (bw as f64)
+        })
+        .max_by_key(|st| st.area)?;
+
+    let (cx_l, cy_l) = cap.centroid();
+    let cx = x0 as f64 + cx_l;
+    let cy = y0 as f64 + cy_l;
+    let top_y = (y0 + cap.bbox[1]) as f64;
+    let top_width = cap.bbox[2] as f64;
+    let cap_bbox = [
+        (x0 + cap.bbox[0]) as i32,
+        (y0 + cap.bbox[1]) as i32,
+        cap.bbox[2] as i32,
+        cap.bbox[3] as i32,
+    ];
+    let mut contour = Vec::with_capacity(12);
+    for k in 0..12 {
+        let ang = std::f64::consts::TAU * (k as f64) / 12.0;
+        contour.push((
+            cx + 0.5 * cap.bbox[2] as f64 * ang.cos(),
+            cy + 0.5 * cap.bbox[3] as f64 * ang.sin(),
+        ));
+    }
+    Some((cx, cy, top_y, top_width, cap_bbox, 0.86, contour))
+}
+
+fn recover_medicine_bottle(
+    frame: &Frame,
+    bg: &[u8],
+    block_mask: &[u8],
+    roi: [usize; 4],
+    cfg: &Config,
+) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+    let total = frame.width.checked_mul(frame.height)?;
+    if block_mask.len() < total {
+        return None;
+    }
+    let [rx0, ry0, rw, rh] = roi;
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let mut sub_mask = vec![0u8; rw * rh];
+    for ly in 0..rh {
+        let src_off = (ry0 + ly) * frame.width + rx0;
+        sub_mask[ly * rw..ly * rw + rw].copy_from_slice(&block_mask[src_off..src_off + rw]);
+    }
+    let ccl = two_pass_ccl(&sub_mask, rw, rh);
+    let min_bw = (16.0 * sx).round().max(8.0) as usize;
+    let min_bh = (28.0 * sy).round().max(14.0) as usize;
+
+    let mut best = None;
+    for st in &ccl.stats {
+        let [lx, ly, bw, bh] = st.bbox;
+        if bw < min_bw || bh < min_bh || (bh as f64) <= 1.2 * (bw as f64) {
+            continue;
+        }
+        let bbox = [
+            (rx0 + lx) as i32,
+            (ry0 + ly) as i32,
+            bw as i32,
+            bh as i32,
+        ];
+        let expected_cx = (rx0 + lx) as f64 + bw as f64 * 0.5;
+        if let Some(hit) = enhance_bottle_cap_in_bbox(frame, bg, bbox, expected_cx, cfg) {
+            let full_bbox = [bbox[0], hit.4[1].min(bbox[1]), bbox[2].max(hit.4[2]), bbox[3]];
+            let candidate = (hit.0, hit.1, hit.2, hit.3, full_bbox, hit.5, hit.6);
+            if best.as_ref().is_none_or(|b: &(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)| candidate.3 > b.3) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+// -----------------------------------------------------------------------------
+// 6. WeChatPay (+5: green WeChat Pay logo + white inner mark)
+// -----------------------------------------------------------------------------
+fn detect_wechat_pay(
+    frame: &Frame,
+    chosen: &Block,
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
+    if bw_i < 16 || bh_i < 12 {
+        return None;
+    }
+    let (sx, sy, _) = scale_factors(frame, cfg);
+    let s_area = sx * sy;
+    let x0 = bx_i.max(0) as usize;
+    let y0 = by_i.max(0) as usize;
+    let x1 = (bx_i + bw_i).min(frame.width as i32).max(0) as usize;
+    let y1 = (by_i + bh_i).min(frame.height as i32).max(0) as usize;
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return None;
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+
+    let mut green_mask = vec![0u8; rw * rh];
+    let mut green_cnt = 0usize;
+    for ly in 0..rh {
+        let y = y0 + ly;
+        for lx in 0..rw {
+            let x = x0 + lx;
+            let p = bgr_at(frame, x, y);
+            let (h, s, _, _) = bgr_to_hsv(p);
+            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+            if (45..=78).contains(&h) && s >= 90 && g > r + 35 && g > b + 25 {
+                green_mask[ly * rw + lx] = 255;
+                green_cnt += 1;
+            }
+        }
+    }
+
+    let min_green_area = (36.0 * s_area).round().max(16.0) as usize;
+    if green_cnt < min_green_area {
+        return None;
+    }
+
+    let ccl = two_pass_ccl(&green_mask, rw, rh);
+    let min_gw = (10.0 * sx).round().max(6.0) as usize;
+    let min_gh = (8.0 * sy).round().max(5.0) as usize;
+    let min_white = (6.0 * s_area).round().max(3.0) as usize;
+
+    for st in &ccl.stats {
+        let [gx, gy, gw, gh] = st.bbox;
+        if st.area < min_green_area || gw < min_gw || gh < min_gh {
+            continue;
+        }
+        // Check for a white inner mark inside the green logo bounding box.
+        let mut white_in_logo = 0usize;
+        for ly in (gy + 1)..(gy + gh).saturating_sub(1) {
+            let mut row_left_green = false;
+            let mut row_white_pending = 0usize;
+            for lx in gx..gx + gw {
+                let lbl = ccl.labels[ly * rw + lx];
+                if lbl == st.id {
+                    if row_left_green && row_white_pending > 0 {
+                        white_in_logo += row_white_pending;
+                        row_white_pending = 0;
+                    }
+                    row_left_green = true;
+                } else if row_left_green {
+                    let p = bgr_at(frame, x0 + lx, y0 + ly);
+                    let (_, s, v, mn) = bgr_to_hsv(p);
+                    if v >= 215 && s <= 35 && (v - mn) <= 32 {
+                        row_white_pending += 1;
+                    }
+                }
+            }
+        }
+        if white_in_logo >= min_white && white_in_logo <= (st.area * 2) / 3 {
+            return Some(SpecialRefinement {
+                kind: SpecialKind::WeChatPay,
+                bonus: Some(BonusBlock::WeChatPay),
+                x: chosen.x,
+                y: chosen.y,
+                top_y: chosen.top_y,
+                top_width: chosen.top_width,
+                confidence: 0.93,
+                contour: Vec::new(),
+            });
+        }
+    }
+
+    None
+}
+
+// -----------------------------------------------------------------------------
+// 7. MusicBox (+30: ornate pastel pink/lavender + gold gramophone signature)
+// -----------------------------------------------------------------------------
+fn detect_music_box(
+    frame: &Frame,
+    bg: &[u8],
+    chosen: &Block,
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
+    if bw_i < 20 || bh_i < 16 {
+        return None;
+    }
+    let x0 = bx_i.max(0) as usize;
+    let y0 = by_i.max(0) as usize;
+    let x1 = (bx_i + bw_i).min(frame.width as i32).max(0) as usize;
+    let y1 = (by_i + bh_i).min(frame.height as i32).max(0) as usize;
+    if x1 <= x0 + 10 || y1 <= y0 + 10 {
+        return None;
+    }
+
+    let (_, _, _) = scale_factors(frame, cfg);
+    let total_box = (x1 - x0) * (y1 - y0);
+    let mut fg_total = 0usize;
+    let mut pink_cnt = 0usize;
+    let mut gold_cnt = 0usize;
+    let mut cream_cnt = 0usize;
+
+    for y in y0..y1 {
+        let bg_y = row_bg_at(frame, bg, y);
+        for x in x0..x1 {
+            let p = bgr_at(frame, x, y);
+            if bg_dist(p, bg_y) < 15 {
+                continue;
+            }
+            fg_total += 1;
+            let (h, s, v, _) = bgr_to_hsv(p);
+            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+            // Pastel pink / rose / lavender body (distinct from vivid red awning stripes)
+            if (h >= 138 || h <= 10)
+                && (30..=165).contains(&s)
+                && v >= 145
+                && r >= g + 15
+                && (b >= g + 10 || s <= 135)
+            {
+                pink_cnt += 1;
+            } else if (14..=34).contains(&h) && s >= 55 && v >= 150 && r > b + 25 && g > b + 12 {
+                // Ornate brass / gold horn or trim
+                gold_cnt += 1;
+            } else if v >= 225 && s <= 28 {
+                cream_cnt += 1;
+            }
+        }
+    }
+
+    let denom = fg_total.max(total_box / 3).max(1) as f64;
+    let pink_frac = pink_cnt as f64 / denom;
+    let gold_frac = gold_cnt as f64 / denom;
+    let ornate_frac = (gold_cnt + cream_cnt) as f64 / denom;
+
+    if pink_frac >= 0.12 && gold_frac >= 0.025 && (pink_frac + ornate_frac) >= 0.22 {
+        return Some(SpecialRefinement {
+            kind: SpecialKind::MusicBox,
+            bonus: Some(BonusBlock::MusicBox),
+            x: chosen.x,
+            y: chosen.y,
+            top_y: chosen.top_y,
+            top_width: chosen.top_width,
+            confidence: (0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99),
+            contour: Vec::new(),
+        });
+    }
+
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Public Hooks for M3 vision.rs
+// -----------------------------------------------------------------------------
+
+/// Fragment-recovery pass invoked when standard `find_target` yields `Missing` or fragmented blocks.
+pub fn recover_special_target(
+    frame: &Frame,
+    bg: &[u8],
+    block_mask: &[u8],
+    piece: &Piece,
+    search_roi: [i32; 4],
+    cfg: &Config,
+) -> Option<SpecialDetection> {
+    if !frame.valid() {
+        return None;
+    }
+    let roi = clamp_roi(frame, search_roi).or_else(|| default_search_roi(frame, piece, cfg))?;
+
+    let mut best: Option<SpecialDetection> = None;
+    let mut consider = |kind: SpecialKind,
+                        cand: Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)>| {
+        if let Some((cx, cy, top_y, top_width, bbox, conf, contour)) = cand {
+            if !valid_target_geometry(frame, piece, cx, cy, cfg) {
+                return;
+            }
+            let det = SpecialDetection {
+                kind,
+                bonus: kind.bonus(),
+                block: Block {
+                    x: cx,
+                    y: cy,
+                    bbox,
+                    area: (bbox[2].max(1) * bbox[3].max(1)),
+                    top_y,
+                    top_width,
+                    dot: None,
+                },
+                confidence: conf,
+                contour,
+            };
+            if best.as_ref().is_none_or(|b| det.confidence > b.confidence) {
+                best = Some(det);
+            }
+        }
+    };
+
+    consider(
+        SpecialKind::RubiksCube,
+        detect_rubiks_cube(frame, bg, roi, cfg),
+    );
+    consider(
+        SpecialKind::ConvenienceStore,
+        detect_convenience_store(frame, bg, roi, 0.0, cfg),
+    );
+    consider(
+        SpecialKind::SilverPillar,
+        detect_silver_pillar(frame, bg, roi, cfg),
+    );
+    consider(
+        SpecialKind::MedicineBottle,
+        recover_medicine_bottle(frame, bg, block_mask, roi, cfg),
+    );
+
+    best
+}
+
+/// Refinement & bonus-classification pass on an already-selected target `Block`.
+pub fn refine_and_classify_target(
+    frame: &Frame,
+    bg: &[u8],
+    chosen: &Block,
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    if !frame.valid() {
+        return None;
+    }
+
+    // 1. WeChatPay (+5): green logo + white inner mark
+    if let Some(res) = detect_wechat_pay(frame, chosen, cfg) {
+        return Some(res);
+    }
+
+    // Build padded upper-face ROI for structural/bonus recognizers.
+    let [bx, by, bw, bh] = chosen.bbox;
+    let (sx, _, _) = scale_factors(frame, cfg);
+    let pad = (6.0 * sx).round() as i32;
+    let upper_h = ((0.78 * bw as f64).ceil() as i32).min(bh.max(1));
+    if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
+        // 2. ConvenienceStore (+15): red + yellow roof stripes
+        if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
+            detect_convenience_store(frame, bg, roi, bw as f64, cfg)
+        {
+            return Some(SpecialRefinement {
+                kind: SpecialKind::ConvenienceStore,
+                bonus: Some(BonusBlock::ConvenienceStore),
+                x: cx,
+                y: cy,
+                top_y,
+                top_width,
+                confidence: conf,
+                contour,
+            });
+        }
+
+        // 3. RubiksCube (+10): isometric 3x3 (u, v) lattice
+        if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
+            detect_rubiks_cube(frame, bg, roi, cfg)
+        {
+            return Some(SpecialRefinement {
+                kind: SpecialKind::RubiksCube,
+                bonus: Some(BonusBlock::RubiksCube),
+                x: cx,
+                y: cy,
+                top_y,
+                top_width,
+                confidence: conf,
+                contour,
+            });
+        }
+    }
+
+    // 4. MusicBox (+30): ornate pastel pink/lavender + gold gramophone signature
+    if let Some(res) = detect_music_box(frame, bg, chosen, cfg) {
+        return Some(res);
+    }
+
+    // 5. VinylRecord: dark disc + saturated red label CCL + empirical dy_comp
+    if let Some(res) = detect_vinyl_record(frame, bg, chosen, cfg) {
+        return Some(res);
+    }
+
+    // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
+    if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
+        if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
+            detect_silver_pillar(frame, bg, roi, cfg)
+        {
+            return Some(SpecialRefinement {
+                kind: SpecialKind::SilverPillar,
+                bonus: None,
+                x: cx,
+                y: cy,
+                top_y,
+                top_width,
+                confidence: conf,
+                contour,
+            });
+        }
+    }
+
+    // 7. MedicineBottle: tall upright bottle top-ring enhancement in upper 0.35*bw band
+    if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
+        enhance_bottle_cap_in_bbox(frame, bg, chosen.bbox, chosen.x, cfg)
+    {
+        return Some(SpecialRefinement {
+            kind: SpecialKind::MedicineBottle,
+            bonus: None,
+            x: cx,
+            y: cy,
+            top_y,
+            top_width,
+            confidence: conf,
+            contour,
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_frame(w: usize, h: usize, bg: [u8; 3]) -> (Frame, Vec<u8>) {
+        let mut bgr = Vec::with_capacity(w * h * 3);
+        for _ in 0..(w * h) {
+            bgr.extend_from_slice(&bg);
+        }
+        let mut row_bg = Vec::with_capacity(h * 3);
+        for _ in 0..h {
+            row_bg.extend_from_slice(&bg);
+        }
+        (
+            Frame {
+                width: w,
+                height: h,
+                bgr,
+            },
+            row_bg,
+        )
+    }
+
+    fn set_px(frame: &mut Frame, x: i32, y: i32, color: [u8; 3]) {
+        if x >= 0 && y >= 0 && (x as usize) < frame.width && (y as usize) < frame.height {
+            let idx = (y as usize * frame.width + x as usize) * 3;
+            frame.bgr[idx..idx + 3].copy_from_slice(&color);
+        }
+    }
+
+    fn fill_ellipse(frame: &mut Frame, cx: f64, cy: f64, rx: f64, ry: f64, color: [u8; 3]) {
+        let x0 = (cx - rx - 1.0).floor() as i32;
+        let x1 = (cx + rx + 1.0).ceil() as i32;
+        let y0 = (cy - ry - 1.0).floor() as i32;
+        let y1 = (cy + ry + 1.0).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let nx = (f64::from(x) - cx) / rx;
+                let ny = (f64::from(y) - cy) / ry;
+                if nx * nx + ny * ny <= 1.0 {
+                    set_px(frame, x, y, color);
+                }
+            }
+        }
+    }
+
+    fn fill_rect(frame: &mut Frame, x: i32, y: i32, w: i32, h: i32, color: [u8; 3]) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                set_px(frame, xx, yy, color);
+            }
+        }
+    }
+
+    fn default_piece() -> Piece {
+        Piece {
+            x: 160.0,
+            y: 650.0,
+            bbox: [142, 590, 36, 74],
+            area: 1800,
+            tpl_score: 0.9,
+            source: "legacy",
+            shape_score: 0.0,
+        }
+    }
+
+    #[test]
+    fn bonus_block_points_mapping() {
+        assert_eq!(BonusBlock::MusicBox.points(), 30);
+        assert_eq!(BonusBlock::ConvenienceStore.points(), 15);
+        assert_eq!(BonusBlock::RubiksCube.points(), 10);
+        assert_eq!(BonusBlock::WeChatPay.points(), 5);
+        assert_eq!(SpecialKind::SilverPillar.bonus(), None);
+        assert_eq!(SpecialKind::VinylRecord.bonus(), None);
+        assert_eq!(SpecialKind::MedicineBottle.bonus(), None);
+        assert_eq!(SpecialKind::MusicBox.bonus(), Some(BonusBlock::MusicBox));
+    }
+
+    #[test]
+    fn two_pass_ccl_merges_u_shape_and_diagonal_components() {
+        // 8x6 mask with a U-shape (requires equivalence union) and a separate diagonal line.
+        #[rustfmt::skip]
+        let mask = [
+            1, 0, 1, 0, 0, 0, 0, 0,
+            1, 0, 1, 0, 0, 1, 0, 0,
+            1, 1, 1, 0, 0, 0, 1, 0,
+            0, 0, 0, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 1, 0, 0, 0, 0,
+        ];
+        let res = two_pass_ccl(&mask, 8, 6);
+        assert_eq!(res.stats.len(), 3);
+        assert_eq!(res.stats[0].area, 7);
+        assert_eq!(res.stats[0].bbox, [0, 0, 3, 3]);
+        assert_eq!(res.stats[1].area, 3);
+        assert_eq!(res.stats[1].bbox, [5, 1, 3, 3]);
+        assert_eq!(res.stats[2].area, 2);
+        assert_eq!(res.stats[2].bbox, [2, 5, 2, 1]);
+        // All pixels in the U-shape must share label 1.
+        assert_eq!(res.labels[0], 1);
+        assert_eq!(res.labels[2], 1);
+        assert_eq!(res.labels[2 * 8 + 1], 1);
+    }
+
+    #[test]
+    fn convex_hull_2d_discards_interior_and_collinear_points() {
+        let pts = [
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 3.0),
+            (2.0, 1.5),
+            (1.0, 1.0),
+            (0.0, 3.0),
+            (0.0, 0.0),
+        ];
+        let hull = convex_hull_2d(&pts);
+        assert_eq!(hull.len(), 4);
+        assert_eq!(hull, vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]);
+    }
+
+    #[test]
+    fn silver_pillar_concentric_rings_recognized() {
+        let cfg = Config::default();
+        let (mut frame, bg) = make_frame(553, 1050, [195, 195, 195]);
+        let piece = default_piece();
+        let (tx, ty) = (350.0, 420.0);
+        // Pillar body + concentric bright metallic elliptical rings with dark metallic groove.
+        fill_rect(&mut frame, 300, 420, 100, 140, [155, 155, 155]);
+        fill_ellipse(&mut frame, tx, ty, 50.0, 29.0, [225, 225, 225]);
+        fill_ellipse(&mut frame, tx, ty, 38.0, 22.0, [120, 120, 120]);
+        fill_ellipse(&mut frame, tx, ty, 24.0, 14.0, [222, 222, 222]);
+
+        let det = recover_special_target(&frame, &bg, &[], &piece, [270, 360, 160, 220], &cfg)
+            .expect("SilverPillar should be recovered");
+        assert_eq!(det.kind, SpecialKind::SilverPillar);
+        assert_eq!(det.bonus, None);
+        assert!((det.block.x - tx).abs() <= 2.5, "got x={}", det.block.x);
+        assert!((det.block.y - ty).abs() <= 2.5, "got y={}", det.block.y);
+    }
+
+    #[test]
+    fn vinyl_record_refines_center_with_dy_compensation() {
+        let cfg = Config::default();
+        let (mut frame, bg) = make_frame(553, 1050, [215, 210, 200]);
+        let (tx, ty) = (340.0, 430.0);
+        // Dark vinyl disc + saturated red center label.
+        fill_ellipse(&mut frame, tx, ty, 58.0, 34.0, [35, 35, 38]);
+        fill_ellipse(&mut frame, tx, ty, 18.0, 10.5, [30, 35, 220]);
+
+        let chosen = Block {
+            x: tx + 4.0,
+            y: ty + 6.0,
+            bbox: [280, 394, 120, 74],
+            area: 6500,
+            top_y: 396.0,
+            top_width: 116.0,
+            dot: None,
+        };
+        let refined = refine_and_classify_target(&frame, &bg, &chosen, &cfg)
+            .expect("VinylRecord should be refined");
+        assert_eq!(refined.kind, SpecialKind::VinylRecord);
+        assert_eq!(refined.bonus, None);
+        assert!((refined.x - tx).abs() <= 2.0);
+        // Expected cy includes empirical dy_comp = -1.5 * scale_y (-1.5 px at h=1050).
+        assert!((refined.y - (ty - 1.5)).abs() <= 2.0, "got y={}", refined.y);
+    }
+
+    #[test]
+    fn rubiks_cube_isometric_lattice_recovery_and_bonus() {
+        let cfg = Config::default();
+        let (mut frame, bg) = make_frame(553, 1050, [220, 215, 210]);
+        let piece = default_piece();
+        let slope = cfg.f("axis_slope");
+        let (cx0, cy0) = (360.0, 430.0);
+        let step_u = 22.0;
+        let step_v = 22.0;
+        // Dark cube base
+        fill_ellipse(&mut frame, cx0, cy0 + 25.0, 66.0, 42.0, [40, 40, 40]);
+
+        // Draw 3x3 isometric stickers in (u, v) coordinates.
+        let colors = [
+            [40, 40, 230],   // red
+            [35, 150, 240],  // orange
+            [40, 225, 240],  // yellow
+            [50, 195, 60],   // green
+            [230, 130, 40],  // blue
+            [240, 240, 240], // white
+            [40, 40, 230],
+            [40, 225, 240],
+            [50, 195, 60],
+        ];
+        for iu in -1..=1 {
+            for iv in -1..=1 {
+                let du = f64::from(iu) * step_u;
+                let dv = f64::from(iv) * step_v;
+                // Invert u = x*slope + y, v = -x*slope + y => dx = (du - dv)/(2*slope), dy = (du + dv)/2
+                let sx = cx0 + (du - dv) / (2.0 * slope);
+                let sy = cy0 + (du + dv) * 0.5;
+                let idx = ((iu + 1) * 3 + (iv + 1)) as usize;
+                fill_rect(
+                    &mut frame,
+                    (sx - 6.0).round() as i32,
+                    (sy - 4.0).round() as i32,
+                    12,
+                    8,
+                    colors[idx],
+                );
+            }
+        }
+
+        let det = recover_special_target(&frame, &bg, &[], &piece, [270, 360, 180, 150], &cfg)
+            .expect("RubiksCube should be recovered");
+        assert_eq!(det.kind, SpecialKind::RubiksCube);
+        assert_eq!(det.bonus, Some(BonusBlock::RubiksCube));
+        assert_eq!(det.bonus.unwrap().points(), 10);
+        assert!((det.block.x - cx0).abs() <= 4.0, "got x={}", det.block.x);
+        assert!((det.block.y - cy0).abs() <= 4.0, "got y={}", det.block.y);
+    }
+
+    #[test]
+    fn convenience_store_red_yellow_stripe_hull_and_bonus() {
+        let cfg = Config::default();
+        let (mut frame, bg) = make_frame(553, 1050, [225, 220, 210]);
+        let piece = default_piece();
+        // Alternating red and yellow roof awning stripes separated by white gaps.
+        let (x0, y0) = (300, 400);
+        for i in 0..6 {
+            let color = if i % 2 == 0 {
+                [35, 35, 235] // red
+            } else {
+                [35, 225, 245] // yellow
+            };
+            fill_rect(&mut frame, x0 + i * 18, y0, 14, 28, color);
+        }
+
+        let det = recover_special_target(&frame, &bg, &[], &piece, [280, 380, 150, 80], &cfg)
+            .expect("ConvenienceStore should be recovered");
+        assert_eq!(det.kind, SpecialKind::ConvenienceStore);
+        assert_eq!(det.bonus, Some(BonusBlock::ConvenienceStore));
+        assert_eq!(det.bonus.unwrap().points(), 15);
+        assert!((det.block.x - 352.0).abs() <= 4.0, "got x={}", det.block.x);
+        assert!((det.block.y - 414.0).abs() <= 4.0, "got y={}", det.block.y);
+    }
+
+    #[test]
+    fn medicine_bottle_recovers_faint_top_cap_ring() {
+        let cfg = Config::default();
+        let (mut frame, bg) = make_frame(553, 1050, [205, 200, 195]);
+        let piece = default_piece();
+        let (tx, ty) = (350.0, 395.0);
+        // Tall cyan/pastel bottle body (bh > 1.2 * bw) and pale white top cap close to bg.
+        fill_rect(&mut frame, 315, 408, 70, 120, [220, 195, 140]);
+        fill_ellipse(&mut frame, tx, ty, 32.0, 16.0, [238, 236, 234]);
+
+        let mut block_mask = vec![0u8; 553 * 1050];
+        for y in 408..528 {
+            for x in 315..385 {
+                block_mask[y * 553 + x] = 255;
+            }
+        }
+
+        let det = recover_special_target(
+            &frame,
+            &bg,
+            &block_mask,
+            &piece,
+            [295, 375, 110, 165],
+            &cfg,
+        )
+        .expect("MedicineBottle should be recovered");
+        assert_eq!(det.kind, SpecialKind::MedicineBottle);
+        assert_eq!(det.bonus, None);
+        assert!((det.block.x - tx).abs() <= 3.0);
+        assert!((det.block.y - ty).abs() <= 3.0);
+    }
+
+    #[test]
+    fn music_box_and_wechat_pay_bonus_classification() {
+        let cfg = Config::default();
+
+        // 1. MusicBox (+30): pastel pink body + ornate gold horn
+        let (mut mb_frame, mb_bg) = make_frame(553, 1050, [210, 215, 220]);
+        fill_rect(&mut mb_frame, 290, 380, 110, 90, [185, 145, 235]); // pastel pink
+        fill_ellipse(&mut mb_frame, 345.0, 415.0, 24.0, 15.0, [55, 190, 235]); // gold horn
+        let mb_block = Block {
+            x: 345.0,
+            y: 415.0,
+            bbox: [290, 380, 110, 90],
+            area: 9900,
+            top_y: 380.0,
+            top_width: 110.0,
+            dot: None,
+        };
+        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &mb_block, &cfg)
+            .expect("MusicBox should be classified");
+        assert_eq!(mb_ref.kind, SpecialKind::MusicBox);
+        assert_eq!(mb_ref.bonus, Some(BonusBlock::MusicBox));
+        assert_eq!(mb_ref.bonus.unwrap().points(), 30);
+
+        // 2. WeChatPay (+5): WeChat green logo + white inner mark
+        let (mut wx_frame, wx_bg) = make_frame(553, 1050, [225, 220, 215]);
+        fill_rect(&mut wx_frame, 290, 380, 100, 90, [245, 245, 245]); // white block body
+        fill_ellipse(&mut wx_frame, 340.0, 412.0, 26.0, 16.0, [45, 195, 35]); // WeChat green
+        fill_ellipse(&mut wx_frame, 340.0, 412.0, 10.0, 6.0, [250, 250, 250]); // white inner mark
+        let wx_block = Block {
+            x: 340.0,
+            y: 412.0,
+            bbox: [290, 380, 100, 90],
+            area: 9000,
+            top_y: 380.0,
+            top_width: 100.0,
+            dot: None,
+        };
+        let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &wx_block, &cfg)
+            .expect("WeChatPay should be classified");
+        assert_eq!(wx_ref.kind, SpecialKind::WeChatPay);
+        assert_eq!(wx_ref.bonus, Some(BonusBlock::WeChatPay));
+        assert_eq!(wx_ref.bonus.unwrap().points(), 5);
+
+        // 3. Ordinary plain block must NOT be misclassified as any special/bonus block
+        let (mut plain_frame, plain_bg) = make_frame(553, 1050, [220, 220, 220]);
+        fill_rect(&mut plain_frame, 290, 380, 100, 90, [180, 140, 100]);
+        let plain_block = Block {
+            x: 340.0,
+            y: 412.0,
+            bbox: [290, 380, 100, 90],
+            area: 9000,
+            top_y: 380.0,
+            top_width: 100.0,
+            dot: None,
+        };
+        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &plain_block, &cfg).is_none());
+
+        // 4. Plain white block with white center dot must NOT trigger SilverPillar
+        let (mut white_frame, white_bg) = make_frame(553, 1050, [180, 185, 190]);
+        fill_ellipse(&mut white_frame, 340.0, 412.0, 50.0, 29.0, [242, 242, 242]);
+        fill_ellipse(&mut white_frame, 340.0, 412.0, 8.0, 4.6, [255, 255, 255]);
+        assert!(refine_and_classify_target(&white_frame, &white_bg, &plain_block, &cfg).is_none());
+    }
+
+    #[test]
+    fn refine_and_classify_handles_store_cube_pillar_and_bottle() {
+        let cfg = Config::default();
+
+        // ConvenienceStore refinement (+15)
+        let (mut store_frame, store_bg) = make_frame(553, 1050, [225, 220, 210]);
+        for i in 0..6 {
+            let color = if i % 2 == 0 {
+                [35, 35, 235]
+            } else {
+                [35, 225, 245]
+            };
+            fill_rect(&mut store_frame, 300 + i * 18, 400, 14, 28, color);
+        }
+        let store_block = Block {
+            x: 350.0,
+            y: 414.0,
+            bbox: [298, 398, 112, 80],
+            area: 8000,
+            top_y: 398.0,
+            top_width: 112.0,
+            dot: None,
+        };
+        let store_ref = refine_and_classify_target(&store_frame, &store_bg, &store_block, &cfg)
+            .expect("ConvenienceStore refinement");
+        assert_eq!(store_ref.kind, SpecialKind::ConvenienceStore);
+        assert_eq!(store_ref.bonus, Some(BonusBlock::ConvenienceStore));
+
+        // SilverPillar refinement
+        let (mut sp_frame, sp_bg) = make_frame(553, 1050, [195, 195, 195]);
+        fill_ellipse(&mut sp_frame, 350.0, 420.0, 50.0, 29.0, [225, 225, 225]);
+        fill_ellipse(&mut sp_frame, 350.0, 420.0, 36.0, 21.0, [120, 120, 120]);
+        fill_ellipse(&mut sp_frame, 350.0, 420.0, 22.0, 13.0, [222, 222, 222]);
+        let sp_block = Block {
+            x: 344.0,
+            y: 425.0,
+            bbox: [298, 390, 104, 140],
+            area: 10000,
+            top_y: 390.0,
+            top_width: 100.0,
+            dot: None,
+        };
+        let sp_ref = refine_and_classify_target(&sp_frame, &sp_bg, &sp_block, &cfg)
+            .expect("SilverPillar refinement");
+        assert_eq!(sp_ref.kind, SpecialKind::SilverPillar);
+        assert!((sp_ref.x - 350.0).abs() <= 2.5);
+        assert!((sp_ref.y - 420.0).abs() <= 2.5);
+
+        // MedicineBottle refinement
+        let (mut mb_frame, mb_bg) = make_frame(553, 1050, [205, 200, 195]);
+        fill_rect(&mut mb_frame, 315, 408, 70, 120, [220, 195, 140]);
+        fill_ellipse(&mut mb_frame, 350.0, 395.0, 32.0, 16.0, [238, 236, 234]);
+        let mb_block = Block {
+            x: 350.0,
+            y: 420.0,
+            bbox: [315, 408, 70, 120],
+            area: 8400,
+            top_y: 408.0,
+            top_width: 70.0,
+            dot: None,
+        };
+        let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &mb_block, &cfg)
+            .expect("MedicineBottle refinement");
+        assert_eq!(mb_ref.kind, SpecialKind::MedicineBottle);
+        assert!((mb_ref.x - 350.0).abs() <= 3.0);
+        assert!((mb_ref.y - 395.0).abs() <= 3.0);
+    }
+}

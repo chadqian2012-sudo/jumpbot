@@ -603,14 +603,14 @@ impl Mask {
     }
 
     fn prepare_blocks(&mut self, piece: &mut Mask, scratch: &mut RegionScratch) {
-        piece.grow_with(8, &mut scratch.morph);
+        piece.grow_with(2, &mut scratch.morph);
         for (dst, &pawn) in self.bits.iter_mut().zip(&piece.bits) {
             *dst &= !pawn;
         }
         // Closing can join an isolated rectangular strip to a nearby platform.
         // Its complete perimeter already encloses its final contour. Keep it
         // separate through closing, then restore it as an ordinary candidate.
-        const CLOSE_RADIUS: usize = 4;
+        const CLOSE_RADIUS: usize = 2;
         let neighbor_distance = 2 * CLOSE_RADIUS + 1;
         let mut strips = Vec::new();
         for stats in self.stats_only_with(true, scratch).into_iter().skip(1) {
@@ -1026,7 +1026,7 @@ mod tests {
             }
             let expected = step(
                 &step(
-                    &step(&step(&original, w, 4, true), w, 4, false),
+                    &step(&step(&original, w, 2, true), w, 2, false),
                     w,
                     1,
                     false,
@@ -1224,6 +1224,69 @@ mod tests {
                     "Some w={w} bbox=({bx},{by},{bw},{bh})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fine_piece_occlusion_preserves_nearby_narrow_target() {
+        let (w, h) = (128, 80);
+        let mut fg = vec![0u8; w * h];
+        let mut piece = vec![0u8; w * h];
+        for y in 30..60 {
+            for x in 20..36 {
+                fg[y * w + x] = 1;
+                piece[y * w + x] = 1;
+            }
+        }
+        // Narrow target 4 px to the right of the piece (would be chewed by grow_with(8)).
+        for y in 20..44 {
+            for x in 40..54 {
+                fg[y * w + x] = 1;
+            }
+        }
+        let regions = Mask::from_pixels(&fg, w, h).blocks(Mask::from_pixels(&piece, w, h));
+        assert_eq!(regions.stats.len(), 2);
+        assert_eq!(regions.stats[1], [40, 20, 14, 24, 14 * 24]);
+    }
+
+    #[test]
+    fn close_radius_2_keeps_adjacent_blocks_with_gap_at_least_5_separate() {
+        let (w, h) = (128, 80);
+        let empty_piece = vec![0u8; w * h];
+        for gap in [5usize, 6, 8] {
+            // Horizontal separation between two 16x16 blocks (not thin strips).
+            let mut fg_h = vec![0u8; w * h];
+            for y in 20..36 {
+                fg_h[y * w + 20..y * w + 36].fill(1);
+                fg_h[y * w + (36 + gap)..y * w + (52 + gap)].fill(1);
+            }
+            let regions_h =
+                Mask::from_pixels(&fg_h, w, h).blocks(Mask::from_pixels(&empty_piece, w, h));
+            assert_eq!(regions_h.stats.len(), 3, "horizontal gap={gap}");
+            assert_eq!(regions_h.stats[1], [20, 20, 16, 16, 256], "gap={gap}");
+            assert_eq!(
+                regions_h.stats[2],
+                [36 + gap as i32, 20, 16, 16, 256],
+                "gap={gap}"
+            );
+
+            // Vertical separation between two 16x16 blocks.
+            let mut fg_v = vec![0u8; w * h];
+            for y in 16..32 {
+                fg_v[y * w + 40..y * w + 56].fill(1);
+            }
+            for y in (32 + gap)..(48 + gap) {
+                fg_v[y * w + 40..y * w + 56].fill(1);
+            }
+            let regions_v =
+                Mask::from_pixels(&fg_v, w, h).blocks(Mask::from_pixels(&empty_piece, w, h));
+            assert_eq!(regions_v.stats.len(), 3, "vertical gap={gap}");
+            assert_eq!(regions_v.stats[1], [40, 16, 16, 16, 256], "gap={gap}");
+            assert_eq!(
+                regions_v.stats[2],
+                [40, 32 + gap as i32, 16, 16, 256],
+                "gap={gap}"
+            );
         }
     }
 }

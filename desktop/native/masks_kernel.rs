@@ -209,13 +209,16 @@ fn pixel_program(k: &Kernel) {
     let [bh, bs, bv] = hsv(k, bg);
     let [db, dg, dr] = std::array::from_fn(|c| (pixel[c] - bg[c]).abs());
     let diff = db + dg + dr;
+    let white_dist = db.max(dg).max(dr);
+    let dh = (h - bh).abs();
+    let hue_diff = dh.min(dh * -1 + 180);
     let t = |index: i32| k.load("table", 512 + index);
     let piece = ((s.gt(t(9)) & v.lt(t(10))) | (v.lt(110) & s.gt(25))) & h.ge(t(11)) & h.le(t(12));
     let block = (bv - v).gt(t(1))
-        | ((h - bh).abs().gt(t(2)) & s.gt(t(3)))
+        | (hue_diff.gt(t(2)) & s.gt(t(3)))
         | (s - bs).gt(t(4))
         | (bs - s).gt(t(5))
-        | (s.lt(t(6)) & v.gt(t(7)))
+        | (s.lt(t(6)) & v.gt(t(7)) & white_dist.ge(12))
         | diff.gt(t(0))
         | (t(13) & (v - bv).gt(t(8)) & s.le(bs));
     k.store(i, piece.select(255, 0));

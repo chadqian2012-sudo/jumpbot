@@ -2059,7 +2059,17 @@ mod tests {
             if let Some((x, y)) = foot {
                 let piece = result.piece.expect(name);
                 assert_eq!(piece.source, "skin-shape", "{name}");
-                assert!((piece.x - x).hypot(piece.y - y) <= 4., "{name}: {piece:?}");
+                let foot_bottom_y = f64::from(piece.bbox[1] + piece.bbox[3]);
+                let contact_offset =
+                    reference.f("piece_anchor_dy_ratio").abs() * frame.height as f64;
+                assert!(
+                    (piece.x - x).hypot(foot_bottom_y - y) <= 4.,
+                    "{name}: {piece:?}"
+                );
+                assert!(
+                    (piece.y - (foot_bottom_y - contact_offset)).abs() <= 1e-6,
+                    "{name}: {piece:?}"
+                );
                 assert!(result.target.is_some(), "{name}");
             } else {
                 assert!(result.piece.is_none() && result.target.is_none(), "{name}");

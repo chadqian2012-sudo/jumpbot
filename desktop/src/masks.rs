@@ -195,7 +195,13 @@ fn scalar_row_uninit(
     let [bh, bs, bv] = base;
     for ((p, piece), block) in row.as_chunks::<3>().0.iter().zip(piece).zip(block) {
         let [h, s, v] = hsv(p, table);
-        let diff = (0..3).map(|c| i32::from(p[c].abs_diff(bg[c]))).sum::<i32>();
+        let dh = (h - bh).abs();
+        let hue_diff = dh.min(180 - dh);
+        let db = p[0].abs_diff(bg[0]);
+        let dg = p[1].abs_diff(bg[1]);
+        let dr = p[2].abs_diff(bg[2]);
+        let diff = i32::from(db) + i32::from(dg) + i32::from(dr);
+        let white_dist = db.max(dg).max(dr);
         piece.write(
             255 * u8::from(
                 ((s > t[9] && v < t[10]) || (v < 110 && s > 25)) && h >= t[11] && h <= t[12],
@@ -204,10 +210,10 @@ fn scalar_row_uninit(
         block.write(
             255 * u8::from(
                 bv - v > t[1]
-                    || ((h - bh).abs() > t[2] && s > t[3])
+                    || (hue_diff > t[2] && s > t[3])
                     || s - bs > t[4]
                     || bs - s > t[5]
-                    || (s < t[6] && v > t[7])
+                    || (s < t[6] && v > t[7] && white_dist >= 12)
                     || diff > t[0]
                     || (t[13] != 0 && v - bv > t[8] && s <= bs),
             ),
@@ -476,6 +482,11 @@ impl Masks {
 
     pub fn backend(&self) -> &str {
         self.last
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn background_row_bgr(&self) -> &[u8] {
+        &self.bg
     }
 
     pub(crate) fn shared_pool(&mut self) -> Option<Arc<crate::screen::WorkPool>> {
@@ -807,6 +818,180 @@ mod tests {
             let via_masks = masks.compute(&frame).unwrap();
             assert_eq!(parallel, single, "{w}x{h} pool vs scalar");
             assert!(!via_masks.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn circular_hue_wraparound_matches_across_backends() {
+        // bg = [0, 8, 120] -> bh = 2, bs = 255, bv = 120.
+        // p_wrap = [8, 0, 120] -> h = 178, dh = 176, circular hue_diff = 4 <= 15 -> 0.
+        // p_far  = [34, 0, 60] with bg2 = [0, 2, 60] (bh = 1, h = 163) -> hue_diff = 18 > 15 -> 255.
+        let cfg = Config::default();
+        let w = 29;
+        let bg_red = [0u8, 8, 120];
+        let p_wrap = [8u8, 0, 120];
+        let bg_dark_red = [0u8, 2, 60];
+        let p_far = [34u8, 0, 60];
+
+        let tbl = tables(&cfg);
+        assert_eq!(hsv(&bg_red, &tbl)[0], 2);
+        assert_eq!(hsv(&p_wrap, &tbl)[0], 178);
+        assert_eq!(hsv(&bg_dark_red, &tbl)[0], 1);
+        assert_eq!(hsv(&p_far, &tbl)[0], 163);
+
+        type HueCase<'a> = (&'a str, [u8; 3], [u8; 3], &'a [usize], u8);
+        let cases: [HueCase<'_>; 3] = [
+            ("forward_wrap", bg_red, p_wrap, &[3, 10, 17, 24, 25], 0),
+            ("reverse_wrap", p_wrap, bg_red, &[4, 11, 18, 25], 0),
+            ("genuine_far", bg_dark_red, p_far, &[5, 12, 24], 255),
+        ];
+
+        for (name, bg_px, test_px, cols, expected_val) in cases {
+            let mut bgr = Vec::with_capacity(w * 3);
+            for x in 0..w {
+                let px = if cols.contains(&x) { test_px } else { bg_px };
+                bgr.extend_from_slice(&px);
+            }
+            let frame = Frame {
+                width: w,
+                height: 1,
+                bgr,
+            };
+            let mut cpu_m = Masks::new(&cfg, "cpu");
+            let (cpu_p, cpu_b) = cpu_m.compute(&frame).unwrap();
+            assert_eq!(cpu_m.background_row_bgr(), &bg_px, "{name}");
+
+            for (x, &got) in cpu_b.iter().enumerate() {
+                let expected = if cols.contains(&x) { expected_val } else { 0 };
+                assert_eq!(got, expected, "{name} col {x}");
+            }
+
+            let mut simd_m = Masks::new(&cfg, "simd");
+            let simd_res = simd_m.compute(&frame).unwrap();
+            assert_eq!((cpu_p.clone(), cpu_b.clone()), simd_res, "{name} simd");
+
+            #[cfg(feature = "cuda")]
+            {
+                let mut cuda_m = Masks::new(&cfg, "cuda");
+                let cuda_res = cuda_m.compute(&frame).unwrap();
+                assert_eq!((cpu_p.clone(), cpu_b.clone()), cuda_res, "{name} cuda");
+            }
+            #[cfg(feature = "opencl")]
+            {
+                let mut cl_m = Masks::new(&cfg, "opencl");
+                let cl_res = cl_m.compute(&frame).unwrap();
+                assert_eq!((cpu_p, cpu_b), cl_res, "{name} opencl");
+            }
+        }
+    }
+
+    #[test]
+    fn white_foreground_requires_min_bg_distance_12_across_backends() {
+        let cfg = Config::default();
+        let w = 40;
+        // Case 0: pale cream background [240, 246, 250] (s < 20, v > 245) + 8-px bg fast-path runs.
+        //   x=16,30: white_dist=11 ([240, 246, 239]) -> 0
+        //   x=17,31: white_dist=12 ([240, 246, 238]) -> 255
+        // Case 1: neutral light white background [242, 242, 242]
+        //   x=16,30: [253, 253, 253] (white_dist=11) -> 0
+        //   x=17,31: [254, 254, 254] (white_dist=12) -> 255
+        let cases = [
+            (
+                "cream",
+                [240u8, 246, 250],
+                [240u8, 246, 239],
+                [240u8, 246, 238],
+            ),
+            (
+                "neutral_white",
+                [242u8, 242, 242],
+                [253u8, 253, 253],
+                [254u8, 254, 254],
+            ),
+        ];
+
+        for (name, bg_px, dist_11, dist_12) in cases {
+            let mut bgr = Vec::with_capacity(w * 3);
+            for x in 0..w {
+                let px = match x {
+                    16 | 30 => dist_11,
+                    17 | 31 => dist_12,
+                    _ => bg_px,
+                };
+                bgr.extend_from_slice(&px);
+            }
+            let frame = Frame {
+                width: w,
+                height: 1,
+                bgr,
+            };
+            let mut cpu_m = Masks::new(&cfg, "cpu");
+            let (cpu_p, cpu_b) = cpu_m.compute(&frame).unwrap();
+            assert_eq!(cpu_m.background_row_bgr(), &bg_px, "{name}");
+
+            for (x, &got) in cpu_b.iter().enumerate() {
+                let expected = if matches!(x, 17 | 31) { 255 } else { 0 };
+                assert_eq!(got, expected, "{name} col {x}");
+            }
+
+            let mut simd_m = Masks::new(&cfg, "simd");
+            let simd_res = simd_m.compute(&frame).unwrap();
+            assert_eq!((cpu_p.clone(), cpu_b.clone()), simd_res, "{name} simd");
+
+            #[cfg(feature = "cuda")]
+            {
+                let mut cuda_m = Masks::new(&cfg, "cuda");
+                let cuda_res = cuda_m.compute(&frame).unwrap();
+                assert_eq!((cpu_p.clone(), cpu_b.clone()), cuda_res, "{name} cuda");
+            }
+            #[cfg(feature = "opencl")]
+            {
+                let mut cl_m = Masks::new(&cfg, "opencl");
+                let cl_res = cl_m.compute(&frame).unwrap();
+                assert_eq!((cpu_p, cpu_b), cl_res, "{name} opencl");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_simd_and_gpu_match_bitwise_on_mixed_hue_and_white_frame() {
+        let cfg = Config::default();
+        let (w, h) = (67usize, 31usize);
+        let mut bgr = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let bg = [((y * 7 + 20) % 256) as u8, ((y * 11 + 60) % 256) as u8, ((y * 13 + 180) % 256) as u8];
+            for x in 0..w {
+                if x < 12 || x >= w - 12 {
+                    // Clean edge bands + AVX2 8-pixel bg fast-path coverage.
+                    bgr.extend_from_slice(&bg);
+                } else {
+                    let b = ((x * 37 + y * 19) % 256) as u8;
+                    let g = ((x * 53 + y * 29) % 256) as u8;
+                    let r = ((x * 71 + y * 41) % 256) as u8;
+                    bgr.extend_from_slice(&[b, g, r]);
+                }
+            }
+        }
+        let frame = Frame {
+            width: w,
+            height: h,
+            bgr,
+        };
+        let cpu_res = Masks::new(&cfg, "cpu").compute(&frame).unwrap();
+        let simd_res = Masks::new(&cfg, "simd").compute(&frame).unwrap();
+        assert_eq!(cpu_res, simd_res);
+
+        #[cfg(feature = "cuda")]
+        {
+            let mut cuda_m = Masks::new(&cfg, "cuda");
+            let cuda_res = cuda_m.compute(&frame).unwrap();
+            assert_eq!(cpu_res, cuda_res);
+        }
+        #[cfg(feature = "opencl")]
+        {
+            let mut cl_m = Masks::new(&cfg, "opencl");
+            let cl_res = cl_m.compute(&frame).unwrap();
+            assert_eq!(cpu_res, cl_res);
         }
     }
 }

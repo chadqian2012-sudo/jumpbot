@@ -11,7 +11,12 @@ pub(crate) fn foot(f: &Frame, d: &Detection) -> bool {
         return false;
     }
     let x = p.x.round_ties_even() as isize;
-    let y = p.y.round_ties_even() as isize;
+    let foot_y = if p.bbox[3] > 0 {
+        f64::from(p.bbox[1] + p.bbox[3])
+    } else {
+        p.y
+    };
+    let y = foot_y.round_ties_even() as isize;
     let l = (x - 4).clamp(0, f.width as isize) as usize;
     let r = (x + 5).clamp(0, f.width as isize) as usize;
     [6, 10, 14, 18, 24]
@@ -37,9 +42,14 @@ fn median(values: &mut [f32]) -> f32 {
 }
 
 fn sample_points(f: &Frame, mask: &[u8], p: &Piece) -> Vec<(usize, usize)> {
+    let foot_y = if p.bbox[3] > 0 {
+        f64::from(p.bbox[1] + p.bbox[3])
+    } else {
+        p.y
+    };
     let (x, y) = (
         p.x.round_ties_even() as isize,
-        p.y.round_ties_even() as isize,
+        foot_y.round_ties_even() as isize,
     );
     let mut samples = Vec::with_capacity(24);
     for dy in [4, 8, 12, 16, 20, 26] {
@@ -101,8 +111,13 @@ fn widest(
 ) -> Option<(f64, f64)> {
     let mut best = None;
     let mut filtered = Vec::new();
+    let foot_y = if p.bbox[3] > 0 {
+        f64::from(p.bbox[1] + p.bbox[3])
+    } else {
+        p.y
+    };
     for dy in (2..34).step_by(2) {
-        let y = (p.y + dy as f64).round_ties_even() as isize;
+        let y = (foot_y + dy as f64).round_ties_even() as isize;
         if !(0..f.height as isize).contains(&y) {
             break;
         }
@@ -164,9 +179,8 @@ pub(crate) fn error(
             return None;
         }
         let (dx, dy) = before.shift(after, c.f("flow_min_response"))?;
-        let anchor_dy = c.f("piece_anchor_dy_ratio") * after.height as f64;
         let ex = p.x - (t.x + dx);
-        let ey = p.y - (t.y + dy - anchor_dy);
+        let ey = p.y - (t.y + dy);
         let err = ex * (axis.0 / norm) + ey * (axis.1 / norm);
         return Some((err, (t.bbox[2] as f64).max(40.0), "flow"));
     }

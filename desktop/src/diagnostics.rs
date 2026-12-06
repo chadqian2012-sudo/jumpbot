@@ -157,7 +157,7 @@ fn inspect(
         return Ok(false);
     };
     let (w, h) = (frame.width as f64, frame.height as f64);
-    let anchor = piece.y + cfg.f("piece_anchor_dy_ratio") * h;
+    let anchor = piece.y;
     println!(
         "画面 {}x{} 棋子 {:?} 中心 ({:.1},{:.1}) 锚点_y={anchor:.1} tpl={:.3}",
         frame.width, frame.height, piece.bbox, piece.x, piece.y, piece.tpl_score

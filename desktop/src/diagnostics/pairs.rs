@@ -77,8 +77,8 @@ pub(super) fn measure(cfg: &Config, dir: &Path, tol: f64, truth: Option<bool>) -
         mask_available += usize::from(mask.is_some());
         if let Some(list) = truth {
             let Some(est) = mask else { continue };
-            let anchor = land.y + cfg.f("piece_anchor_dy_ratio") * g.height as f64;
-            let center = (land.x - est * axis.0, anchor + 18.);
+            let anchor = land.y;
+            let center = (land.x - est * axis.0, anchor - est * axis.1);
             if let Some((x, y, _)) = find_dot_near(&g, center.0, center.1, 70., cfg)? {
                 let err = (land.x - x) * axis.0 + (anchor - y) * axis.1;
                 observed.push(err);
