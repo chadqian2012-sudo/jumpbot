@@ -580,6 +580,7 @@ dependencies = [
 name = "jumpbot-qa"
 version = "1.8.1"
 dependencies = [
+ "chrono",
  "clap",
  "csv",
  "ctrlc",
