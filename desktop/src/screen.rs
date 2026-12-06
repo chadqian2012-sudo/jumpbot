@@ -687,16 +687,8 @@ impl Frame {
         &self,
         cfg: &Config,
     ) -> Result<(Option<Self>, CaptureRows)> {
-        let mut clean = Self {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
-        let mut out = Self {
-            width: 0,
-            height: 0,
-            bgr: Vec::new(),
-        };
+        let mut clean = Self::default();
+        let mut out = Self::default();
         let (resized, rows) = self.resized_for_recognition_into(cfg, &mut clean, &mut out)?;
         Ok((resized.then_some(out), rows))
     }
@@ -2252,17 +2244,16 @@ impl CoarseScan<'_> {
             }
             f64::from(s2_u32)
         } else {
-            let mut s2_u64 = (self.int_sum2_u64[r1 + x1] - self.int_sum2_u64[r0 + x1])
-                - (self.int_sum2_u64[r1 + x0] - self.int_sum2_u64[r0 + x0]);
+            let top = self.int_sum2_u64[r0 + x1] - self.int_sum2_u64[r0 + x0];
+            let mut bottom = self.int_sum2_u64[r1 + x1] - self.int_sum2_u64[r1 + x0];
             if b0 != b1 {
                 let p0 = b0 * self.ist;
                 let p1 = b1 * self.ist;
-                s2_u64 += (self.band_prefix_sum2_u64[p1 + x1]
-                    - self.band_prefix_sum2_u64[p0 + x1])
-                    - (self.band_prefix_sum2_u64[p1 + x0]
-                        - self.band_prefix_sum2_u64[p0 + x0]);
+                // Bring both row sums to the same band origin before subtracting.
+                bottom += (self.band_prefix_sum2_u64[p1 + x1] - self.band_prefix_sum2_u64[p1 + x0])
+                    - (self.band_prefix_sum2_u64[p0 + x1] - self.band_prefix_sum2_u64[p0 + x0]);
             }
-            s2_u64 as f64
+            (bottom - top) as f64
         };
         (s, s2)
     }
@@ -5231,7 +5222,7 @@ impl Screen {
             return Err("图像缓冲区尺寸无效".into());
         }
         let (w, h) = (f.width, f.height);
-        if self.buttons.iter().all(|t| t.w >= w || t.h >= h) {
+        if self.buttons.iter().all(|t| !t.is_active(w, h)) {
             return Ok(None);
         }
         #[cfg(target_arch = "x86_64")]
@@ -5252,20 +5243,11 @@ impl Screen {
             cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, pool_threads));
         }
         let workspace = cache.workspace.as_mut().unwrap();
-        let band_best = (workspace.active[0] || workspace.active[1])
-            .then(|| workspace.run_ncc(f, &self.buttons, cache.pool.as_deref(), avx2));
+        let band_best = workspace.run_ncc(f, &self.buttons, cache.pool.as_deref(), avx2);
         let mut best = None;
         let mut best_score = 0.70f64;
         for (id, tpl) in self.buttons.iter().enumerate() {
-            if tpl.w >= w || tpl.h >= h {
-                continue;
-            }
-            let (score, at) = if tpl.norm <= f64::EPSILON {
-                (1., (0, 0))
-            } else {
-                let hit = band_best.as_ref().unwrap()[id];
-                (hit.score, hit.at)
-            };
+            let BandBest { score, at } = band_best[id];
             if score >= best_score {
                 best_score = score;
                 best = Some((
@@ -5558,6 +5540,16 @@ mod tests {
                 [19. + start.width as f64 / 2., 25. + start.height as f64 / 2.]
             ))
         );
+    }
+
+    #[test]
+    fn constant_button_template_cannot_authorize_a_click() {
+        let dir = crate::asset_dir().join("templates");
+        let mut screen = Screen::new(&dir, &Config::default()).unwrap();
+        screen.buttons[0] = ButtonTemplate::new(8, 8, vec![255; 64]);
+        let mut frame = Frame::read(&dir.join("ui_restart.png")).unwrap();
+        frame.bgr.fill(90);
+        assert_eq!(screen.button(&frame).unwrap(), None);
     }
 
     #[test]

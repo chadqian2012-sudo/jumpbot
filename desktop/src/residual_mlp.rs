@@ -5,6 +5,8 @@
 //! backpropagation, type-safe clean-truth source enforcement, and leak-free
 //! chronological 2/3-train / 1/3-holdout promotion gate with feature-coverage fallback.
 
+use crate::closed_loop::{ClosedLoopResult, JumpDir, OnlineCalibrator};
+
 pub(crate) const IN_DIM: usize = 12;
 pub(crate) const H1: usize = 28;
 pub(crate) const H2: usize = 18;
@@ -134,6 +136,7 @@ pub(crate) enum CleanTruthSource {
 pub(crate) struct CleanResidualSample {
     pub features: [f64; IN_DIM],
     pub target_residual_ms: f64,
+    physics_hold_ms: f64,
     pub source: CleanTruthSource,
 }
 
@@ -155,6 +158,7 @@ impl CleanResidualSample {
         Some(Self {
             features,
             target_residual_ms: target_residual_ms(actual_hold_ms, physics_hold_ms),
+            physics_hold_ms,
             source,
         })
     }
@@ -592,16 +596,9 @@ impl ResidualAgent {
         let mut sse_active = 0.0;
         let mut sse_shadow = 0.0;
         for s in holdout {
-            let pred_active = match (&self.active, self.has_coverage) {
-                (Some(model), true)
-                    if Self::in_coverage(&s.features, &self.feat_min, &self.feat_max) =>
-                {
-                    model.forward(&s.features)
-                }
-                _ => 0.0,
-            };
+            let pred_active = self.predict_residual_ms(&s.features, s.physics_hold_ms);
             let pred_shadow = if Self::in_coverage(&s.features, &cand_min, &cand_max) {
-                self.shadow.forward(&s.features)
+                self.shadow.predict_clamped(&s.features, s.physics_hold_ms)
             } else {
                 0.0
             };
@@ -636,6 +633,31 @@ impl ResidualAgent {
             rmse_active,
             rmse_shadow,
         }
+    }
+
+    pub(crate) fn observe_landing(
+        &mut self,
+        calibrator: &mut OnlineCalibrator,
+        dir: JumpDir,
+        cl: &ClosedLoopResult,
+        actual_hold_ms: f64,
+        features: [f64; IN_DIM],
+    ) -> Option<PromotionOutcome> {
+        let previous = *calibrator.params(dir);
+        if !calibrator.admit_closed_loop(dir, cl, actual_hold_ms) {
+            return None;
+        }
+        if *calibrator.params(dir) != previous {
+            *self = Self::new(self.seed);
+        }
+        let source = if cl.method == "dot_truth" {
+            CleanTruthSource::WhiteDotTruth
+        } else {
+            CleanTruthSource::ClosedLoopE1
+        };
+        let physics_hold_ms = calibrator.predict(dir, cl.d_actual);
+        let sample = CleanResidualSample::from_truth(features, actual_hold_ms, physics_hold_ms, source)?;
+        self.push_and_evaluate(sample)
     }
 
     pub(crate) fn push_and_evaluate(
@@ -878,6 +900,48 @@ mod tests {
         assert!(agent.coverage_bounds().is_none());
         assert!(!agent.is_promoted());
         assert_eq!(agent.predict_residual_ms(&f, 500.0), 0.0);
+
+        let mut short = ResidualAgent::default();
+        for _ in 0..30 {
+            short.push_sample(CleanResidualSample::from_truth(f, 28.0, 18.0, CleanTruthSource::ClosedLoopE1).unwrap());
+        }
+        let outcome = short.evaluate_promotion();
+        // A 5% correction on 18 ms cannot deliver the required 1 ms improvement.
+        assert!(outcome.evaluated && !outcome.promoted);
+        assert!(outcome.rmse_active - outcome.rmse_shadow <= 0.9 + 1e-12);
+    }
+
+    #[test]
+    fn observe_landing_rejects_bad_samples_and_resets_on_range_change() {
+        let mut agent = ResidualAgent::default();
+        let dir = JumpDir::Right;
+        let mut calibrator = OnlineCalibrator::new(2.0, 0.0);
+        let mut cl = ClosedLoopResult {
+            d_target: 100.0, d_actual: 100.0, along_err: 0.0, cross_err: 15.0,
+            cam_shift: (0.0, 0.0), reg_trusted: true, method: "dot_truth", confidence: 1.0,
+        };
+        let features = [0.0; IN_DIM];
+        assert!(agent.observe_landing(&mut calibrator, dir, &cl, 224.0, features).is_none());
+        assert!(calibrator.samples(dir).is_empty());
+        assert_eq!(agent.history_len(), 0);
+
+        cl.cross_err = 0.0;
+        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 100., 208., 100., 208.] {
+            cl.d_actual = d;
+            agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
+        }
+        let previous = *calibrator.params(dir);
+        assert!(previous.promoted);
+        assert_eq!(previous.d_max, 172.0);
+        assert_eq!(agent.source_counts(), (0, 2));
+
+        cl.method = "target_track";
+        let first = agent.observe_landing(&mut calibrator, dir, &cl, 440.0, features).unwrap();
+        assert!(!first.evaluated);
+        assert_eq!(first.sample_count, 1);
+        assert_eq!(*calibrator.params(dir), crate::closed_loop::DirParams { d_max: 208.0, ..previous });
+        assert_eq!(agent.source_counts(), (1, 0));
+        assert_eq!(agent.history[0].target_residual_ms, 0.0);
     }
 
     #[test]
@@ -904,6 +968,7 @@ mod tests {
             let sample = CleanResidualSample {
                 features: f,
                 target_residual_ms: noise,
+                physics_hold_ms: 500.0,
                 source: CleanTruthSource::ClosedLoopE1,
             };
             noise_agent.push_sample(sample);
@@ -940,6 +1005,7 @@ mod tests {
             let sample = CleanResidualSample {
                 features: f,
                 target_residual_ms: true_res,
+                physics_hold_ms: 500.0,
                 source: if i % 2 == 0 {
                     CleanTruthSource::ClosedLoopE1
                 } else {

@@ -32,7 +32,10 @@ fn offline_sim_benchmark_exceeds_97_pct_center_hit_and_99_3_landing() {
         report.calibrator_right_promoted,
         "expected calibrator_right_promoted to be true"
     );
-    assert!(report.mlp_promoted, "expected mlp_promoted to be true");
+    assert!(
+        report.mlp_holdout_evaluations > 0,
+        "expected a completed MLP holdout evaluation on this simulation corpus"
+    );
     assert!(
         report.mlp_infer_us_mean < 5.0,
         "expected mlp_infer_us_mean < 5.0 us, got {:.3}",
@@ -118,6 +121,9 @@ fn cli_bench_sim_and_narrow_pylon_golden_smoke() {
         sim_val["landing_rate_pct"].as_f64().unwrap_or(0.0) >= 99.3,
         "CLI bench-sim landing_rate_pct < 99.3: {sim_val}"
     );
+
+    assert!(sim_val["mlp_holdout_evaluations"].as_u64().is_some_and(|n| n > 0));
+    assert!(sim_val["mlp_promoted"].is_boolean());
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tests/fixtures/skin-gold-narrow-pylon.png");

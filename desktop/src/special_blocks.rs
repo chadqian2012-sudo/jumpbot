@@ -355,8 +355,8 @@ fn hull_summary(hull: &[(f64, f64)]) -> Option<(f64, f64, f64, f64, [i32; 4])> {
     };
     let bx = min_x.floor() as i32;
     let by = min_y.floor() as i32;
-    let bw = (max_x.ceil() as i32 - bx + 1).max(1);
-    let bh = (max_y.ceil() as i32 - by + 1).max(1);
+    let bw = (max_x.ceil() as i32 - bx).max(1);
+    let bh = (max_y.ceil() as i32 - by).max(1);
     Some((cx, cy, min_y, top_width, [bx, by, bw, bh]))
 }
 
@@ -925,7 +925,7 @@ fn detect_rubiks_cube(
     let mut best_indices: Vec<usize> = Vec::new();
     let mut best_score = f64::NEG_INFINITY;
 
-    for (anchor_idx, anchor) in cells.iter().enumerate() {
+    for anchor in &cells {
         for &step in &step_cands {
             let tol = 0.45 * step;
             let mut matched: [(i32, i32, usize, f64); 32] = [(0, 0, 0, 0.0); 32];
@@ -959,7 +959,6 @@ fn detect_rubiks_cube(
                     let mut grid = [None::<(usize, f64)>; 9];
                     let mut slots = 0usize;
                     let mut err_sum = 0.0;
-                    let mut bucket_mask = 0u8;
                     for &(ku, kv, idx, err) in &matched[..m_len] {
                         if (ku0..=ku0 + 2).contains(&ku) && (kv0..=kv0 + 2).contains(&kv) {
                             let slot = ((ku - ku0) * 3 + (kv - kv0)) as usize;
@@ -968,18 +967,19 @@ fn detect_rubiks_cube(
                                     grid[slot] = Some((idx, err));
                                     slots += 1;
                                     err_sum += err;
-                                    bucket_mask |= 1u8 << cells[idx].color_bucket;
                                 }
                                 Some((_, prev_err)) if err < prev_err => {
                                     err_sum = err_sum - prev_err + err;
                                     grid[slot] = Some((idx, err));
-                                    bucket_mask |= 1u8 << cells[idx].color_bucket;
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    let color_count = bucket_mask.count_ones();
+                    let colors = grid.iter().flatten().fold(0u8, |mask, &(idx, _)| {
+                        mask | (1u8 << cells[idx].color_bucket)
+                    });
+                    let color_count = colors.count_ones();
                     if slots >= 4 && color_count >= 2 {
                         let score =
                             slots as f64 * 100.0 + f64::from(color_count) * 12.0 - err_sum * 15.0;
@@ -988,9 +988,6 @@ fn detect_rubiks_cube(
                             best_indices.clear();
                             for item in grid.into_iter().flatten() {
                                 best_indices.push(item.0);
-                            }
-                            if !best_indices.contains(&anchor_idx) && best_indices.len() >= 4 {
-                                // Keep grid cells as matched.
                             }
                         }
                     }
@@ -1356,7 +1353,15 @@ fn recover_medicine_bottle(
         ];
         let expected_cx = (rx0 + lx) as f64 + bw as f64 * 0.5;
         if let Some(hit) = enhance_bottle_cap_in_bbox(frame, bg, bbox, expected_cx, cfg) {
-            let full_bbox = [bbox[0], hit.4[1].min(bbox[1]), bbox[2].max(hit.4[2]), bbox[3]];
+            let [cx, cy, cw, ch] = hit.4;
+            let left = bbox[0].min(cx);
+            let top = bbox[1].min(cy);
+            let full_bbox = [
+                left,
+                top,
+                (bbox[0] + bbox[2]).max(cx + cw) - left,
+                (bbox[1] + bbox[3]).max(cy + ch) - top,
+            ];
             let candidate = (hit.0, hit.1, hit.2, hit.3, full_bbox, hit.5, hit.6);
             if best.as_ref().is_none_or(|b: &(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)| candidate.3 > b.3) {
                 best = Some(candidate);
@@ -1612,6 +1617,12 @@ pub fn refine_and_classify_target(
     if !frame.valid() {
         return None;
     }
+
+    let bounds = clamp_roi(frame, chosen.bbox)?.map(|v| v as i32);
+    let chosen = &Block {
+        bbox: bounds,
+        ..chosen.clone()
+    };
 
     // 1. WeChatPay (+5): green logo + white inner mark
     if let Some(res) = detect_wechat_pay(frame, chosen, cfg) {
@@ -1943,6 +1954,7 @@ mod tests {
         let det = recover_special_target(&frame, &bg, &[], &piece, [280, 380, 150, 80], &cfg)
             .expect("ConvenienceStore should be recovered");
         assert_eq!(det.kind, SpecialKind::ConvenienceStore);
+        assert_eq!(det.block.bbox, [300, 400, 104, 28]);
         assert_eq!(det.bonus, Some(BonusBlock::ConvenienceStore));
         assert_eq!(det.bonus.unwrap().points(), 15);
         assert!((det.block.x - 352.0).abs() <= 4.0, "got x={}", det.block.x);
@@ -1976,6 +1988,8 @@ mod tests {
         )
         .expect("MedicineBottle should be recovered");
         assert_eq!(det.kind, SpecialKind::MedicineBottle);
+        assert!(det.block.bbox[1] <= 379);
+        assert_eq!(det.block.bbox[1] + det.block.bbox[3], 528);
         assert_eq!(det.bonus, None);
         assert!((det.block.x - tx).abs() <= 3.0);
         assert!((det.block.y - ty).abs() <= 3.0);
@@ -2037,6 +2051,11 @@ mod tests {
             dot: None,
         };
         assert!(refine_and_classify_target(&plain_frame, &plain_bg, &plain_block, &cfg).is_none());
+        let outside = Block {
+            bbox: [i32::MAX, 0, 100, 100],
+            ..plain_block.clone()
+        };
+        assert!(refine_and_classify_target(&plain_frame, &plain_bg, &outside, &cfg).is_none());
 
         // 4. Plain white block with white center dot must NOT trigger SilverPillar
         let (mut white_frame, white_bg) = make_frame(553, 1050, [180, 185, 190]);

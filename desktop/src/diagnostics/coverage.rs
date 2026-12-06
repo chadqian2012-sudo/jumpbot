@@ -113,6 +113,9 @@ pub(super) fn run(
     }
     let mut frames = vec![];
     for p in paths(dir, "miss_*_before.png")? {
+        if name(&p).ends_with("_diag_before.png") {
+            continue;
+        }
         if let Some(t) = name(&p)
             .split('_')
             .nth(2)

@@ -33,7 +33,7 @@ impl JumpDir {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DirParams {
     pub k: f64,
     pub b: f64,
@@ -154,9 +154,6 @@ impl OnlineCalibrator {
         res: &ClosedLoopResult,
         actual_hold_ms: f64,
     ) -> bool {
-        if !res.reg_trusted {
-            return false;
-        }
         self.push(
             dir,
             CalibSample {
@@ -214,19 +211,22 @@ impl OnlineCalibrator {
         let rmse_cur = rmse_on(holdout, |d| {
             predict_charge_ms(cur_params, d, self.base_k, self.base_b)
         });
-        let rmse_cand = rmse_on(holdout, |d| k_cand * d + b_cand);
+        let candidate = DirParams {
+            k: k_cand,
+            b: b_cand,
+            q: 0.0,
+            d_min,
+            d_max,
+            promoted: true,
+        };
+        let rmse_cand = rmse_on(holdout, |d| {
+            predict_charge_ms(&candidate, d, self.base_k, self.base_b)
+        });
         if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
             return false;
         }
         if rmse_cand <= 0.90 * rmse_cur && (rmse_cur - rmse_cand) >= 1.0 {
-            *cur_params = DirParams {
-                k: k_cand,
-                b: b_cand,
-                q: 0.0,
-                d_min,
-                d_max,
-                promoted: true,
-            };
+            *cur_params = candidate;
             return true;
         }
         false
@@ -275,7 +275,7 @@ pub(crate) fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64)> {
 fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
     let valid: Vec<(f64, f64)> = samples
         .iter()
-        .filter(|s| s.d_actual.is_finite() && s.actual_hold_ms.is_finite())
+        .filter(|s| sample_admitted(s))
         .map(|s| (s.d_actual, s.actual_hold_ms))
         .collect();
     let n = valid.len();
@@ -407,11 +407,20 @@ pub(crate) fn measure_closed_loop(
     cfg: &Config,
 ) -> ClosedLoopResult {
     let slope = cfg.f("axis_slope");
-    let (u_hat, _, _) = axis_components(t0.x - p0.x, t0.y - p0.y, slope);
+    let (u_hat, d_target, _) = axis_components(t0.x - p0.x, t0.y - p0.y, slope);
     let v_hat = (-u_hat.1, u_hat.0);
-    let d_target = (t0.x - p0.x).hypot(t0.y - p0.y);
 
-    if !after.valid() {
+    let in_frame = |x, y| {
+        (0.0..before.width as f64).contains(&x) && (0.0..before.height as f64).contains(&y)
+    };
+    if !before.valid()
+        || !after.valid()
+        || before.width != after.width
+        || before.height != after.height
+        || !in_frame(p0.x, p0.y)
+        || !in_frame(t0.x, t0.y)
+        || !in_frame(p1.x, p1.y)
+    {
         return untrusted_result(d_target, 0.0, 0.0, (p1.x - t0.x, p1.y - t0.y));
     }
 
@@ -421,12 +430,8 @@ pub(crate) fn measure_closed_loop(
     }
 
     // Strategy 2: Static background corner / local 17x17 ZNCC patch registration.
-    if before.valid() && before.width == after.width && before.height == after.height {
-        if let Some(res) =
-            try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg)
-        {
-            return res;
-        }
+    if let Some(res) = try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg) {
+        return res;
     }
 
     // Strategy 3: Old target t0 -> new foot platform C1 tracking (uniform backgrounds).
@@ -1127,9 +1132,6 @@ fn try_target_track(
     }
 
     // Path B: Local masked ZNCC of t0's unoccluded top-face ring/patch in `after` around `(p1.x, p1.y)`.
-    if !before.valid() || before.width != after.width || before.height != after.height {
-        return None;
-    }
     let (w, h) = (before.width, before.height);
     let rx = (0.45 * tw0.max(bw0 * 0.6)).clamp(12.0, 48.0).round() as isize;
     let ry = (rx as f64 * slope).max(8.0).round() as isize;
@@ -1477,6 +1479,14 @@ mod tests {
         assert!((res.along_err - 10.0).abs() < 1.0, "along_err={}", res.along_err);
         assert!(res.cross_err.abs() < 1.0, "cross_err={}", res.cross_err);
         assert!((res.d_actual - (res.d_target + 10.0)).abs() < 1.0);
+
+        let offset = Piece { y: p0.y + 60.0, ..p0 };
+        let measured = measure_closed_loop(&before, &after, &offset, &t0, &p1, &d1, &bg1, &cfg);
+        let dx = p1.x - measured.cam_shift.0 - offset.x;
+        let dy = p1.y - measured.cam_shift.1 - offset.y;
+        assert!((measured.d_actual - (dx * u_hat.0 + dy * u_hat.1)).abs() < 1e-9);
+        let resized = blank_frame(w - 1, h, [0; 3]);
+        assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &bg1, &cfg).reg_trusted);
     }
 
     #[test]
@@ -1716,7 +1726,7 @@ mod tests {
         let mut cal = OnlineCalibrator::new(2.61, 0.0);
         // Train Right to k=2.85, b=20.0; keep Left unpromoted.
         for i in 0..15 {
-            let d = 140.0 + i as f64 * 14.0;
+            let d = 140.0 + (i % 8) as f64 * 14.0;
             assert!(cal.push(
                 JumpDir::Right,
                 CalibSample {
@@ -1759,7 +1769,7 @@ mod tests {
     fn chronological_holdout_promotion_gate_passes_and_rejects_and_checks_coverage() {
         let mut cal = OnlineCalibrator::new(2.61, 0.0);
 
-        // Case 1: Noise around baseline (< 1.0 ms improvement) -> REJECT promotion.
+        // A better extrapolated line gives no benefit when every holdout uses the baseline.
         for i in 0..15 {
             let d = 150.0 + i as f64 * 12.0;
             let jitter = if i % 2 == 0 { 0.4 } else { -0.4 };
@@ -1767,7 +1777,7 @@ mod tests {
                 JumpDir::Left,
                 CalibSample {
                     d_actual: d,
-                    actual_hold_ms: 2.61 * d + jitter,
+                    actual_hold_ms: 2.80 * d + 24.0 + jitter,
                     cross_err: 0.0,
                     reg_trusted: true,
                 },
@@ -1778,7 +1788,7 @@ mod tests {
         // Case 2: Clear systematic bias (+24 ms, k=2.80) -> PASS promotion.
         let mut cal2 = OnlineCalibrator::new(2.61, 0.0);
         for i in 0..15 {
-            let d = 150.0 + i as f64 * 12.0;
+            let d = 150.0 + (i % 8) as f64 * 12.0;
             cal2.push(
                 JumpDir::Right,
                 CalibSample {
@@ -1795,7 +1805,7 @@ mod tests {
         assert!((p.b - 24.0).abs() < 1e-2);
 
         // Case 3: Out-of-coverage fallback returns baseline (base_k * d + base_b).
-        // Training split was samples[..10], so d in [150, 258].
+        // Training distances repeat within [150, 234].
         let inside = cal2.predict(JumpDir::Right, 200.0);
         assert!((inside - (2.80 * 200.0 + 24.0)).abs() < 1e-2);
         let below = cal2.predict(JumpDir::Right, 90.0);
@@ -1806,7 +1816,7 @@ mod tests {
         // Case 4: Slope outside +-20% of base_k is rejected.
         let mut cal3 = OnlineCalibrator::new(2.61, 0.0);
         for i in 0..15 {
-            let d = 150.0 + i as f64 * 12.0;
+            let d = 150.0 + (i % 8) as f64 * 12.0;
             cal3.push(
                 JumpDir::Right,
                 CalibSample {

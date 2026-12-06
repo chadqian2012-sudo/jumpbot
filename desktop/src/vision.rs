@@ -1080,12 +1080,7 @@ enum ShadowStripOutcome {
         bw: usize,
         bh: usize,
         area: usize,
-    },
-    BottleShadow {
-        bx: usize,
-        by: usize,
-        bw: usize,
-        bh: usize,
+        bottle_shadow: bool,
     },
 }
 
@@ -1214,7 +1209,7 @@ fn strip_ground_shadow(
     // Check if stripped left cast shadow adjoins an upright blue bottle side in `piece_mask`.
     let rem_bw = bx + bw - split_x;
     let max_bottle_bw = 120.0 * (frame.width as f64 / 553.0);
-    if piece_mask.len() == frame.width * frame.height
+    let bottle_shadow = if piece_mask.len() == frame.width * frame.height
         && bh > rem_bw
         && (rem_bw as f64) <= max_bottle_bw
     {
@@ -1224,7 +1219,7 @@ fn strip_ground_shadow(
         let skip_y0 = py.saturating_sub(2).max(0) as usize;
         let skip_x1 = px.saturating_add(pw).saturating_add(2).max(0) as usize;
         let skip_y1 = py.saturating_add(ph).saturating_add(2).max(0) as usize;
-        let has_bottle_side = (1..=3).any(|quarter| {
+        (1..=3).any(|quarter| {
             let y = by + bh * quarter / 4;
             let row_off = y * frame.width;
             let scan_l = split_x.saturating_sub(2);
@@ -1233,34 +1228,10 @@ fn strip_ground_shadow(
             (scan_l..scan_r).any(|x| {
                 !(in_piece_y && x >= skip_x0 && x <= skip_x1) && piece_mask[row_off + x] != 0
             })
-        });
-        if has_bottle_side {
-            let mut n_bx = usize::MAX;
-            let mut n_by = usize::MAX;
-            let mut n_max_x = 0usize;
-            let mut n_max_y = 0usize;
-            let mut rem_area = 0usize;
-            for r in 0..bh {
-                for x in split_x..bx + bw {
-                    if mask[r * w + x] != 0 {
-                        rem_area += 1;
-                        n_bx = n_bx.min(x);
-                        n_by = n_by.min(by + r);
-                        n_max_x = n_max_x.max(x);
-                        n_max_y = n_max_y.max(by + r);
-                    }
-                }
-            }
-            if rem_area > 0 {
-                return ShadowStripOutcome::BottleShadow {
-                    bx: n_bx,
-                    by: n_by,
-                    bw: n_max_x - n_bx + 1,
-                    bh: n_max_y - n_by + 1,
-                };
-            }
-        }
-    }
+        })
+    } else {
+        false
+    };
 
     let mut rem_area = 0usize;
     let mut n_bx = usize::MAX;
@@ -1280,7 +1251,10 @@ fn strip_ground_shadow(
     }
 
     // Abort guard: preserve detached cast shadows so bottle/shadow detectors still fire.
-    if (rem_area as f64) < 0.35 * (orig_area as f64) || (rem_area as f64) < min_area * 0.4 {
+    if rem_area == 0
+        || (!bottle_shadow
+            && ((rem_area as f64) < 0.35 * orig_area as f64 || (rem_area as f64) < min_area * 0.4))
+    {
         return ShadowStripOutcome::Unchanged;
     }
 
@@ -1302,6 +1276,7 @@ fn strip_ground_shadow(
         bw: n_max_x - n_bx + 1,
         bh: n_bh,
         area: rem_area,
+        bottle_shadow,
     }
 }
 
@@ -2143,6 +2118,7 @@ fn find_target(
                     bw: nbw,
                     bh: nbh,
                     area: narea,
+                    bottle_shadow: is_bottle,
                 } => {
                     guard.dirty_full = true;
                     bx = nbx as i32;
@@ -2150,33 +2126,7 @@ fn find_target(
                     bw = nbw as i32;
                     bh = nbh as i32;
                     area = narea as i32;
-                    shadow_stripped = true;
-                }
-                ShadowStripOutcome::BottleShadow {
-                    bx: b_bx,
-                    by: b_by,
-                    bw: b_bw,
-                    bh: b_bh,
-                } => {
-                    guard.dirty_full = true;
-                    // Strip left shadow pixels from the component mask before fitting the bottle cap.
-                    for r in 0..bh as usize {
-                        guard.mask[r * parts.width + bx as usize..r * parts.width + b_bx].fill(0);
-                    }
-                    let rel_y0 = b_by - by as usize;
-                    if rel_y0 > 0 {
-                        for r in 0..b_bh {
-                            guard
-                                .mask
-                                .copy_within((rel_y0 + r) * parts.width..(rel_y0 + r) * parts.width + parts.width, r * parts.width);
-                        }
-                        guard.mask[b_bh * parts.width..bh as usize * parts.width].fill(0);
-                    }
-                    bx = b_bx as i32;
-                    by = b_by as i32;
-                    bw = b_bw as i32;
-                    bh = b_bh as i32;
-                    bottle_shadow = true;
+                    bottle_shadow = is_bottle;
                     shadow_stripped = true;
                 }
             }
@@ -3613,6 +3563,7 @@ mod tests {
                 let mut vision = Vision::new(&cfg, "cpu").unwrap();
                 let seen = vision.detect(&frame).unwrap();
                 let cap = seen.target.unwrap();
+                assert!(cap.area <= cap.bbox[2] * cap.bbox[3], "{name}: area exceeds bounds");
                 assert!(
                     !seen.unresolved_target_shadow && cap.dot.is_some() == dots,
                     "{name}, dots={dots}"

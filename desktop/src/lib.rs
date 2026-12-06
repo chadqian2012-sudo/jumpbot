@@ -33,7 +33,7 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
