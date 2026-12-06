@@ -172,7 +172,13 @@ fn landing_interval_ns(before: &Row, after: &Row) -> Option<i64> {
         clock(after, "pause_total_s"),
     ) {
         (Some(start), Some(end)) if end >= start => end - start,
-        (None, None) => 0,
+        (None, None)
+            if [before, after]
+                .iter()
+                .all(|r| report::text(r, "pause_total_s").is_empty()) =>
+        {
+            0
+        }
         _ => return None,
     };
     delta.num_nanoseconds()?.checked_sub(paused)
@@ -201,7 +207,10 @@ fn cadence(path: &Path) -> Result<Value> {
             continue;
         };
         let duration = |key| nanos(num(after, key)? / 1000.).filter(|h| *h > 0);
-        if let Some(hold) = duration("actual_hold_ms").or_else(|| duration("hold_ms")) {
+        if let Some(hold) = duration("actual_hold_ms")
+            .or_else(|| duration("hold_ms"))
+            .filter(|h| *h <= gap)
+        {
             gaps.push(gap as f64 / 1_000_000.);
             holds.push(hold as f64 / 1_000_000.);
             overhead.push((gap - hold) as f64 / 1_000_000.);
@@ -353,6 +362,25 @@ mod tests {
         assert_eq!(report["n"], 20);
         assert_eq!(report["over_1200ms_pct"], 0.);
         assert_eq!(report["overhead_med_ms"], 1200.);
+    }
+
+    #[test]
+    fn inconsistent_pause_or_hold_cannot_contribute_negative_waits() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "result,timestamp,pause_total_s,actual_hold_ms,hold_ms"
+        )
+        .unwrap();
+        for (stamp, paused, held) in [
+            ("01", "-1", 100),
+            ("02", "-2", 100),
+            ("03", "", 100),
+            ("04", "", 1200),
+        ] {
+            writeln!(file, "landed,00:00:{stamp},{paused},{held},100").unwrap();
+        }
+        assert_eq!(cadence(file.path()).unwrap()["n"], 0);
     }
 
     #[test]
