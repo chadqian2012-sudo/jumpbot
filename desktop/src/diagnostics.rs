@@ -63,12 +63,12 @@ enum Task {
         dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t=Class::LowRatio)]
         class: Class,
-        #[arg(long, default_value_t = 0.45)]
-        gate: f64,
-        #[arg(long, default_value_t = 120)]
-        min_width: i32,
-        #[arg(long, default_value_t = 60.)]
-        max_offset: f64,
+        #[arg(long)]
+        gate: Option<f64>,
+        #[arg(long)]
+        min_width: Option<i32>,
+        #[arg(long)]
+        max_offset: Option<f64>,
         #[arg(long, default_value_t = 0)]
         limit: usize,
     },
@@ -228,7 +228,6 @@ fn dispatch(cli: Cli) -> Report<bool> {
         cfg.0["masks_backend"] = backend.into();
     }
     let debug = root.join("debug");
-    let misses = debug.join("miss");
     match cli.task {
         Task::InspectFrame {
             image,
@@ -264,18 +263,33 @@ fn dispatch(cli: Cli) -> Report<bool> {
             max_offset,
             limit,
         } => {
-            cfg.0["center_dot_ratio_gate"] = gate.into();
-            cfg.0["center_dot_min_block_width"] = min_width.into();
-            cfg.0["center_dot_max_offset_px"] = max_offset.into();
-            coverage::run(&cfg, &csv, &dir.unwrap_or(misses), class, limit)?;
+            if let Some(value) = gate {
+                cfg.0["center_dot_ratio_gate"] = value.into();
+            }
+            if let Some(value) = min_width {
+                cfg.0["center_dot_min_block_width"] = value.into();
+            }
+            if let Some(value) = max_offset {
+                cfg.0["center_dot_max_offset_px"] = value.into();
+            }
+            let dirs = if let Some(dir) = dir {
+                vec![dir]
+            } else {
+                let debug = csv
+                    .parent()
+                    .filter(|p| name(p).eq_ignore_ascii_case("logs"))
+                    .and_then(Path::parent)
+                    .map(|p| p.join("debug"))
+                    .unwrap_or(debug);
+                vec![debug.clone(), debug.join("miss")]
+            };
+            coverage::run(&cfg, &csv, &dirs, class, limit)?;
             Ok(true)
         }
         Task::LandingTruth { dir, tol, list } => {
-            pairs::measure(&cfg, &dir.unwrap_or(misses), tol, Some(list))
+            pairs::measure(&cfg, &dir.unwrap_or(debug), tol, Some(list))
         }
-        Task::MeasureCompare { dir, tol } => {
-            pairs::measure(&cfg, &dir.unwrap_or(misses), tol, None)
-        }
+        Task::MeasureCompare { dir, tol } => pairs::measure(&cfg, &dir.unwrap_or(debug), tol, None),
         Task::ReplayTest { dir, max } => pairs::replay(&cfg, &debug, dir.as_deref(), max as usize),
     }
 }
