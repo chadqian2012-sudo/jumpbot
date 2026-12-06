@@ -2304,7 +2304,11 @@ fn find_target(
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
     let max_y = foot_bottom_y - cfg.f("target_min_up_ratio") * h;
-    // Preserve the three Python passes and their stable component-order ties.
+    // Prefer a face whose bounding rectangle meets the jump axis, then the nearer candidate.
+    let misses_axis = |b: &Block| {
+        let axis_y = piece.y - (b.x - piece.x).abs() * slope;
+        (b.y - axis_y).abs() > (b.y - b.top_y) + 0.5 * b.top_width * slope
+    };
     let choose = |tier: u8, min: f64, ratio: f64| {
         candidates
             .iter()
@@ -2322,7 +2326,8 @@ fn find_target(
             .min_by(|a, b| {
                 a.degenerate
                     .cmp(&b.degenerate)
-                    .then(a.along.total_cmp(&b.along))
+                    .then_with(|| misses_axis(&a.block).cmp(&misses_axis(&b.block)))
+                    .then_with(|| a.along.total_cmp(&b.along))
             })
     };
     let (mut lower, mut ratio) = (min_dist, cross_limit);
@@ -4011,7 +4016,7 @@ mod tests {
         // 1. Narrow pylon fixture (bw = 91 < 120): unlocked by center_dot_min_block_width = 40.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures/skin-gold-narrow-pylon.png");
-        let narrow_frame = Frame::read(&path).unwrap();
+        let mut narrow_frame = Frame::read(&path).unwrap();
         let narrow_det = vision.detect(&narrow_frame).unwrap();
         let narrow_tgt = narrow_det.target.expect("narrow pylon target");
         assert!(narrow_tgt.bbox[2] < 120);
@@ -4026,6 +4031,12 @@ mod tests {
             narrow_tgt.x,
             narrow_tgt.y
         );
+
+        // A nearer upright decoration misses the jump axis. Keep the narrow pylon's marker.
+        draw_dot_ellipse(&mut narrow_frame, 330.0, 622.0, 44.0, 55.0, [140, 160, 75]);
+        vision.reset_prior();
+        let competing = vision.detect(&narrow_frame).unwrap().target.unwrap();
+        assert_eq!(competing.dot, narrow_tgt.dot);
 
         // 2. Full-width diamond (top_width >= bw): unlocked by ratio <= 1.0 + 2*scale_x.
         let mut full_frame = make_synthetic_frame(553, 1050, [195, 200, 210]);
