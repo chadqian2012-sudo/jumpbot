@@ -460,6 +460,7 @@ fn detect_silver_pillar(
     frame: &Frame,
     bg: &[u8],
     roi: [usize; 4],
+    face_x: Option<f64>,
     cfg: &Config,
 ) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
     let [rx0, ry0, rw, rh] = roi;
@@ -528,6 +529,11 @@ fn detect_silver_pillar(
 
     for &outer in &candidates {
         let [ox, oy, obw, obh] = outer.bbox;
+        // A merged bounding box can also contain the combo ring around the starting platform.
+        let left = (rx0 + ox) as f64;
+        if face_x.is_some_and(|x| !(left..left + obw as f64).contains(&x)) {
+            continue;
+        }
         let (ocx_local, ocy_local) = outer.centroid();
         let o_bbox_cx = ox as f64 + (obw - 1) as f64 * 0.5;
         let o_bbox_cy = oy as f64 + (obh - 1) as f64 * 0.5;
@@ -1561,7 +1567,7 @@ pub fn recover_special_target(
     );
     consider(
         SpecialKind::SilverPillar,
-        detect_silver_pillar(frame, bg, roi, cfg),
+        detect_silver_pillar(frame, bg, roi, None, cfg),
     );
     consider(
         SpecialKind::MedicineBottle,
@@ -1646,7 +1652,7 @@ pub fn refine_and_classify_target(
     // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_silver_pillar(frame, bg, roi, cfg)
+            detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::SilverPillar,
@@ -2104,6 +2110,16 @@ mod tests {
         assert_eq!(sp_ref.kind, SpecialKind::SilverPillar);
         assert!((sp_ref.x - 350.0).abs() <= 2.5);
         assert!((sp_ref.y - 420.0).abs() <= 2.5);
+
+        // A larger set of rings inside the same component bounds belongs to another face.
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 58.0, 33.0, [225; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 40.0, 23.0, [120; 3]);
+        fill_ellipse(&mut sp_frame, 225.0, 430.0, 25.0, 14.0, [222; 3]);
+        let merged = Block { bbox: [164, 390, 240, 140], ..sp_block };
+        let refined = refine_and_classify_target(&sp_frame, &sp_bg, &default_piece(), &merged, &cfg)
+            .expect("selected silver pillar");
+        assert_eq!(refined.kind, SpecialKind::SilverPillar);
+        assert_eq!((refined.x, refined.y), (sp_ref.x, sp_ref.y));
 
         // MedicineBottle refinement
         let (mut mb_frame, mb_bg) = make_frame(553, 1050, [205, 200, 195]);

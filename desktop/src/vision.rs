@@ -28,7 +28,7 @@ pub struct Block {
 pub struct Detection {
     pub piece: Option<Piece>,
     pub target: Option<Block>,
-    pub unresolved_target_shadow: bool,
+    pub ambiguous_target: bool,
     pub piece_mask: Vec<u8>,
     pub block_mask: Vec<u8>,
 }
@@ -2038,7 +2038,7 @@ enum TargetSelection {
         strict: bool,
     },
     Missing,
-    UnresolvedShadow,
+    Ambiguous,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2067,6 +2067,12 @@ fn find_target(
     let min_area = cfg.f("block_min_area_ratio") * (w * h);
     let max_area = cfg.f("block_max_area_ratio") * (w * h);
     let low_gate = cfg.f("low_ratio_gate");
+    let foot_bottom_y = if piece.bbox[3] > 0 {
+        f64::from(piece.bbox[1] + piece.bbox[3])
+    } else {
+        piece.y
+    };
+    let mut saw_origin_ring = false;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
         let [mut bx, mut by, mut bw, mut bh, mut area] = stats;
@@ -2174,10 +2180,38 @@ fn find_target(
                 y = cy;
             }
         }
+        // A threshold cut through a translucent ring leaves two symmetric arms
+        // across the pawn, with that colour continuing above the apparent top edge.
+        let top = &guard.mask[..parts.width];
+        let foot_x = piece.x.round();
+        let aim_x = x.round();
+        let mirror_x = (2.0 * piece.x - x).round();
+        if by > 0
+            && [foot_x, aim_x, mirror_x].into_iter().all(|v| (0.0..w).contains(&v))
+            && (top_y..top_y + eff_height).contains(&foot_bottom_y)
+        {
+            let (fx, ax, mx) = (foot_x as usize, aim_x as usize, mirror_x as usize);
+            let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * parts.width + x];
+            let ty = by as usize;
+            let glow: [u8; 3] = pixel(ax, ty);
+            if top[fx] == 0
+                && top[ax] != 0
+                && top[mx] != 0
+                && glow.iter().zip(row_bg_bgr_at(frame, row_bg, ty)).all(|(&v, bg)| v > bg)
+                && glow.iter().zip(pixel(ax, ty - 1)).all(|(&v, above)| v.abs_diff(above) <= 1)
+                // Follow uninterrupted raw support past the pixels removed around the pawn.
+                && (foot_bottom_y as usize..(by + bh) as usize)
+                    .take_while(|&row| block_mask[row * parts.width + fx] != 0)
+                    .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)
+            {
+                saw_origin_ring = true;
+                continue;
+            }
+        }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
         let degenerate = top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
-        let marker_chord = if degenerate && guard.mask[..parts.width].get(x.round() as usize) == Some(&1) {
+        let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
             let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
             guard.mask.chunks_exact(parts.width).nth(row).and_then(|band| {
                 segments(band).find(|&(l, r)| l as f64 <= x && x <= r as f64)
@@ -2211,11 +2245,6 @@ fn find_target(
     let min_dist = cfg.f("min_jump_dist_ratio") * w;
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
-    let foot_bottom_y = if piece.bbox[3] > 0 {
-        f64::from(piece.bbox[1] + piece.bbox[3])
-    } else {
-        piece.y
-    };
     let max_y = foot_bottom_y - cfg.f("target_min_up_ratio") * h;
     // Preserve the three Python passes and their stable component-order ties.
     let choose = |tier: u8, min: f64, ratio: f64| {
@@ -2247,7 +2276,11 @@ fn find_target(
             choose(2, lower, ratio)
         });
     let Some(selected) = selected else {
-        return Ok(TargetSelection::Missing);
+        return Ok(if saw_origin_ring {
+            TargetSelection::Ambiguous
+        } else {
+            TargetSelection::Missing
+        });
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
@@ -2278,7 +2311,7 @@ fn find_target(
                 && 255.0 * spread <= cfg.f("block_white_sat_max") * value
         });
         if !white {
-            return Ok(TargetSelection::UnresolvedShadow);
+            return Ok(TargetSelection::Ambiguous);
         }
         let on_face = |x, y| {
             let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
@@ -2316,7 +2349,7 @@ fn find_target(
                 strict: false,
             });
         }
-        return Ok(TargetSelection::UnresolvedShadow);
+        return Ok(TargetSelection::Ambiguous);
     }
 
     let width = chosen.bbox[2] as f64;
@@ -2381,7 +2414,7 @@ fn find_target(
                         && 255.0 * spread <= cfg.f("block_white_sat_max") * value
                 });
                 if !white {
-                    return Ok(TargetSelection::UnresolvedShadow);
+                    return Ok(TargetSelection::Ambiguous);
                 }
                 let on_face = |x, y| {
                     let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
@@ -2420,7 +2453,7 @@ fn find_target(
                     });
                 }
             }
-            return Ok(TargetSelection::UnresolvedShadow);
+            return Ok(TargetSelection::Ambiguous);
         }
     }
     let aspect = cfg.f("item_rescue_min_aspect");
@@ -2960,7 +2993,7 @@ impl Vision {
         }
         out.piece = self.find_piece(frame, &mut out.piece_mask, &mut out.block_mask)?;
         out.target = None;
-        out.unresolved_target_shadow = false;
+        out.ambiguous_target = false;
         if want_target {
             self.complete_target(frame, out)?;
         }
@@ -3020,12 +3053,12 @@ impl Vision {
                 (max_y - top_y).max(8),
             ];
             match selection {
-                TargetSelection::UnresolvedShadow => {
-                    d.unresolved_target_shadow = true;
+                TargetSelection::Ambiguous => {
+                    d.ambiguous_target = true;
                     d.target = None;
                 }
                 TargetSelection::Missing => {
-                    d.unresolved_target_shadow = false;
+                    d.ambiguous_target = false;
                     if let Some(spec) = crate::special_blocks::recover_special_target(
                         frame,
                         row_bg,
@@ -3050,7 +3083,7 @@ impl Vision {
                     strict: chosen_strict,
                     ..
                 } => {
-                    d.unresolved_target_shadow = false;
+                    d.ambiguous_target = false;
                     let scale_x = frame.width as f64 / 553.0;
                     // Fragment recovery if target is small/fragmented (e.g. single cube sticker/awning stripe).
                     let fragmented = !chosen_strict
@@ -3300,7 +3333,7 @@ mod dark_board_tests {
                 serde_json::json!(sampled.target),
                 serde_json::json!(d.target)
             );
-            assert_eq!(sampled.unresolved_target_shadow, d.unresolved_target_shadow);
+            assert_eq!(sampled.ambiguous_target, d.ambiguous_target);
             assert_eq!(screen.dark_board_score(&f, &cfg, &sampled), Some(3458));
             assert!(
                 clear_dark_board(&f, &d, &cfg),
@@ -3618,7 +3651,7 @@ mod tests {
                 let cap = seen.target.unwrap();
                 assert!(cap.area <= cap.bbox[2] * cap.bbox[3], "{name}: area exceeds bounds");
                 assert!(
-                    !seen.unresolved_target_shadow && cap.dot.is_some() == dots,
+                    !seen.ambiguous_target && cap.dot.is_some() == dots,
                     "{name}, dots={dots}"
                 );
                 assert!((cap.x - x as f64).hypot(cap.y - y as f64) <= 2.);
@@ -3637,7 +3670,7 @@ mod tests {
                 assert!(
                     rejected.piece.is_some()
                         && rejected.target.is_none()
-                        && rejected.unresolved_target_shadow,
+                        && rejected.ambiguous_target,
                     "{name}, dots={dots}"
                 );
                 covered.bgr.fill(200);
@@ -3652,7 +3685,7 @@ mod tests {
                 assert!(
                     missing.piece.is_some()
                         && missing.target.is_none()
-                        && !missing.unresolved_target_shadow
+                        && !missing.ambiguous_target
                 );
             }
         }
@@ -4249,6 +4282,39 @@ mod tests {
     }
 
     #[test]
+    fn starting_ring_cannot_become_the_next_platform() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/skin-gold-narrow-pylon.png");
+        let mut frame = Frame::read(&path).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        let clean = vision.detect(&frame).unwrap().target.unwrap();
+        // Draw the translucent elliptical band measured on a landed pawn.
+        for (i, pixel) in frame.bgr.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let x = (i % frame.width) as f64 - 166.0;
+            let y = (i / frame.width) as f64 - 622.0;
+            if (x / 134.0).powi(2) + (y / 77.0).powi(2) <= 1.0
+                && (x / 98.0).powi(2) + (y / 57.0).powi(2) >= 1.0
+            {
+                for c in pixel {
+                    *c = (0.57 * f64::from(*c) + 0.43 * 255.0).round_ties_even() as u8;
+                }
+            }
+        }
+        vision.reset_prior();
+        let with_ring = vision.detect(&frame).unwrap().target.unwrap();
+        assert_eq!((with_ring.x, with_ring.y), (clean.x, clean.y));
+
+        // Leave the starting platform and its ring visible, but remove the remote target.
+        for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(410).take(230) {
+            let background = [row[0], row[1], row[2]];
+            row[315 * 3..].as_chunks_mut::<3>().0.fill(background);
+        }
+        vision.reset_prior();
+        let alone = vision.detect(&frame).unwrap();
+        assert!(alone.piece.is_some() && alone.target.is_none() && alone.ambiguous_target);
+    }
+
+    #[test]
     fn d1_ripple_ring_detection_and_vector_stable() {
         let cfg = Config::default();
         let slope = cfg.f("axis_slope");
@@ -4419,7 +4485,7 @@ mod tests {
             vision.reset_prior();
             let det = vision.detect(f).unwrap();
             assert!(
-                !det.unresolved_target_shadow,
+                !det.ambiguous_target,
                 "{label}: must not trigger unresolved BottleShadow"
             );
             let tgt = det.target.expect("target must remain detected");

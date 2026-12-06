@@ -607,7 +607,7 @@ fn settled_aim_seed(
     if detect.piece.is_none() {
         return Ok(None);
     }
-    if detect.target.is_none() && !detect.unresolved_target_shadow {
+    if detect.target.is_none() && !detect.ambiguous_target {
         vision.complete_target(after, detect)?;
     }
     Ok(detect.aim())
@@ -1505,7 +1505,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             previous_confirm = None;
             ripple_wait_start = None;
-            if d.unresolved_target_shadow {
+            if d.ambiguous_target {
                 blind = None;
             }
             game.vision.reset_prior();
@@ -2290,7 +2290,7 @@ mod tests {
         // 5. Unresolved target shadow must not seed previous_aim or re-run target completion.
         let mut shadow_det = full.clone();
         shadow_det.target = None;
-        shadow_det.unresolved_target_shadow = true;
+        shadow_det.ambiguous_target = true;
         let mut shadow_landed = Landing {
             result: "landed",
             settled: true,
@@ -2302,7 +2302,7 @@ mod tests {
             settled_aim_seed(&mut vision, &mut shadow_landed).unwrap(),
             None
         );
-        assert!(shadow_landed.detect.as_ref().unwrap().unresolved_target_shadow);
+        assert!(shadow_landed.detect.as_ref().unwrap().ambiguous_target);
 
         // 6. Missing piece must not seed previous_aim.
         let mut no_piece = full;
@@ -2687,7 +2687,7 @@ mod tests {
                 top_width: 44.0,
                 dot: None,
             }),
-            unresolved_target_shadow: false,
+            ambiguous_target: false,
             piece_mask: vec![],
             block_mask: vec![],
         };
