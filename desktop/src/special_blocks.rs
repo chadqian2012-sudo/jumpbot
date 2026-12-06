@@ -408,6 +408,16 @@ fn scale_factors(frame: &Frame, cfg: &Config) -> (f64, f64, f64) {
     (sx, sy, 0.5 * (sx + sy))
 }
 
+fn score_bounds(frame: &Frame, cfg: &Config) -> [i32; 4] {
+    [0, 1, 2, 3].map(|i| {
+        (cfg.at("score_roi", i) * if i % 2 == 0 { frame.width } else { frame.height } as f64) as i32
+    })
+}
+
+fn contains_bbox([l, t, r, b]: [i32; 4], [x, y, w, h]: [i32; 4]) -> bool {
+    x >= l && y >= t && x + w <= r && y + h <= b
+}
+
 fn clamp_roi(frame: &Frame, roi: [i32; 4]) -> Option<[usize; 4]> {
     let x0 = roi[0].max(0) as usize;
     let y0 = roi[1].max(0) as usize;
@@ -1194,6 +1204,10 @@ fn enhance_bottle_cap_in_bbox(
     let rw = x1 - x0;
     let rh = y1 - y0;
 
+    let is_cap_material = |p| {
+        let (_, s, v, _) = bgr_to_hsv(p);
+        v >= 195 && s <= 55
+    };
     let mut mask = vec![0u8; rw * rh];
     let mut fg_cnt = 0usize;
     for ly in 0..rh {
@@ -1202,8 +1216,7 @@ fn enhance_bottle_cap_in_bbox(
         for lx in 0..rw {
             let x = x0 + lx;
             let p = bgr_at(frame, x, y);
-            let (_, s, v, _) = bgr_to_hsv(p);
-            if v >= 195 && s <= 55 {
+            if is_cap_material(p) {
                 let d_bg = bg_dist(p, bg_y);
                 let mut grad = 0i32;
                 if x > 0 && x + 1 < frame.width && y > 0 && y + 1 < frame.height {
@@ -1231,13 +1244,14 @@ fn enhance_bottle_cap_in_bbox(
     }
 
     let ccl = two_pass_ccl(&mask, rw, rh);
+    let in_score = contains_bbox(score_bounds(frame, cfg), bbox);
     let cap = ccl
         .stats
         .iter()
         .filter(|st| {
             let [_, cy_l, cbw, cbh] = st.bbox;
             let aspect = cbw as f64 / cbh.max(1) as f64;
-            let (ccx_l, _) = st.centroid();
+            let (ccx_l, ccy_l) = st.centroid();
             let ccx = x0 as f64 + ccx_l;
             let cap_bot = (y0 + cy_l + cbh) as i32;
             st.area >= min_area
@@ -1246,6 +1260,10 @@ fn enhance_bottle_cap_in_bbox(
                 && (cbw as f64) <= 1.15 * (bw as f64) + 4.0
                 && (1.10..=3.50).contains(&aspect)
                 && (ccx - expected_cx).abs() <= 0.28 * (bw as f64)
+                // A hollow score digit can supply a bright rim around a dark center.
+                && (!in_score || is_cap_material(bgr_at(
+                    frame, x0 + ccx_l.round() as usize, y0 + ccy_l.round() as usize,
+                )))
         })
         .max_by_key(|st| st.area)?;
 
@@ -1513,15 +1531,13 @@ pub(super) fn detached_regions(
         (l..=r).all(|x| clear(x, t) && clear(x, b))
             && (t..=b).all(|y| clear(l, y) && clear(r, y))
     };
-    let score = [0, 1, 2, 3].map(|i| {
-        (cfg.at("score_roi", i) * if i % 2 == 0 { frame.width } else { frame.height } as f64) as i32
-    });
+    let score = score_bounds(frame, cfg);
     let mut sides: [Option<[usize; 4]>; 2] = [None, None];
     for &[x, y, w, h, _] in parts {
         let cx = f64::from(x) + 0.5 * f64::from(w);
         let cy = f64::from(y) + 0.5 * f64::from(h);
         if (x < ox + ow && x + w > ox && y < oy + oh && y + h > oy)
-            || (x >= score[0] && y >= score[1] && x + w <= score[2] && y + h <= score[3])
+            || contains_bbox(score, [x, y, w, h])
             || !valid_target_geometry(frame, piece, cx, cy, cfg)
         {
             continue;
@@ -1991,6 +2007,22 @@ mod tests {
         assert_eq!(det.bonus.unwrap().points(), 15);
         assert!((det.block.x - 352.0).abs() <= 4.0, "got x={}", det.block.x);
         assert!((det.block.y - 414.0).abs() <= 4.0, "got y={}", det.block.y);
+    }
+
+    #[test]
+    fn medicine_bottle_checks_cap_center_only_in_score_roi() {
+        let mut cfg = Config::default();
+        cfg.0["score_roi"] = serde_json::json!([0.25, 0.25, 0.75, 0.5]);
+        let (mut frame, bg) = make_frame(128, 128, [80; 3]);
+        let cap = |frame: &Frame, height| {
+            enhance_bottle_cap_in_bbox(frame, &bg, [40, 36, 20, height], 50.0, &cfg).is_some()
+        };
+
+        fill_ellipse(&mut frame, 50.0, 36.0, 9.0, 4.0, [235; 3]);
+        assert!(cap(&frame, 28), "bright cap inside the score area");
+        fill_ellipse(&mut frame, 50.0, 36.0, 5.0, 2.0, [80; 3]);
+        assert!(!cap(&frame, 28), "hollow glyph inside the score area");
+        assert!(cap(&frame, 29), "body extends one pixel past the score area");
     }
 
     #[test]
