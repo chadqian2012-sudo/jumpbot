@@ -1375,9 +1375,27 @@ fn find_dot_if(
 struct DotCandidate {
     dot: (f64, f64, i32),
     primary: bool,
+    projected_only: bool,
     contrast_margin: f64,
     fill_rate: f64,
     aspect: f64,
+}
+
+fn filled_dot_ellipse(
+    labels: &[i32], w: usize, id: i32, [x, y, bw, bh]: [i32; 4], cx: f64, cy: f64,
+) -> bool {
+    let (rx, ry) = (f64::from(bw) * 0.5, f64::from(bh) * 0.5);
+    let matches = |emx: f64, emy: f64| {
+        (y..y + bh).all(|yy| {
+            let dy_n = (f64::from(yy) - emy) / ry;
+            (x..x + bw).all(|xx| {
+                let radial = ((f64::from(xx) - emx) / rx).hypot(dy_n);
+                let filled = labels[yy as usize * w + xx as usize] == id;
+                filled == (radial <= 1.) || (radial - 1.).abs() * ry <= 1.
+            })
+        })
+    };
+    matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1391,6 +1409,7 @@ fn eval_bright_dot_candidates(
     max_dot_area: f64,
     axis_pixel: Option<(i32, i32)>,
     accept: &impl Fn(f64, f64, bool) -> bool,
+    projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
 ) -> Vec<DotCandidate> {
     let [x0, y0, bw_roi, bh_roi] = bounds;
@@ -1458,7 +1477,9 @@ fn eval_bright_dot_candidates(
             continue;
         }
         let primary = accept(dx, dy, false);
-        if !primary && !(axis_label == Some(id as i32) && accept(dx, dy, true)) {
+        let regular = primary || (axis_label == Some(id as i32) && accept(dx, dy, true));
+        let on_projection = projected_marker(dx, dy, bw, bh);
+        if !regular && !on_projection {
             push_diag(false, 0.0, 0.0, Some("bounds_or_midline"));
             continue;
         }
@@ -1522,11 +1543,11 @@ fn eval_bright_dot_candidates(
         let ring_var = (ring_v_sq / rc - mean_v_ring * mean_v_ring).max(0.0);
         let ring_std = ring_var.sqrt();
         let dv = mean_v_dot - mean_v_ring;
-        let min_dc = (0..3)
-            .map(|c| dot_sum[c] as f64 / area_f - ring_sum[c] as f64 / rc)
-            .fold(f64::INFINITY, f64::min);
+        let channel_delta = (0..3).map(|c| dot_sum[c] as f64 / area_f - ring_sum[c] as f64 / rc);
+        let min_dc = channel_delta.clone().fold(f64::INFINITY, f64::min);
 
-        if dv < bright_delta {
+        // A saturated face can match the white dot in its brightest channel.
+        if dv < bright_delta && !(on_projection && channel_delta.sum::<f64>() >= 3.0 * bright_delta) {
             push_diag(false, dv, min_dc, Some("low_contrast"));
             continue;
         }
@@ -1535,10 +1556,18 @@ fn eval_bright_dot_candidates(
             continue;
         }
 
+        let projected_only = !regular || dv < bright_delta;
+        if projected_only && !filled_dot_ellipse(
+            labels, w, id as i32, [x, y, bw, bh], sx as f64 / area_f, sy as f64 / area_f,
+        ) {
+            push_diag(false, dv, min_dc, Some("shape"));
+            continue;
+        }
         push_diag(true, dv, min_dc, None);
         out.push(DotCandidate {
             dot: (dx, dy, area),
-            primary,
+            primary: primary && !projected_only,
+            projected_only,
             contrast_margin: dv - bright_delta,
             fill_rate,
             aspect,
@@ -1583,6 +1612,7 @@ fn find_dot_on_mask(
             max_dot_area,
             None,
             &|x, y, _| accept(x, y),
+            &|_, _, _, _| false,
             None,
         );
         return cands
@@ -1675,22 +1705,9 @@ fn find_dot_on_mask(
                 continue;
             }
         }
-        let ellipse = |emx: f64, emy: f64| {
-            (y..y + bh).all(|yy| {
-                let dy_n = (f64::from(yy) - emy) / ry;
-                (x..x + bw).all(|xx| {
-                    let radial = ((f64::from(xx) - emx) / rx).hypot(dy_n);
-                    let filled = labels[yy as usize * w + xx as usize] == id as i32;
-                    filled == (radial <= 1.) || (radial - 1.).abs() * ry <= 1.
-                })
-            })
-        };
-        let ellipse = ellipse(mx, my)
-            || ellipse(
-                sx_acc as f64 / f64::from(area),
-                sy_acc as f64 / f64::from(area),
-            );
-        if ellipse {
+        if filled_dot_ellipse(
+            labels, w, id as i32, [x, y, bw, bh], sx_acc as f64 / f64::from(area), sy_acc as f64 / f64::from(area),
+        ) {
             if nearest.is_some() {
                 return None;
             }
@@ -1873,6 +1890,7 @@ fn find_target_dot(
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
     accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
     let accept = &|x, y| accepts_position(x, y, false);
@@ -1965,6 +1983,7 @@ fn find_target_dot(
         max_dot_area,
         axis_pixel,
         accepts_position,
+        projected_marker,
         Some(diags),
     );
     for d in diags.iter_mut() {
@@ -1972,9 +1991,8 @@ fn find_target_dot(
     }
 
     // B5: 30-degree perspective-axis multi-candidate selection.
-    let best = cands
-        .into_iter()
-        .filter(|c| (c.dot.0 - chosen.x).hypot(c.dot.1 - chosen.y) <= radius)
+    let in_range = cands.iter().filter(|c| (c.dot.0 - chosen.x).hypot(c.dot.1 - chosen.y) <= radius);
+    let best = in_range.clone().filter(|c| !c.projected_only)
         .max_by(|a, b| {
             let score = |c: &DotCandidate| {
                 let cross_to_piece_axis =
@@ -1985,6 +2003,12 @@ fn find_target_dot(
                     - 0.25 * (c.dot.1 - ty_est).abs()
             };
             a.primary.cmp(&b.primary).then_with(|| score(a).total_cmp(&score(b)))
+        })
+        .or_else(|| {
+            // No regular dot qualified. Two projected discs are ambiguous.
+            let mut projected = in_range;
+            let only = projected.next()?;
+            projected.next().is_none().then_some(only)
         })?;
 
     // B6: Multi-scale photometric bandwidth + elliptical ring soft-argmax refinement.
@@ -2518,6 +2542,10 @@ fn find_target(
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
             });
+            let reachable = |dx: f64, dy: f64| {
+                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+            };
             let valid = |dx: f64, dy: f64, at_axis: bool| {
                 let span = if at_axis {
                     let Some((l, r, span, _)) = observed else { return false };
@@ -2529,9 +2557,6 @@ fn find_target(
                     chosen.top_width.min(width)
                 };
                 let midline = chosen.top_y + 0.5 * span * slope;
-                if dy >= max_y {
-                    return false;
-                }
                 if (dy - midline).abs() / scale_y > 20.0 {
                     return false;
                 }
@@ -2544,8 +2569,20 @@ fn find_target(
                 if (dx - chosen.x).abs() > horiz_lim {
                     return false;
                 }
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+                reachable(dx, dy)
+            };
+            // The rendered landing disc is 18 px wide at reference scale. The jump
+            // diagonal must cross that disc on the upper face of the selected block.
+            let projected_marker = |x: f64, y: f64, bw: i32, bh: i32| {
+                let rx = 0.5 * f64::from(bw);
+                let ry = 0.5 * f64::from(bh);
+                let axis_y = piece.y - (x - piece.x).abs() * slope;
+                (rx - 9.0 * scale_x).abs() <= 1.0
+                    && (ry - rx * slope).abs() <= 1.0
+                    && (y - axis_y).abs() <= ry.hypot(rx * slope)
+                    && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
+                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&y)
+                    && reachable(x, y)
             };
 
             if let Some(dot) = find_target_dot(
@@ -2561,6 +2598,7 @@ fn find_target(
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
                 &valid,
+                &projected_marker,
                 &mut diag.dot_candidates,
             ) {
                 chosen.x = dot.0;
@@ -3956,6 +3994,30 @@ mod tests {
             full_tgt.x,
             full_tgt.y
         );
+    }
+
+    #[test]
+    fn saturated_face_uses_only_a_unique_projected_dot() {
+        let cfg = Config::default();
+        let mut vision = Vision::new(&cfg, "cpu").unwrap();
+        let mut platform = make_synthetic_frame(553, 1050, [200, 205, 210]);
+        draw_pawn_for_test(&mut platform, 160, 640);
+        // Red is nearly as bright as the white dots, so ordinary brightness contrast is low.
+        draw_diamond_for_test(
+            &mut platform, 360.0, 520.0, 70.0, cfg.f("axis_slope"), [70, 145, 245], [50, 80, 140],
+        );
+
+        let dots = [(350.0, 516.0), (370.0, 505.0)];
+        for visible in [&dots[..1], &dots[1..], &dots[..]] {
+            let mut frame = platform.clone();
+            for &(x, y) in visible {
+                draw_dot_ellipse(&mut frame, x, y, 9.0, 5.0, [249; 3]);
+            }
+            vision.reset_prior();
+            let target = vision.detect(&frame).unwrap().target.expect("diamond target");
+            let expected = (visible.len() == 1).then_some(visible[0]);
+            assert_eq!(target.dot.map(|_| (target.x, target.y)), expected, "visible {visible:?}");
+        }
     }
 
     #[test]
