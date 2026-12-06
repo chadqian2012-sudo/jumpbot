@@ -138,16 +138,24 @@ fn median(v: &mut [f64]) -> f64 {
     v.sort_unstable_by(f64::total_cmp);
     (v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5
 }
-fn landing_interval_ms(before: &Row, after: &Row) -> Option<f64> {
+fn nanos(seconds: f64) -> Option<i64> {
+    let duration = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    i64::try_from(duration.as_nanos()).ok()
+}
+
+fn landing_interval_ns(before: &Row, after: &Row) -> Option<i64> {
     if after.contains_key("index") {
         let index = |r: &Row| report::text(r, "index").parse::<u64>().ok();
         if index(before)?.checked_add(1)? != index(after)? {
             return None;
         }
     }
-    if after.contains_key("active_elapsed_s") {
-        let elapsed = |r: &Row| num(r, "active_elapsed_s").filter(|t| *t >= 0.);
-        return Some((elapsed(after)? - elapsed(before)?) * 1000.);
+    let clock = |r: &Row, key| nanos(num(r, key)?);
+    if let (Some(start), Some(end)) = (
+        clock(before, "active_elapsed_s"),
+        clock(after, "active_elapsed_s"),
+    ) {
+        return Some(end - start);
     }
     let a = report::text(before, "timestamp");
     let b = report::text(after, "timestamp");
@@ -159,7 +167,15 @@ fn landing_interval_ms(before: &Row, after: &Row) -> Option<f64> {
             dated(b)? - dated(a)?
         }
     };
-    Some(delta.num_nanoseconds()? as f64 / 1_000_000.)
+    let paused = match (
+        clock(before, "pause_total_s"),
+        clock(after, "pause_total_s"),
+    ) {
+        (Some(start), Some(end)) if end >= start => end - start,
+        (None, None) => 0,
+        _ => return None,
+    };
+    delta.num_nanoseconds()?.checked_sub(paused)
 }
 fn cadence(path: &Path) -> Result<Value> {
     let rows = Rows::read(path)?;
@@ -179,15 +195,16 @@ fn cadence(path: &Path) -> Result<Value> {
         let Some(before) = previous.replace(after) else {
             continue;
         };
-        let Some(gap) = landing_interval_ms(before, after).filter(|g| *g > 0. && *g < 20000.)
+        let Some(gap) =
+            landing_interval_ns(before, after).filter(|g| (1..20_000_000_000).contains(g))
         else {
             continue;
         };
-        let duration = |key| num(after, key).filter(|h| *h > 0.);
+        let duration = |key| nanos(num(after, key)? / 1000.).filter(|h| *h > 0);
         if let Some(hold) = duration("actual_hold_ms").or_else(|| duration("hold_ms")) {
-            gaps.push(gap);
-            holds.push(hold);
-            overhead.push(gap - hold);
+            gaps.push(gap as f64 / 1_000_000.);
+            holds.push(hold as f64 / 1_000_000.);
+            overhead.push((gap - hold) as f64 / 1_000_000.);
         }
     }
     let n = gaps.len();
@@ -312,6 +329,33 @@ mod tests {
     }
 
     #[test]
+    fn partial_clock_data_falls_back_without_charging_pauses_or_rounding_up_at_1200_ms() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "result,timestamp,active_elapsed_s,pause_total_s,hold_ms"
+        )
+        .unwrap();
+        for i in 0..=20 {
+            let (active, pause) = if i == 0 {
+                (String::new(), 0)
+            } else {
+                (format!("{i}.13", i = 2 * i), 6)
+            };
+            writeln!(
+                file,
+                "landed,00:00:{:02},{active},{pause},800",
+                2 * i + pause
+            )
+            .unwrap();
+        }
+        let report = cadence(file.path()).unwrap();
+        assert_eq!(report["n"], 20);
+        assert_eq!(report["over_1200ms_pct"], 0.);
+        assert_eq!(report["overhead_med_ms"], 1200.);
+    }
+
+    #[test]
     fn legacy_midnight_wrap_respects_explicit_dates_and_jump_numbers() {
         let row = |i: u32, t: &str| {
             Row::from_iter([
@@ -320,14 +364,17 @@ mod tests {
             ])
         };
         let end = row(2, "00:00:01");
-        assert_eq!(landing_interval_ms(&row(1, "23:59:59"), &end), Some(2000.));
-        assert_eq!(landing_interval_ms(&row(0, "23:59:59"), &end), None);
         assert_eq!(
-            landing_interval_ms(
+            landing_interval_ns(&row(1, "23:59:59"), &end),
+            Some(2_000_000_000)
+        );
+        assert_eq!(landing_interval_ns(&row(0, "23:59:59"), &end), None);
+        assert_eq!(
+            landing_interval_ns(
                 &row(1, "2026-10-01 23:59:59"),
                 &row(2, "2026-10-03T00:00:01")
             ),
-            Some(86_402_000.)
+            Some(86_402_000_000_000)
         );
     }
 }
