@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 libm = "0.2"
 clap = { version = "4", features = ["derive"] }
 csv = "1"

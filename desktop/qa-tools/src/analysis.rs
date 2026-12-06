@@ -2,6 +2,7 @@ use super::{
     report::{self, Row, Rows},
     Result,
 };
+use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
 use clap::{Args, Subcommand};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -137,39 +138,56 @@ fn median(v: &mut [f64]) -> f64 {
     v.sort_unstable_by(f64::total_cmp);
     (v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5
 }
+fn landing_interval_ms(before: &Row, after: &Row) -> Option<f64> {
+    if after.contains_key("index") {
+        let index = |r: &Row| report::text(r, "index").parse::<u64>().ok();
+        if index(before)?.checked_add(1)? != index(after)? {
+            return None;
+        }
+    }
+    if after.contains_key("active_elapsed_s") {
+        let elapsed = |r: &Row| num(r, "active_elapsed_s").filter(|t| *t >= 0.);
+        return Some((elapsed(after)? - elapsed(before)?) * 1000.);
+    }
+    let a = report::text(before, "timestamp");
+    let b = report::text(after, "timestamp");
+    let delta = match (a.parse::<NaiveTime>(), b.parse::<NaiveTime>()) {
+        (Ok(start), Ok(end)) if end < start => end - start + TimeDelta::days(1),
+        (Ok(start), Ok(end)) => end - start,
+        _ => {
+            let dated = |s: &str| s.replace(' ', "T").parse::<NaiveDateTime>().ok();
+            dated(b)? - dated(a)?
+        }
+    };
+    Some(delta.num_nanoseconds()? as f64 / 1_000_000.)
+}
 fn cadence(path: &Path) -> Result<Value> {
     let rows = Rows::read(path)?;
     let (mut gaps, mut holds, mut overhead) = (vec![], vec![], vec![]);
     let mut phases = BTreeMap::<&str, Vec<f64>>::new();
     let mut previous = None;
-    for r in &rows.0 {
-        if !r.get("result").is_some_and(|v| v == "landed") {
+    for after in &rows.0 {
+        if report::text(after, "result") != "landed" {
+            previous = None;
             continue;
         }
-        let Some(t) = r.get("timestamp").and_then(|s| {
-            let raw = s.rsplit(['T', ' ']).next()?;
-            let mut parts = raw.split(':');
-            let h = parts.next()?.parse::<u32>().ok()?;
-            let m = parts.next()?.parse::<u32>().ok()?;
-            let sec = parts.next()?.parse::<f64>().ok()?;
-            (h < 24 && m < 60 && (0.0..60.).contains(&sec))
-                .then_some(f64::from(h * 3600 + m * 60) + sec)
-        }) else {
-            continue;
-        };
-        if let Some((last, hold)) = previous {
-            let gap = (t - last) * 1000.;
-            if gap > 0. && gap < 20000. {
-                gaps.push(gap);
-                holds.push(hold);
-                overhead.push(gap - hold);
-            }
-        }
-        previous = Some((t, num(r, "hold_ms").unwrap_or(0.)));
         for key in ["t_acquire_ms", "t_landing_ms", "t_score_ms", "t_loop_ms"] {
-            if let Some(v) = num(r, key) {
+            if let Some(v) = num(after, key) {
                 phases.entry(key).or_default().push(v);
             }
+        }
+        let Some(before) = previous.replace(after) else {
+            continue;
+        };
+        let Some(gap) = landing_interval_ms(before, after).filter(|g| *g > 0. && *g < 20000.)
+        else {
+            continue;
+        };
+        let duration = |key| num(after, key).filter(|h| *h > 0.);
+        if let Some(hold) = duration("actual_hold_ms").or_else(|| duration("hold_ms")) {
+            gaps.push(gap);
+            holds.push(hold);
+            overhead.push(gap - hold);
         }
     }
     let n = gaps.len();
@@ -271,4 +289,45 @@ pub fn run(o: Options) -> Result<bool> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn cadence_pairs_the_finishing_hold_with_adjacent_landings() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "index,result,active_elapsed_s,hold_ms,actual_hold_ms").unwrap();
+        for i in 1..=24 {
+            let result = if i == 2 { "dead" } else { "landed" };
+            writeln!(file, "{i},{result},{},400,{}", f64::from(i) * 1.5, i * 10).unwrap();
+        }
+        let stats = cadence(file.path()).unwrap();
+        assert_eq!(stats["n"], 21);
+        assert_eq!(stats["gap_med_ms"], 1500.);
+        assert_eq!(stats["hold_med_ms"], 140.);
+        assert_eq!(stats["overhead_med_ms"], 1360.);
+    }
+
+    #[test]
+    fn legacy_midnight_wrap_respects_explicit_dates_and_jump_numbers() {
+        let row = |i: u32, t: &str| {
+            Row::from_iter([
+                ("index".into(), i.to_string()),
+                ("timestamp".into(), t.into()),
+            ])
+        };
+        let end = row(2, "00:00:01");
+        assert_eq!(landing_interval_ms(&row(1, "23:59:59"), &end), Some(2000.));
+        assert_eq!(landing_interval_ms(&row(0, "23:59:59"), &end), None);
+        assert_eq!(
+            landing_interval_ms(
+                &row(1, "2026-10-01 23:59:59"),
+                &row(2, "2026-10-03T00:00:01")
+            ),
+            Some(86_402_000.)
+        );
+    }
 }
