@@ -852,14 +852,13 @@ fn face_center_on_mask(
         .map(|r| (r.x, r.y, r.top_width))
 }
 
-#[allow(dead_code)]
 fn face_center_with_spans(
     parts: &crate::regions::BlockRegionsRef<'_>,
     id: usize,
     stats: [i32; 5],
     slope: f64,
     mask: &mut Vec<u8>,
-) -> Option<(f64, f64, f64)> {
+) -> Option<FaceCenterResult> {
     let [_, by, bw, bh, _] = stats.map(|v| v as usize);
     let w = parts.width;
     let needed = w * bh;
@@ -884,7 +883,7 @@ fn face_center_with_spans(
         by,
         mask: &mut mask[..needed],
     };
-    face_center_on_mask(guard.mask, w, by, bw, bh, slope)
+    face_center_on_mask_ext(guard.mask, w, by, bw, bh, slope, None)
 }
 
 pub(crate) fn face_center(
@@ -2094,7 +2093,10 @@ enum TargetSelection {
         block: Block,
         strict: bool,
     },
-    Missing { detached: Option<[Option<[i32; 4]>; 2]> },
+    Missing {
+        detached: Option<[Option<[i32; 4]>; 2]>,
+        pedestal: Option<Block>,
+    },
     Ambiguous,
 }
 
@@ -2341,7 +2343,55 @@ fn find_target(
         let detached = origin.map(|bbox| crate::special_blocks::detached_regions(
             frame, row_bg, piece, bbox, &parts.stats[1..], cfg,
         ));
-        return Ok(TargetSelection::Missing { detached });
+        // The connected outline of a narrow column can have too little filled area
+        // even when its full elliptical face and the stem below it are visible.
+        if detached.is_some() {
+            return Ok(TargetSelection::Missing { detached, pedestal: None });
+        }
+        let reachable = |x, y| {
+            let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
+            y < max_y && (min_dist..=max_dist).contains(&along) && cross <= cross_limit * along
+        };
+        let mut faces = parts.stats.iter().enumerate().skip(1).filter_map(|(id, &stats)| {
+            let [bx, by, bw, bh, area] = stats;
+            let width = f64::from(bw);
+            let axis_y = piece.y - (f64::from(bx) + width * 0.5 - piece.x).abs() * slope;
+            if f64::from(area) >= 0.4 * min_area || bh <= bw
+                || width < (0.05 * w).max(cfg.f("center_dot_min_block_width") * scale_x)
+                || f64::from(bh) < 0.05 * h || width * f64::from(bh) < 0.4 * min_area
+                || !(f64::from(by)..=f64::from(by) + width * slope).contains(&axis_y)
+            {
+                return None;
+            }
+            let face = face_center_with_spans(&parts, id, stats, slope, scratch.face_mask)?;
+            (face.model == "ellipse" && face.top_width >= low_gate * width
+                && face.top_width <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                && reachable(face.x, face.y)).then_some(Block {
+                x: face.x, y: face.y, top_width: face.top_width, top_y: f64::from(by),
+                bbox: [bx, by, bw, bh], area, dot: None,
+            })
+        });
+        let mut pedestal = None;
+        if let Some(mut face) = faces.next().filter(|_| faces.next().is_none()) {
+            let radius = (0.5 * face.top_width).min(cfg.f("center_dot_max_offset_px") * scale_x);
+            if radius > 0.0 && !classify_white_block(frame, &face, row_bg, cfg).is_white_block {
+                // A glare or an off-center decoration must not promote a sparse column.
+                // Confirm the ink disc and its local contrast at the fitted face center.
+                if let Some((bx, by, _)) = find_dot_near(frame, face.x, face.y, radius, cfg)? {
+                    let query = DotQuery { cx: face.x, cy: face.y, radius, painted: true };
+                    if let Some(dot) = find_dot_if(
+                        frame, query, cfg, scratch.region, scratch.dot_mask,
+                        |x, y| (x - bx).hypot(y - by) <= 2.0 * scale_x
+                            && (x - face.x).hypot(y - face.y) <= 3.0 * scale_x
+                            && reachable(x, y),
+                    )? {
+                        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+                        pedestal = Some(face);
+                    }
+                }
+            }
+        }
+        return Ok(TargetSelection::Missing { detached, pedestal });
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
@@ -3069,7 +3119,7 @@ impl Vision {
                     d.ambiguous_target = true;
                     d.target = None;
                 }
-                TargetSelection::Missing { detached } => {
+                TargetSelection::Missing { detached, pedestal } => {
                     let regions = detached.unwrap_or([Some(search_roi), None]);
                     let special = regions.into_iter().flatten().filter_map(|roi| {
                         let hit = crate::special_blocks::recover_special_target(
@@ -3085,7 +3135,10 @@ impl Vision {
                         diag.contour_pts = spec.contour;
                         d.target = Some(spec.block);
                     } else {
-                        d.target = None;
+                        d.target = pedestal;
+                        if d.target.is_some() {
+                            diag.top_face_model = "ellipse";
+                        }
                     }
                     d.ambiguous_target = detached.is_some() && d.target.is_none();
                 }
@@ -3734,7 +3787,8 @@ mod tests {
         let mut scratch = Vec::new();
         for (i, (x, y, half_height)) in diamonds.into_iter().enumerate() {
             let id = i + 1;
-            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch);
+            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch)
+                .map(|face| (face.x, face.y, face.top_width));
             let reference = face_center(&regions, id, regions.stats[id], 0.5774);
             let width = 2. * half_height * (1. / 0.5774);
             assert_eq!(actual, Some((x, y, width)), "component {id}");
@@ -4490,6 +4544,43 @@ mod tests {
         assert_eq!((target.x, target.y, target.dot), (yellow.x, yellow.y, yellow.dot));
         assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
         assert_eq!(vision.last_target_bonus_points(), None);
+    }
+
+    #[test]
+    fn scaled_pedestal_requires_a_centered_marker() {
+        use opencv::{core::{Mat, Size}, imgproc, prelude::*};
+
+        let cfg = Config::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/special-blocks/marked-pedestal.png");
+        let original = Frame::read(&path).unwrap();
+        // Match the archived capture: rounding the dimensions first samples different pixels.
+        let mut small = Mat::default();
+        imgproc::resize(&crate::template::bgr(&original).unwrap(), &mut small,
+            Size::default(), 0.75, 0.75, imgproc::INTER_AREA).unwrap();
+        let mut capture = Frame {
+            width: small.cols() as usize, height: small.rows() as usize,
+            bgr: small.data_bytes().unwrap().to_vec(),
+        };
+        let mut vision = Vision::new(&cfg, "cpu").unwrap();
+        let detect = |v: &mut Vision, f: &Frame| {
+            v.reset_prior();
+            v.detect(&f.clone().for_recognition(&cfg).unwrap()).unwrap()
+        };
+        let target = detect(&mut vision, &capture).target.expect("marked green pedestal");
+        assert!(points_close((target.x, target.y), (383.5, 510.6), 1.0));
+        assert!(target.dot.is_some());
+        assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
+        assert_eq!(vision.last_target_bonus_points(), None);
+
+        // Erase only the mark with the adjacent face color, then add a displaced spot.
+        let face_color = capture.bgr.as_chunks::<3>().0[383 * capture.width + 277];
+        for row in capture.bgr.chunks_exact_mut(capture.width * 3).skip(378).take(11) {
+            row[279 * 3..297 * 3].as_chunks_mut::<3>().0.fill(face_color);
+        }
+        assert!(detect(&mut vision, &capture).target.is_none());
+        draw_dot_ellipse(&mut capture, 295.0, 383.0, 6.0, 3.5, [245; 3]);
+        assert!(detect(&mut vision, &capture).target.is_none());
     }
 
     #[test]
