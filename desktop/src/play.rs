@@ -1380,7 +1380,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
-            game.vision.reset_prior();
+            game.vision.retry_piece();
             attempts += 1;
             if attempts < cfg.i("detect_retry_limit") {
                 game.ctl.sleep(g, ms(300.));

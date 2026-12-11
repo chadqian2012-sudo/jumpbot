@@ -1300,7 +1300,7 @@ fn enhance_bottle_cap_in_bbox(
 
 // A bright cap also occurs on ordinary columns. Measure the blue label below
 // it relative to cap width, excluding the colour of the backdrop on each row.
-fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64) -> bool {
+pub(super) fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64) -> bool {
     let mut blue = 0;
     for row in 0..5 {
         let y = (cy + (0.90 + 0.10 * row as f64) * width).round() as i32;
