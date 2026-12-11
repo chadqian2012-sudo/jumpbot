@@ -41,6 +41,7 @@
     "green_hue": { "start": 45, "end": 78 },
     "logo_width_to_height": { "start": 0.65, "end": 1.90 },
     "min_inner_brightness": 200,
+    "roof_from_facade_sign": [1.62, -1.02],
     "min_green_area_at_reference": 36.0,
     "min_white_area_at_reference": 6.0
   }

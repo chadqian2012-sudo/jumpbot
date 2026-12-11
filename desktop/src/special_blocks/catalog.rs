@@ -95,6 +95,7 @@ pub(super) struct WeChatPay {
     pub green_hue: RangeInclusive<i32>,
     pub logo_width_to_height: RangeInclusive<f64>,
     pub min_inner_brightness: i32,
+    pub roof_from_facade_sign: [f64; 2],
     pub min_green_area_at_reference: f64,
     pub min_white_area_at_reference: f64,
 }
