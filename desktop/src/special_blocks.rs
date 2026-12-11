@@ -1481,71 +1481,76 @@ fn detect_music_box(
     chosen: &Block,
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
-    let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
-    if bw_i < 20 || bh_i < 16 {
-        return None;
-    }
-    let x0 = bx_i.max(0) as usize;
-    let y0 = by_i.max(0) as usize;
-    let x1 = (bx_i + bw_i).min(frame.width as i32).max(0) as usize;
-    let y1 = (by_i + bh_i).min(frame.height as i32).max(0) as usize;
-    if x1 <= x0 + 10 || y1 <= y0 + 10 {
+    const MIN_WIDTH: usize = 20;
+    const MIN_HEIGHT: usize = 16;
+    let [x0, y0, width, height] = clamp_roi(frame, chosen.bbox)?;
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
         return None;
     }
 
-    let (_, _, _) = scale_factors(frame, cfg);
-    let total_box = (x1 - x0) * (y1 - y0);
-    let mut fg_total = 0usize;
-    let mut pink_cnt = 0usize;
-    let mut gold_cnt = 0usize;
-    let mut cream_cnt = 0usize;
-
-    for y in y0..y1 {
-        let bg_y = row_bg_at(frame, bg, y);
-        for x in x0..x1 {
-            let p = bgr_at(frame, x, y);
-            if bg_dist(p, bg_y) < 15 {
-                continue;
-            }
-            fg_total += 1;
-            let (h, s, v, _) = bgr_to_hsv(p);
-            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-            // Pastel pink / rose / lavender body (distinct from vivid red awning stripes)
-            if (h >= 138 || h <= 10)
-                && (30..=165).contains(&s)
-                && v >= 145
-                && r >= g + 15
-                && (b >= g + 10 || s <= 135)
-            {
-                pink_cnt += 1;
-            } else if (14..=34).contains(&h) && s >= 55 && v >= 150 && r > b + 25 && g > b + 12 {
-                // Ornate brass / gold horn or trim
-                gold_cnt += 1;
-            } else if v >= 225 && s <= 28 {
-                cream_cnt += 1;
+    let slope = cfg.f("axis_slope");
+    let signature = |face_only: bool| {
+        let mut sampled = 0usize;
+        let mut foreground = 0usize;
+        let mut pink = 0usize;
+        let mut gold = 0usize;
+        let mut cream = 0usize;
+        for y in y0..y0 + height {
+            let columns = if face_only {
+                let half_span = 0.5 * chosen.top_width - (y as f64 - chosen.y).abs() / slope;
+                let left = (chosen.x - half_span).ceil() as usize;
+                let right = ((chosen.x + half_span).floor() + 1.0) as usize;
+                x0.max(left)..(x0 + width).min(right)
+            } else {
+                x0..x0 + width
+            };
+            sampled += columns.len();
+            let bg_y = row_bg_at(frame, bg, y);
+            for x in columns {
+                let p = bgr_at(frame, x, y);
+                if bg_dist(p, bg_y) < 15 {
+                    continue;
+                }
+                foreground += 1;
+                let (h, s, v, _) = bgr_to_hsv(p);
+                let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+                if (h >= 138 || h <= 10)
+                    && (30..=165).contains(&s)
+                    && v >= 145
+                    && r >= g + 15
+                    && (b >= g + 10 || s <= 135)
+                {
+                    pink += 1;
+                } else if (14..=34).contains(&h) && s >= 55 && v >= 150 && r > b + 25 && g > b + 12 {
+                    gold += 1;
+                } else if v >= 225 && s <= 28 {
+                    cream += 1;
+                }
             }
         }
-    }
 
-    let denom = fg_total.max(total_box / 3).max(1) as f64;
-    let pink_frac = pink_cnt as f64 / denom;
-    let gold_frac = gold_cnt as f64 / denom;
-    let ornate_frac = (gold_cnt + cream_cnt) as f64 / denom;
+        // Even a narrow face needs the colour support required by the smallest eligible box.
+        let denom = foreground.max(sampled.max(MIN_WIDTH * MIN_HEIGHT) / 3) as f64;
+        let pink_frac = pink as f64 / denom;
+        let gold_frac = gold as f64 / denom;
+        let ornate_frac = (gold + cream) as f64 / denom;
+        (pink_frac >= 0.12 && gold_frac >= 0.025 && pink_frac + ornate_frac >= 0.22)
+            .then_some((0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99))
+    };
 
-    if pink_frac >= 0.12 && gold_frac >= 0.025 && (pink_frac + ornate_frac) >= 0.22 {
-        return Some(SpecialRefinement {
-            kind: SpecialKind::MusicBox,
-            bonus: Some(BonusBlock::MusicBox),
-            x: chosen.x,
-            y: chosen.y,
-            top_y: chosen.top_y,
-            top_width: chosen.top_width,
-            confidence: (0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99),
-            contour: Vec::new(),
-        });
-    }
-
-    None
+    let confidence = signature(false)?;
+    // A merged component can borrow either colour from another platform.
+    signature(true)?;
+    Some(SpecialRefinement {
+        kind: SpecialKind::MusicBox,
+        bonus: Some(BonusBlock::MusicBox),
+        x: chosen.x,
+        y: chosen.y,
+        top_y: chosen.top_y,
+        top_width: chosen.top_width,
+        confidence,
+        contour: Vec::new(),
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -2117,6 +2122,22 @@ mod tests {
         assert_eq!(mb_ref.kind, SpecialKind::MusicBox);
         assert_eq!(mb_ref.bonus, Some(BonusBlock::MusicBox));
         assert_eq!(mb_ref.bonus.unwrap().points(), 30);
+
+        // A tall pink body dilutes the horn in the whole-box check, but never in the face check.
+        for (height, expected) in [(180, Some(BonusBlock::MusicBox)), (360, None)] {
+            let (mut tall, bg) = make_frame(553, 1050, [210, 215, 220]);
+            fill_rect(&mut tall, 315, 380, 60, height, [185, 145, 235]);
+            fill_ellipse(&mut tall, 345.0, 397.0, 13.0, 8.0, [55, 190, 235]);
+            let block = Block {
+                y: 397.0,
+                bbox: [315, 380, 60, height],
+                area: 60 * height,
+                top_width: 60.0,
+                ..mb_block.clone()
+            };
+            let hit = refine_and_classify_target(&tall, &bg, &default_piece(), &block, &cfg);
+            assert_eq!(hit.and_then(|r| r.bonus), expected, "height {height}");
+        }
 
         // 2. WeChatPay (+5): WeChat green logo + white inner mark
         let (mut wx_frame, wx_bg) = make_frame(553, 1050, [225, 220, 215]);

@@ -11,7 +11,7 @@ use crate::{
     landing,
     options::Options,
     platform::{CaptureMode, Overlay, PressOutcome, Window},
-    records::{same_game_score, Records},
+    records::{is_base_award, same_game_score, Records},
     residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput},
     runtime::{annotated, JumpTiming},
     screen::{CaptureRows, Screen, ScreenState},
@@ -324,9 +324,14 @@ impl Game<'_> {
         frame: &mut Frame,
         previous: Option<i32>,
     ) -> Option<LandingReadout> {
-        let rows = self.recognition_frame_into(w, frame).ok()??;
-        self.landing_readout(frame, rows.outline_cleaned(), previous, None)
-            .ok()
+        let readout = match self.recognition_frame_into(w, frame) {
+            Ok(Some(rows)) => self
+                .landing_readout(frame, rows.outline_cleaned(), previous, None)
+                .unwrap_or(LandingReadout::Unclear),
+            Err(_) if self.o.background || w.is_foreground() => LandingReadout::Unclear,
+            Ok(None) | Err(_) => return None,
+        };
+        Some(readout)
     }
     fn settle(
         &mut self,
@@ -919,7 +924,7 @@ enum DwellPoll {
 #[allow(clippy::too_many_arguments)]
 fn run_bonus_dwell(
     expected_bonus: Option<i32>,
-    next_center: i32,
+    center_cap: i32,
     landed_result: &mut &'static str,
     landed_settled: &mut bool,
     landed_score: &mut Option<i32>,
@@ -934,22 +939,39 @@ fn run_bonus_dwell(
     if *landed_result != "landed" {
         return (None, None);
     }
-    let mut intermediate_base_score = None;
-    if let (Some(p), Some(s)) = (pre_score, *landed_score) {
-        let d0 = s - p;
-        if d0 == 1 || d0 == next_center || (d0 > 0 && d0 < bonus_pts) {
-            intermediate_base_score = Some(s);
-        } else if d0 > bonus_pts && d0 != next_center {
-            return (None, None);
+    let mut base_score = None;
+    let mut reading = landed_score.take();
+    let mut previous_reading = None;
+    let mut remaining = max_dwell;
+    loop {
+        if let Some(n) = same_game_score(pre_score, reading) {
+            if let Some(takeoff) = pre_score {
+                let gain = n - takeoff;
+                if base_score.is_some_and(|base| n - base == bonus_pts) {
+                    *landed_score = Some(n);
+                    return (base_score, None);
+                }
+                if is_base_award(gain, center_cap) {
+                    // The first OCR sample may be wrong. A later plausible base can replace it.
+                    base_score = Some(n);
+                    *landed_score = Some(n);
+                } else if is_base_award(gain - bonus_pts, center_cap) {
+                    *landed_score = Some(n);
+                    return (None, None);
+                } else if gain == 0 && base_score.is_none() {
+                    *landed_score = Some(n);
+                }
+            } else if previous_reading == Some(n) {
+                // Without a takeoff score an isolated OCR spike must not become the game score.
+                *landed_score = Some(n);
+            }
         }
-    }
-    let mut elapsed = Duration::ZERO;
-    while elapsed < max_dwell {
-        let step = poll_interval.min(max_dwell.saturating_sub(elapsed));
+        previous_reading = reading;
+        let step = poll_interval.min(remaining);
         if step.is_zero() {
             break;
         }
-        elapsed += step;
+        let started = Instant::now();
         match poll_fn(step) {
             DwellPoll::Stop => break,
             DwellPoll::Dead(dead_frame) => {
@@ -958,27 +980,11 @@ fn run_bonus_dwell(
                 *landed_score = None;
                 return (None, Some(dead_frame));
             }
-            DwellPoll::Score(reading) => {
-                let Some(n) = same_game_score(*landed_score, reading) else {
-                    continue;
-                };
-                *landed_score = Some(n);
-                if let Some(mid) = intermediate_base_score {
-                    if n - mid >= bonus_pts {
-                        break;
-                    }
-                } else if let Some(p) = pre_score {
-                    let d = n - p;
-                    if d == 1 || d == next_center || (d > 0 && d < bonus_pts) {
-                        intermediate_base_score = Some(n);
-                    } else if d > bonus_pts && d != next_center {
-                        break;
-                    }
-                }
-            }
+            DwellPoll::Score(sample) => reading = sample,
         }
+        remaining = remaining.saturating_sub(started.elapsed().max(step));
     }
-    (intermediate_base_score, None)
+    (base_score, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,8 +1120,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         game.round_start = Some(active_start)
     }
     let runtime_limit = cfg.f("max_runtime_s");
-    let time_is_up = |clock: Duration| {
-        runtime_limit > 0. && clock.saturating_sub(active_start) >= sec(runtime_limit)
+    let remaining_runtime = |clock: Duration| {
+        if runtime_limit > 0. {
+            sec(runtime_limit).saturating_sub(clock.saturating_sub(active_start))
+        } else {
+            Duration::MAX
+        }
     };
     let mut k = cfg.f("k");
     let base = k;
@@ -1193,7 +1203,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Taking the snapshot invalidates the plan unless this iteration explicitly keeps it.
         let (w, g) = window.take().unwrap();
         let clock = game.ctl.clock();
-        if time_is_up(clock) {
+        if remaining_runtime(clock).is_zero() {
             break End::Finished("达到最长运行时间");
         }
         if !warned && clock.saturating_sub(last_progress) >= sec(90.) {
@@ -1557,6 +1567,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             )
         };
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
+        if remaining_runtime(game.ctl.clock()).is_zero() {
+            break End::Finished("达到最长运行时间");
+        }
         let actual_hold_ms = match game.jump(&w, g, hold)? {
             (PressOutcome::Sent, measured_ms) => measured_ms,
             (PressOutcome::WindowChanged, _) => {
@@ -1573,7 +1586,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 continue;
             }
         };
-        if let Some(score) = previous_confirm.take().and_then(|frame| frame.score) {
+        let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
+        if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);
         }
         let jitter_ms = actual_hold_ms - hold;
@@ -1598,7 +1612,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 || game.mode != CaptureMode::Screen
                 || game.ctl.guard(g, true).is_err()
                 || !w.is_foreground()
-                || time_is_up(game.ctl.clock())
+                || remaining_runtime(game.ctl.clock()).is_zero()
                 || w.overlap(w.client_rect).is_none()
             {
                 break;
@@ -1665,23 +1679,22 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             None
         };
-        // R7 (G2): Conditional bonus-block dwell (2.8 s max, 150 ms polls, 0 ms extra on normal blocks).
-        let pre_score = records.score_floor();
+        let score_floor = records.score_floor();
+        let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
         let expected_bonus = before_bonus.map(|b| b.points());
-        let next_center = records
-            .streak
-            .saturating_add(1)
-            .saturating_mul(2)
-            .min(cfg.i("score_bonus_cap") as i32);
+        let center_cap = cfg.i("score_bonus_cap") as i32;
+        let dwell_started = expected_bonus
+            .filter(|_| landed.result == "landed")
+            .map(|points| (points, Instant::now()));
         let mut dwell_reread = Frame::default();
         let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
             expected_bonus,
-            next_center,
+            center_cap,
             &mut landed.result,
             &mut landed.settled,
             &mut landed.score,
             pre_score,
-            Duration::from_millis(2800),
+            ms(2800.).min(remaining_runtime(game.ctl.clock())),
             ms(150.),
             |step| {
                 if game.ctl.guard(g, true).is_err() {
@@ -1691,7 +1704,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 if game.ctl.guard(g, true).is_err() {
                     return DwellPoll::Stop;
                 }
-                match game.reread_landing(&w, &mut dwell_reread, pre_score) {
+                match game.reread_landing(&w, &mut dwell_reread, pre_score.or(score_floor)) {
                     Some(LandingReadout::Dead) => {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }
@@ -1701,6 +1714,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
             },
         );
+        let bonus_wait = dwell_started.map(|(points, start)| (points, start.elapsed().as_millis()));
         let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
             if let Some(old) = landed.frame.replace(dead_frame) {
                 game.recycle_frame(old);
@@ -1791,11 +1805,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
             }
         }
-        let (outcome, applied_bonus) = records.judge_with_dwell(
+        let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,
+            takeoff_score,
             intermediate_base_score,
-            cfg.i("score_bonus_cap") as i32,
+            center_cap,
             expected_bonus,
         );
         let unresolved = outcome.result == "unknown" && game.ctl.guard(g, true).is_ok();
@@ -1837,6 +1852,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         last_error = err.map(|e| e.0);
         let time = game.ctl.status(game.round_start, "playing");
+        let detail = landed
+            .error
+            .as_deref()
+            .unwrap_or(if dist.is_none() { "盲跳" } else { "" });
+        let bonus_detail = bonus_wait.map(|(points, waited)| {
+            let space = if detail.is_empty() { "" } else { " " };
+            format!("{detail}{space}特殊方块预期+{points} 等待{waited}ms")
+        });
         records.emit_extended(
             outcome,
             k_before,
@@ -1858,10 +1881,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             cfg.f("center_hit_tolerance_px"),
             t,
             dot_error,
-            landed
-                .error
-                .as_deref()
-                .unwrap_or(if dist.is_none() { "盲跳" } else { "" }),
+            bonus_detail.as_deref().unwrap_or(detail),
             Some(actual_hold_ms),
             Some(jitter_ms),
             closed_loop.as_ref().map(|c| c.along_err),
@@ -1896,7 +1916,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if game.ctl.state().stopped {
             break End::Stopped;
         }
-        if time_is_up(game.ctl.clock()) && !game.ctl.state().pause {
+        if remaining_runtime(game.ctl.clock()).is_zero() && !game.ctl.state().pause {
             break End::Finished("达到最长运行时间");
         }
         if let Some(reason) = hidden {
@@ -2590,7 +2610,7 @@ mod tests {
         let mut polls = 0usize;
         let (mid, dead_f) = run_bonus_dwell(
             None,
-            2,
+            32,
             &mut res,
             &mut settled,
             &mut score,
@@ -2610,7 +2630,7 @@ mod tests {
         let mut bonus_polls = 0usize;
         let (mid_b, dead_b) = run_bonus_dwell(
             Some(15),
-            2,
+            32,
             &mut res,
             &mut settled,
             &mut bonus_score,
@@ -2635,7 +2655,7 @@ mod tests {
         let mut dead_score = Some(22);
         let (_, dead_frame) = run_bonus_dwell(
             Some(30),
-            2,
+            32,
             &mut dead_res,
             &mut dead_settled,
             &mut dead_score,
@@ -2663,7 +2683,7 @@ mod tests {
         let mut wx_polls_i = 0usize;
         let (wx_mid_i, _) = run_bonus_dwell(
             Some(5),
-            6,
+            32,
             &mut wx_res,
             &mut wx_settled,
             &mut wx_score_i,
@@ -2686,7 +2706,7 @@ mod tests {
         let mut wx_polls_ii = 0usize;
         let (wx_mid_ii, _) = run_bonus_dwell(
             Some(5),
-            6,
+            32,
             &mut wx_res,
             &mut wx_settled,
             &mut wx_score_ii,
@@ -2704,12 +2724,12 @@ mod tests {
         );
         assert_eq!((wx_mid_ii, wx_score_ii, wx_polls_ii), (Some(106), Some(111), 2));
 
-        // A late read of the takeoff score must not erase the base award during a bonus timeout.
+        // A stale HUD read must not erase the +6 total; it can also be +1 with the +5 already paid.
         let mut wx_score_iii = Some(106);
         let mut wx_polls_iii = 0usize;
         let (wx_mid_iii, _) = run_bonus_dwell(
             Some(5),
-            6,
+            32,
             &mut wx_res,
             &mut wx_settled,
             &mut wx_score_iii,
@@ -2722,6 +2742,121 @@ mod tests {
             },
         );
         assert_eq!((wx_mid_iii, wx_score_iii, wx_polls_iii), (Some(106), Some(106), 3));
+    }
+
+    #[test]
+    fn bonus_dwell_waits_for_a_distinct_reward_after_a_combo_resync() {
+        // +12 can be a base award even when the last observed streak was lost.
+        // Relative to a 100-point takeoff, +12 followed by +10 settles at 122.
+        let mut reading = Some(112);
+        let mut polls = [Some(9000), None, Some(112), Some(122)].into_iter();
+        let (base, _) = run_bonus_dwell(
+            Some(10),
+            32,
+            &mut "landed",
+            &mut true,
+            &mut reading,
+            Some(100),
+            ms(2800.),
+            ms(150.),
+            |_| DwellPoll::Score(polls.next().unwrap()),
+        );
+        assert_eq!((base, reading, polls.len()), (Some(112), Some(122), 0));
+    }
+
+    #[test]
+    fn bonus_dwell_distinguishes_a_paid_total_from_a_base_award() {
+        // At a 32-point combo cap, +42 includes the cube reward even if both updates
+        // appeared in the first captured frame. +12 could still be the base alone.
+        let mut paid = Some(5242);
+        let (mid, _) = run_bonus_dwell(
+            Some(10),
+            32,
+            &mut "landed",
+            &mut true,
+            &mut paid,
+            Some(5200),
+            ms(2800.),
+            ms(150.),
+            |_| panic!("already paid"),
+        );
+        assert_eq!((mid, paid), (None, Some(5242)));
+
+        let mut ambiguous = Some(112);
+        let mut polls = 0;
+        let (mid, _) = run_bonus_dwell(
+            Some(10),
+            32,
+            &mut "landed",
+            &mut true,
+            &mut ambiguous,
+            Some(100),
+            ms(2800.),
+            ms(150.),
+            |_| {
+                polls += 1;
+                DwellPoll::Stop
+            },
+        );
+        assert_eq!((mid, ambiguous, polls), (Some(112), Some(112), 1));
+    }
+
+    #[test]
+    fn a_corrected_base_reading_can_still_confirm_the_reward() {
+        for first in [101, 114] {
+            let mut observed = Some(first);
+            let mut samples = [102, 112].into_iter();
+            let (mid, _) = run_bonus_dwell(
+                Some(10),
+                32,
+                &mut "landed",
+                &mut true,
+                &mut observed,
+                Some(100),
+                ms(2800.),
+                ms(150.),
+                |_| DwellPoll::Score(samples.next()),
+            );
+            assert_eq!((mid, observed), (Some(102), Some(112)));
+        }
+
+        let mut observed = Some(102);
+        let mut samples = [Some(9000), None, Some(112), Some(112)].into_iter();
+        let (mid, _) = run_bonus_dwell(
+            Some(10),
+            32,
+            &mut "landed",
+            &mut true,
+            &mut observed,
+            None,
+            ms(2800.),
+            ms(150.),
+            |_| samples.next().map_or(DwellPoll::Stop, DwellPoll::Score),
+        );
+        assert_eq!((mid, observed), (None, Some(112)));
+    }
+
+    #[test]
+    fn bonus_dwell_includes_slow_frame_reads_in_the_wait_budget() {
+        let mut polls = 0;
+        let mut score = Some(1840);
+        run_bonus_dwell(
+            Some(10),
+            32,
+            &mut "landed",
+            &mut true,
+            &mut score,
+            Some(1808),
+            ms(20.),
+            ms(5.),
+            |_| {
+                polls += 1;
+                std::thread::sleep(ms(30.));
+                DwellPoll::Score(Some(1840))
+            },
+        );
+        assert_eq!(polls, 1);
+        assert_eq!(score, Some(1840));
     }
 
     #[test]

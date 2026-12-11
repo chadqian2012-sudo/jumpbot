@@ -37,6 +37,10 @@ pub(crate) fn same_game_score(previous: Option<i32>, reading: Option<i32>) -> Op
     reading.filter(|now| previous.is_none_or(|prev| *now >= prev))
 }
 
+pub(crate) fn is_base_award(points: i32, cap: i32) -> bool {
+    points == 1 || ((2..=cap).contains(&points) && (points % 2 == 0 || points == cap))
+}
+
 pub(crate) struct Records {
     pub path: PathBuf,
     pub run_uid: String,
@@ -126,6 +130,57 @@ impl Records {
     ) -> (Outcome, i32) {
         self.judge_with_dwell(result, score, None, cap, expected_bonus)
     }
+    /// Live takeoff is the HUD confirmed on two frames of the board being left.
+    /// An intermediate equal to the final score represents only one observed increase.
+    pub(crate) fn judge_live(
+        &mut self,
+        result: &'static str,
+        score: Option<i32>,
+        takeoff_score: Option<i32>,
+        intermediate_base_score: Option<i32>,
+        cap: i32,
+        expected_bonus: Option<i32>,
+    ) -> (Outcome, i32) {
+        let floor = self.score_floor();
+        let Some(start) = same_game_score(floor, takeoff_score) else {
+            return self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus);
+        };
+        self.confirm_takeoff(start);
+        if self.prev != Some(start) {
+            self.streak = 0;
+        }
+        if floor != Some(start) {
+            self.stalled = 0;
+        }
+        self.prev = Some(start);
+        self.last_known_score = Some(start);
+        self.update_bests(start);
+
+        if let (Some(now), Some(reward)) = (score, expected_bonus) {
+            let gain = now.saturating_sub(start);
+            let paid_base = gain.saturating_sub(reward);
+            if result == "landed"
+                && intermediate_base_score == Some(now)
+                && reward > 0
+                && is_base_award(gain, cap)
+                && is_base_award(paid_base, cap)
+            {
+                // Only a later total of now + reward proves the base-only interpretation.
+                let next = self.streak.saturating_add(1);
+                let streak_if_paid = if next.saturating_mul(2).min(cap) == gain {
+                    next
+                } else {
+                    gain / 2 + gain % 2
+                };
+                self.delayed_bonus = now.checked_add(reward).map(|total| (total, streak_if_paid));
+                self.record_landing_score(now, true);
+                let hit = (paid_base > 1).then_some(true);
+                return (Outcome { result, score, hit }, 0);
+            }
+        }
+        self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus)
+    }
+
     pub(crate) fn judge_with_dwell(
         &mut self,
         result: &'static str,
@@ -143,7 +198,6 @@ impl Records {
         if let ("landed", Some(now)) = (result, score) {
             let advanced = floor != Some(now);
             if advanced {
-                self.stalled = 0;
                 if let Some(prev) = self.prev {
                     let delta = now - prev;
                     let next_center = self.streak.saturating_add(1).saturating_mul(2).min(cap);
@@ -249,12 +303,8 @@ impl Records {
                 } else {
                     self.streak = 0;
                 }
-            } else {
-                self.stalled += 1;
             }
-            self.prev = advanced.then_some(now);
-            self.last_known_score = Some(now);
-            self.update_bests(now);
+            self.record_landing_score(now, advanced);
         } else if result == "dead" {
             self.resync(None);
         } else {
@@ -262,6 +312,13 @@ impl Records {
         }
         (Outcome { result, score, hit }, applied_bonus)
     }
+    fn record_landing_score(&mut self, now: i32, advanced: bool) {
+        self.stalled = if advanced { 0 } else { self.stalled + 1 };
+        self.prev = advanced.then_some(now);
+        self.last_known_score = Some(now);
+        self.update_bests(now);
+    }
+
     pub fn fields(&self) -> Value {
         let mut data = self.all.fields();
         let mut recent = Counts::default();
@@ -691,6 +748,71 @@ mod tests {
         r_miss.confirm_takeoff(106);
         assert_eq!(r_miss.prev, Some(101)); // Resume starts a new observation interval.
     }
+    #[test]
+    fn live_takeoff_owns_only_the_current_jump() {
+        for previous in [None, Some(95)] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(previous);
+            let (o, bonus) = r.judge_live("landed", Some(106), Some(100), Some(101), 32, Some(5));
+            assert_eq!((o.score, o.hit, bonus), (Some(106), Some(false), 5));
+            let (next, bonus) = r.judge_live("landed", Some(107), Some(106), None, 32, None);
+            assert_eq!((next.hit, bonus), (Some(false), 0));
+        }
+
+        let mut r = Records::new(PathBuf::new());
+        r.resync(Some(100));
+        // The wait returns no score for an isolated OCR spike. A backward takeoff
+        // must not lower the game floor; a subsequently confirmed landing can advance it.
+        let (o, bonus) = r.judge_live("landed", None, Some(99), None, 32, Some(10));
+        assert_eq!((o.score, o.hit, bonus, r.score_floor()), (None, None, 0, Some(100)));
+        let (o, bonus) = r.judge_live("landed", Some(112), None, None, 32, Some(10));
+        assert_eq!((o.score, o.hit, bonus), (Some(112), None, 0));
+        let (o, _) = r.judge_live("landed", Some(113), Some(112), None, 32, None);
+        assert_eq!((o.hit, r.fields()["best_life_score"].as_i64()), (Some(false), Some(113)));
+        // An already confirmed ordinary landing keeps the offline/blind-jump contract.
+        let (o, bonus) = r.judge_live("landed", Some(115), None, None, 32, None);
+        assert_eq!((o.score, o.hit, bonus), (Some(115), Some(true), 0));
+    }
+
+    #[test]
+    fn single_live_total_never_credits_an_unobserved_reward() {
+        for (reward, single, hit, start, prior_streak) in [
+            (10, 112, Some(true), 112, 0),
+            (10, 112, Some(true), 122, 6),
+            (5, 106, None, 106, 0),
+            (5, 106, None, 111, 3),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            let (o, bonus) =
+                r.judge_live("landed", Some(single), Some(100), Some(single), 32, Some(reward));
+            assert_eq!((o.score, o.hit, bonus), (Some(single), hit, 0));
+            r.confirm_takeoff(start);
+            assert_eq!((r.prev, r.streak), (Some(start), prior_streak));
+            let (next, bonus) = r.judge_live("landed", Some(start + 1), Some(start), None, 32, None);
+            assert_eq!((next.score, next.hit, bonus), (Some(start + 1), Some(false), 0));
+        }
+    }
+
+    #[test]
+    fn live_two_stage_and_unique_totals_credit_the_reward_once() {
+        for (mid, total, hit, streak) in [
+            (Some(102), 112, true, 1),
+            (Some(112), 122, true, 6),
+            (Some(101), 111, false, 0),
+            (None, 142, true, 16),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            let (o, bonus) = r.judge_live("landed", Some(total), Some(100), mid, 32, Some(10));
+            assert_eq!((o.hit, bonus, r.streak), (Some(hit), 10, streak));
+            assert!(r.delayed_bonus.is_none());
+        }
+        // Static replay with no intermediate evidence keeps its existing interpretation.
+        let mut r = Records::new(PathBuf::new());
+        r.resync(Some(100));
+        let (o, bonus) = r.judge_with_dwell("landed", Some(112), None, 32, Some(10));
+        assert_eq!((o.hit, bonus), (Some(true), 10));
+    }
+
     #[test]
     fn bonus_timeout_falls_back_to_next_center() {
         // next_center <= expected_bonus (2 <= 5, 6 <= 15)

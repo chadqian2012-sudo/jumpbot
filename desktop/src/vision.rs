@@ -4487,6 +4487,27 @@ mod tests {
     }
 
     #[test]
+    fn neighboring_pink_block_does_not_give_a_yellow_target_a_bonus() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/skin-gold-cardboard-bonus.png");
+        let mut frame = Frame::read(&path).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        let yellow = vision.detect(&frame).unwrap().target.unwrap();
+        assert!(yellow.dot.is_some());
+
+        // The cardboard under the pawn shares the yellow target's component bounds.
+        // Recolour only the cardboard, leaving the selected face and its marker intact.
+        for row in frame.bgr.chunks_exact_mut(frame.width * 3).take(696).skip(640) {
+            row[128 * 3..268 * 3].as_chunks_mut::<3>().0.fill([185, 145, 235]);
+        }
+        vision.reset_prior();
+        let target = vision.detect(&frame).unwrap().target.unwrap();
+        assert_eq!((target.x, target.y, target.dot), (yellow.x, yellow.y, yellow.dot));
+        assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
+        assert_eq!(vision.last_target_bonus(), None);
+    }
+
+    #[test]
     fn g1_vision_integrates_special_blocks_recovery_and_bonus() {
         let cfg = Config::default();
         let mut vision = Vision::new(&cfg, "cpu").unwrap();
