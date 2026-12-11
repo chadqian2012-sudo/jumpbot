@@ -1,0 +1,47 @@
+{
+  "silver_pillar": {
+    "ring_width_to_height": { "start": 1.15, "end": 2.80 },
+    "inner_diameter_fraction": { "start": 0.40, "end": 0.80 },
+    "min_axis_ratio_agreement": 0.82,
+    "min_dark_groove_fraction": 0.45,
+    "min_groove_contrast": 12.0
+  },
+  "vinyl_record": {
+    "label_width_to_height": { "start": 0.85, "end": 3.20 },
+    "disc_width_to_height": { "start": 1.20, "end": 2.55 },
+    "min_disc_to_label_width": 1.75,
+    "max_label_offset_x_fraction": 0.18,
+    "max_label_offset_y_fraction": 0.22
+  },
+  "rubiks_cube": {
+    "bonus_points": 10,
+    "min_top_tiles": 7,
+    "min_side_columns": 2
+  },
+  "convenience_store": {
+    "bonus_points": 15,
+    "min_stripe_thickness_at_reference": 2.0,
+    "stripe_band_width_to_height": { "start": 0.70, "end": 4.50 }
+  },
+  "medicine_bottle": {
+    "min_body_height_to_width": 1.2,
+    "cap_width_to_height": { "start": 1.10, "end": 3.50 },
+    "min_cap_to_body_width": 0.40,
+    "max_cap_to_body_width": 1.15,
+    "min_blue_label_fraction": 0.30
+  },
+  "music_box": {
+    "bonus_points": 30,
+    "min_pink_fraction": 0.12,
+    "min_gold_fraction": 0.025,
+    "min_pink_gold_cream_fraction": 0.22
+  },
+  "wechat_pay": {
+    "bonus_points": 5,
+    "green_hue": { "start": 45, "end": 78 },
+    "logo_width_to_height": { "start": 0.65, "end": 1.90 },
+    "min_inner_brightness": 200,
+    "min_green_area_at_reference": 36.0,
+    "min_white_area_at_reference": 6.0
+  }
+}

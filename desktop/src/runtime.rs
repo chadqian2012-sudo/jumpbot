@@ -115,6 +115,8 @@ pub fn run() -> Result<()> {
                 row["image"] = json!(path);
                 row["backend"] = json!(vision.backend());
                 row["score"] = json!(screen.score(f, &cfg));
+                row["special_kind"] = json!(vision.last_target_diag().and_then(|diag| diag.special_kind));
+                row["bonus_points"] = json!(vision.last_target_bonus_points());
                 row["piece_mask_crc32"] = json!(crc32fast::hash(&d.piece_mask));
                 row["block_mask_crc32"] = json!(crc32fast::hash(&d.block_mask));
                 row["detect_us"] = json!(times);
@@ -1426,7 +1428,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         let diag = vision.last_target_diag().cloned();
         let (d_eff, _, cross_vec) = effective_jump_distance((p0.x, p0.y), (t0.x, t0.y), slope);
         let phys_hold = calibrator.predict(dir, d_eff).clamp(min_ms, max_ms);
-        let detected_bonus = vision.last_target_bonus().map(|b| b.points());
+        let detected_bonus = vision.last_target_bonus_points();
         let feat_pred = build_features(&ResidualFeatureInput {
             d_eff,
             dir_right: dir == JumpDir::Right,

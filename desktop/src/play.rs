@@ -1375,7 +1375,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let pair = d.aim().zip(d.target.as_ref());
         let mut last_ripple_score = 0.0;
         let mut jump_meta: Option<(JumpDir, [f64; crate::residual_mlp::IN_DIM])> = None;
-        let mut before_bonus = None;
+        let mut expected_bonus = None;
         let mut before_diag = None;
         let (dist, axis, hold, bias) = if let Some((aim, t)) = pair {
             let piece = d.piece.as_ref().unwrap();
@@ -1495,7 +1495,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 cfg.f("press_duration_min_ms"),
                 cfg.f("press_duration_max_ms"),
             );
-            before_bonus = game.vision.last_target_bonus();
+            expected_bonus = game.vision.last_target_bonus_points();
             before_diag = game.vision.last_target_diag().cloned();
             let scale_x = (f.width as f64 / 553.0).max(1e-6);
             let scale_y = (f.height as f64 / 1050.0).max(1e-6);
@@ -1681,7 +1681,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         let score_floor = records.score_floor();
         let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
-        let expected_bonus = before_bonus.map(|b| b.points());
         let center_cap = cfg.i("score_bonus_cap") as i32;
         let dwell_started = expected_bonus
             .filter(|_| landed.result == "landed")
@@ -1924,7 +1923,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 return Err(reason);
             }
         }
-        let effective_stalled = if before_bonus.is_some() {
+        let effective_stalled = if expected_bonus.is_some() {
             0
         } else {
             records.stalled
