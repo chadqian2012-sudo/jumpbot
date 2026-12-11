@@ -63,7 +63,6 @@ pub struct TargetDiagnostics {
     pub contour_pts: Vec<(f64, f64)>,
     pub shadow_stripped: bool,
     pub special_kind: Option<crate::special_blocks::SpecialKind>,
-    pub bonus: Option<crate::special_blocks::BonusBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2849,7 +2848,6 @@ pub struct Vision {
     templates: Vec<crate::template::PieceTemplate>,
     prior: Option<Piece>,
     streak: i32,
-    last_target_bonus: Option<crate::special_blocks::BonusBlock>,
     last_target_diag: Option<TargetDiagnostics>,
     region_scratch: RegionScratch,
     face_mask: Vec<u8>,
@@ -2881,7 +2879,6 @@ impl Vision {
             templates: piece_templates()?,
             prior: None,
             streak: 0,
-            last_target_bonus: None,
             last_target_diag: None,
             region_scratch: RegionScratch::default(),
             face_mask: Vec::new(),
@@ -2906,9 +2903,8 @@ impl Vision {
         self.streak = streak;
     }
 
-    #[allow(dead_code)]
-    pub fn last_target_bonus(&self) -> Option<crate::special_blocks::BonusBlock> {
-        self.last_target_bonus
+    pub fn last_target_bonus_points(&self) -> Option<i32> {
+        self.last_target_diag.as_ref()?.special_kind?.bonus_points()
     }
 
     #[allow(dead_code)]
@@ -2976,7 +2972,6 @@ impl Vision {
         out: &mut Detection,
     ) -> Result<(), String> {
         check_frame(frame)?;
-        self.last_target_bonus = None;
         self.last_target_diag = None;
         // Direct callers also supply native-size frames that never enter the resizer.
         if !outline_cleaned {
@@ -3027,7 +3022,6 @@ impl Vision {
         frame: &Frame,
         d: &mut Detection,
     ) -> Result<(), String> {
-        self.last_target_bonus = None;
         self.last_target_diag = None;
         if let Some(p) = &d.piece {
             let row_bg = if self.masks.background_row_bgr().len() == frame.height * 3 {
@@ -3086,10 +3080,8 @@ impl Vision {
                             && x + w <= roi[0] + roi[2] && y + h <= roi[1] + roi[3])).then_some(hit)
                     }).min_by(|a, b| b.confidence.total_cmp(&a.confidence));
                     if let Some(spec) = special {
-                        self.last_target_bonus = spec.bonus;
-                        diag.special_kind = Some(spec.kind);
-                        diag.bonus = spec.bonus;
-                        diag.top_face_model = "special";
+                        diag.special_kind = spec.kind;
+                        diag.top_face_model = if spec.kind.is_some() { "special" } else { "center-dot" };
                         diag.contour_pts = spec.contour;
                         d.target = Some(spec.block);
                     } else {
@@ -3124,10 +3116,8 @@ impl Vision {
                             let [sx, sy, sw, sh] = spec.block.bbox;
                             let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
                             if overlaps {
-                                self.last_target_bonus = spec.bonus;
-                                diag.special_kind = Some(spec.kind);
-                                diag.bonus = spec.bonus;
-                                diag.top_face_model = "special";
+                                diag.special_kind = spec.kind;
+                                diag.top_face_model = if spec.kind.is_some() { "special" } else { "center-dot" };
                                 diag.contour_pts = spec.contour;
                                 chosen = spec.block;
                                 recovered = true;
@@ -3142,9 +3132,7 @@ impl Vision {
                             &chosen,
                             &self.cfg,
                         ) {
-                            self.last_target_bonus = refined.bonus;
                             diag.special_kind = Some(refined.kind);
-                            diag.bonus = refined.bonus;
                             if chosen.dot.is_none()
                                 && (refined.kind != crate::special_blocks::SpecialKind::MedicineBottle
                                     || chosen.top_width
@@ -4416,10 +4404,7 @@ mod tests {
             assert!(!with_store.ambiguous_target);
             let store = with_store.target.unwrap();
             assert!(points_close((store.x, store.y), (370.0, 504.0), 2.0));
-            assert_eq!(
-                vision.last_target_bonus(),
-                Some(crate::special_blocks::BonusBlock::ConvenienceStore)
-            );
+            assert_eq!(vision.last_target_bonus_points(), Some(15));
         }
 
         // A one-level antialiased lip crosses the same mask threshold on a real platform.
@@ -4504,7 +4489,36 @@ mod tests {
         let target = vision.detect(&frame).unwrap().target.unwrap();
         assert_eq!((target.x, target.y, target.dot), (yellow.x, yellow.y, yellow.dot));
         assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
-        assert_eq!(vision.last_target_bonus(), None);
+        assert_eq!(vision.last_target_bonus_points(), None);
+    }
+
+    #[test]
+    fn historical_special_blocks_verify_the_next_platform() {
+        use crate::special_blocks::SpecialKind::*;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        for (file, kind, bonus, center) in [
+            ("special-blocks/payment-target.png", Some(WeChatPay), Some(5), (383.0, 511.0)),
+            ("special-blocks/payment-under-piece.png", None, None, (366.0, 521.0)),
+            ("special-blocks/record-target.png", Some(VinylRecord), None, (147.5, 490.1)),
+            ("special-blocks/record-under-piece.png", None, None, (368.4, 519.4)),
+            ("special-blocks/orange-eye-block.png", None, None, (404.0, 502.0)),
+            ("special-blocks/turntable-with-arm.png", None, None, (402.6, 499.5)),
+            ("special-blocks/marked-pedestal.png", None, None, (383.5, 510.6)),
+            ("bottle-shadow/holdout.png", Some(MedicineBottle), None, (393.0, 504.9)),
+            ("skin-gold-narrow-pylon.png", Some(SilverPillar), None, (415.3, 492.4)),
+        ] {
+            let frame = Frame::read(&fixtures.join(file)).unwrap();
+            vision.reset_prior();
+            let result = vision.detect(&frame).unwrap();
+            let target = result.target.unwrap_or_else(|| panic!("no landing on {file}"));
+            assert_eq!(vision.last_target_diag().unwrap().special_kind, kind, "{file}");
+            assert_eq!(vision.last_target_bonus_points(), bonus, "{file}");
+            assert!((target.x - center.0).hypot(target.y - center.1) < 4.0, "{file}: {target:?}");
+            if file.ends_with("marked-pedestal.png") {
+                assert!(target.dot.is_some(), "ordinary recovery requires a visible marker");
+            }
+        }
     }
 
     #[test]
@@ -4513,7 +4527,7 @@ mod tests {
         let mut vision = Vision::new(&cfg, "cpu").unwrap();
         let (w, h) = (553usize, 1050usize);
 
-        // WeChatPay (+5) block detected via Vision::detect -> sets last_target_bonus = Some(WeChatPay).
+        // WeChatPay (+5) block detected via Vision::detect -> confirms the five-point reward.
         let mut wx = make_synthetic_frame(w, h, [215, 210, 205]);
         draw_pawn_for_test(&mut wx, 160, 640);
         // White platform + WeChat green logo + white inner mark.
@@ -4528,10 +4542,7 @@ mod tests {
 
         let det = vision.detect(&wx).unwrap();
         assert!(det.target.is_some());
-        assert_eq!(
-            vision.last_target_bonus(),
-            Some(crate::special_blocks::BonusBlock::WeChatPay)
-        );
+        assert_eq!(vision.last_target_bonus_points(), Some(5));
         assert_eq!(
             vision.last_target_diag().and_then(|d| d.special_kind),
             Some(crate::special_blocks::SpecialKind::WeChatPay)

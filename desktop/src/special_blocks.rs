@@ -1,49 +1,10 @@
 use crate::vision::{axis_components, Block, Piece};
 use crate::{Config, Frame};
-use serde::Serialize;
+mod catalog;
+use catalog::CATALOG;
+pub use catalog::SpecialKind;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum BonusBlock {
-    MusicBox,
-    ConvenienceStore,
-    RubiksCube,
-    WeChatPay,
-}
-
-impl BonusBlock {
-    #[allow(dead_code)]
-    pub fn points(self) -> i32 {
-        match self {
-            Self::MusicBox => 30,
-            Self::ConvenienceStore => 15,
-            Self::RubiksCube => 10,
-            Self::WeChatPay => 5,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum SpecialKind {
-    SilverPillar,
-    VinylRecord,
-    RubiksCube,
-    ConvenienceStore,
-    MedicineBottle,
-    MusicBox,
-    WeChatPay,
-}
-
-impl SpecialKind {
-    pub fn bonus(self) -> Option<BonusBlock> {
-        match self {
-            Self::MusicBox => Some(BonusBlock::MusicBox),
-            Self::ConvenienceStore => Some(BonusBlock::ConvenienceStore),
-            Self::RubiksCube => Some(BonusBlock::RubiksCube),
-            Self::WeChatPay => Some(BonusBlock::WeChatPay),
-            Self::SilverPillar | Self::VinylRecord | Self::MedicineBottle => None,
-        }
-    }
-}
+type Surface = (f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentStats {
@@ -73,8 +34,7 @@ pub struct CclResult {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SpecialDetection {
-    pub kind: SpecialKind,
-    pub bonus: Option<BonusBlock>,
+    pub kind: Option<SpecialKind>,
     pub block: Block,
     pub confidence: f64,
     pub contour: Vec<(f64, f64)>,
@@ -84,7 +44,6 @@ pub struct SpecialDetection {
 #[allow(dead_code)]
 pub struct SpecialRefinement {
     pub kind: SpecialKind,
-    pub bonus: Option<BonusBlock>,
     pub x: f64,
     pub y: f64,
     pub top_y: f64,
@@ -457,7 +416,7 @@ fn detect_silver_pillar(
     roi: [usize; 4],
     face_x: Option<f64>,
     cfg: &Config,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<Surface> {
     let [rx0, ry0, rw, rh] = roi;
     let (sx, sy, _) = scale_factors(frame, cfg);
     let s_area = sx * sy;
@@ -526,7 +485,8 @@ fn silver_ring_pair(
     min_area: usize,
     mask: &[u8],
     highlights_only: bool,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<Surface> {
+    let profile = &CATALOG.silver_pillar;
     let [rx0, ry0, rw, rh] = roi;
     let ccl = two_pass_ccl(mask, rw, rh);
     let min_bw = (10.0 * sx).round().max(5.0) as usize;
@@ -538,7 +498,7 @@ fn silver_ring_pair(
         .filter(|st| {
             let [_, _, bw, bh] = st.bbox;
             let aspect = bw as f64 / bh.max(1) as f64;
-            st.area >= min_area && bw >= min_bw && bh >= min_bh && (1.15..=2.80).contains(&aspect)
+            st.area >= min_area && bw >= min_bw && bh >= min_bh && profile.ring_width_to_height.contains(&aspect)
         })
         .collect();
 
@@ -546,7 +506,7 @@ fn silver_ring_pair(
         return None;
     }
 
-    let mut best: Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> = None;
+    let mut best: Option<Surface> = None;
     let tol_x = (4.0 * sx).max(2.5);
     let tol_y = (4.0 * sy).max(2.5);
     let pad = 3usize;
@@ -567,7 +527,14 @@ fn silver_ring_pair(
                 continue;
             }
             let [ix, iy, ibw, ibh] = inner.bbox;
-            if (obw as f64) < (ibw as f64) * 1.25 || (obh as f64) < (ibh as f64) * 1.20 {
+            // Coplanar circular rings shrink equally on both screen axes.
+            // A disc surrounded by a square deck fails this comparison.
+            let rx = ibw as f64 / obw as f64;
+            let ry = ibh as f64 / obh as f64;
+            if !profile.inner_diameter_fraction.contains(&rx)
+                || !profile.inner_diameter_fraction.contains(&ry)
+                || rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry)
+            {
                 continue;
             }
             if ix + pad < ox
@@ -650,7 +617,7 @@ fn silver_ring_pair(
             }
             let groove_mean_v = groove_v_min_sum / groove_rays_with_gap as f64;
             let groove_frac = groove_dark_rays as f64 / groove_rays_with_gap as f64;
-            if groove_frac < 0.45 || outer_mean_v - groove_mean_v < 12.0 {
+            if groove_frac < profile.min_dark_groove_fraction || outer_mean_v - groove_mean_v < profile.min_groove_contrast {
                 continue;
             }
 
@@ -698,9 +665,11 @@ fn silver_ring_pair(
 fn detect_vinyl_record(
     frame: &Frame,
     bg: &[u8],
+    piece: &Piece,
     chosen: &Block,
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
+    let profile = &CATALOG.vinyl_record;
     let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
     if bw_i < 16 || bh_i < 10 {
         return None;
@@ -760,11 +729,12 @@ fn detect_vinyl_record(
         .filter(|st| {
             let [_, _, rbw, rbh] = st.bbox;
             let aspect = rbw as f64 / rbh.max(1) as f64;
-            let (rcx_l, _) = st.centroid();
+            let (rcx_l, rcy_l) = st.centroid();
             let rcx = x0 as f64 + rcx_l;
             st.area >= min_red_area
-                && (0.85..=3.20).contains(&aspect)
+                && profile.label_width_to_height.contains(&aspect)
                 && (rcx - chosen.x).abs() <= 0.35 * bw_i as f64
+                && valid_target_geometry(frame, piece, rcx, y0 as f64 + rcy_l, cfg)
         })
         .max_by_key(|st| st.area)?;
 
@@ -778,12 +748,12 @@ fn detect_vinyl_record(
             let [dx, dy, dbw, dbh] = st.bbox;
             let aspect = dbw as f64 / dbh.max(1) as f64;
             st.area >= min_disc_area
-                && (1.20..=2.55).contains(&aspect)
-                && dbw as f64 >= rlbw as f64 * 1.75
+                && profile.disc_width_to_height.contains(&aspect)
+                && dbw as f64 >= rlbw as f64 * profile.min_disc_to_label_width
                 && (dx as f64 + dbw as f64 * 0.5 - (rlx as f64 + rlbw as f64 * 0.5)).abs()
-                    <= 0.18 * dbw as f64
+                    <= profile.max_label_offset_x_fraction * dbw as f64
                 && (dy as f64 + dbh as f64 * 0.5 - (rly as f64 + rlbh as f64 * 0.5)).abs()
-                    <= 0.22 * dbh as f64
+                    <= profile.max_label_offset_y_fraction * dbh as f64
                 && dx <= rlx + pad
                 && dy <= rly + pad
                 && dx + dbw + pad >= rlx + rlbw
@@ -819,7 +789,6 @@ fn detect_vinyl_record(
 
     Some(SpecialRefinement {
         kind: SpecialKind::VinylRecord,
-        bonus: None,
         x: cx,
         y: cy,
         top_y,
@@ -841,7 +810,8 @@ fn detect_rubiks_cube(
     piece: &Piece,
     chosen: Option<&Block>,
     cfg: &Config,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<Surface> {
+    let profile = &CATALOG.rubiks_cube;
     let [rx, ry, rw, search_height] = roi;
     let (sx, _, _) = scale_factors(frame, cfg);
     let slope = cfg.f("axis_slope");
@@ -948,7 +918,7 @@ fn detect_rubiks_cube(
                     )
                 })
                 .count();
-            if top < 7 {
+            if top < profile.min_top_tiles {
                 continue;
             }
             // A projected vertical sticker pitch is about 1.5 times the
@@ -963,7 +933,7 @@ fn detect_rubiks_cube(
                     supports(x, edge + 0.5 * pitch, true) && supports(x, edge + 1.5 * pitch, true)
                 })
                 .count();
-            if columns < 2 || top + columns <= best_support {
+            if columns < profile.min_side_columns || top + columns <= best_support {
                 continue;
             }
             best_support = top + columns;
@@ -1028,7 +998,8 @@ fn detect_convenience_store(
     roi: [usize; 4],
     chosen: Option<&Block>,
     cfg: &Config,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<Surface> {
+    let profile = &CATALOG.convenience_store;
     let [rx0, ry0, rw, rh] = roi;
     let (sx, sy, _) = scale_factors(frame, cfg);
     let s_area = sx * sy;
@@ -1073,9 +1044,11 @@ fn detect_convenience_store(
     let yel_ccl = two_pass_ccl(&yel_mask, rw, rh);
     let mut frags: Vec<StripeFrag> = Vec::new();
 
+    let min_stripe_width = profile.min_stripe_thickness_at_reference * sx;
     for (ccl, is_red) in [(&red_ccl, true), (&yel_ccl, false)] {
         for st in &ccl.stats {
-            if st.area >= min_frag_area {
+            // Antialiased edges on a single orange face can be red and yellow.
+            if st.area >= min_frag_area && st.area as f64 >= min_stripe_width * st.bbox[3] as f64 {
                 let (cx_l, cy_l) = st.centroid();
                 frags.push(StripeFrag {
                     bbox: [rx0 + st.bbox[0], ry0 + st.bbox[1], st.bbox[2], st.bbox[3]],
@@ -1184,7 +1157,7 @@ fn detect_convenience_store(
             && y_area >= min_color_area
             && span_w >= 28.0 * sx
             && span_w <= 260.0 * sx
-            && (0.70..=4.50).contains(&aspect)
+            && profile.stripe_band_width_to_height.contains(&aspect)
         {
             let total_area = r_area + y_area;
             if best_cluster.as_ref().is_none_or(|b| total_area > b.1) {
@@ -1217,9 +1190,10 @@ fn enhance_bottle_cap_in_bbox(
     bbox: [i32; 4],
     expected_cx: f64,
     cfg: &Config,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<Surface> {
+    let profile = &CATALOG.medicine_bottle;
     let [bx, by, bw, bh] = bbox;
-    if bw < 14 || bh <= 0 || (bh as f64) <= 1.2 * (bw as f64) {
+    if bw < 14 || bh <= 0 || (bh as f64) <= profile.min_body_height_to_width * (bw as f64) {
         return None;
     }
     let (sx, sy, _) = scale_factors(frame, cfg);
@@ -1291,9 +1265,9 @@ fn enhance_bottle_cap_in_bbox(
             let cap_bot = (y0 + cy_l + cbh) as i32;
             st.area >= min_area
                 && cap_bot >= by - 4
-                && (cbw as f64) >= 0.40 * (bw as f64)
-                && (cbw as f64) <= 1.15 * (bw as f64) + 4.0
-                && (1.10..=3.50).contains(&aspect)
+                && (cbw as f64) >= profile.min_cap_to_body_width * (bw as f64)
+                && (cbw as f64) <= profile.max_cap_to_body_width * (bw as f64) + 4.0
+                && profile.cap_width_to_height.contains(&aspect)
                 && (ccx - expected_cx).abs() <= 0.28 * (bw as f64)
                 // A hollow score digit can supply a bright rim around a dark center.
                 && (!in_score || is_cap_material(bgr_at(
@@ -1324,13 +1298,38 @@ fn enhance_bottle_cap_in_bbox(
     Some((cx, cy, top_y, top_width, cap_bbox, 0.86, contour))
 }
 
-fn recover_medicine_bottle(
+// A bright cap also occurs on ordinary columns. Measure the blue label below
+// it relative to cap width, excluding the colour of the backdrop on each row.
+fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64) -> bool {
+    let mut blue = 0;
+    for row in 0..5 {
+        let y = (cy + (0.90 + 0.10 * row as f64) * width).round() as i32;
+        if !(0..frame.height as i32).contains(&y) {
+            continue;
+        }
+        let bg_y = row_bg_at(frame, bg, y as usize);
+        for col in -2..=2 {
+            let x = (cx + 0.14 * col as f64 * width).round() as i32;
+            if !(0..frame.width as i32).contains(&x) {
+                continue;
+            }
+            let pixel = bgr_at(frame, x as usize, y as usize);
+            let [b, g, r] = pixel.map(i32::from);
+            if b - r >= 32 && g - r >= 15 && b - g >= 12 && bg_dist(pixel, bg_y) >= 16 {
+                blue += 1;
+            }
+        }
+    }
+    blue as f64 >= 25.0 * CATALOG.medicine_bottle.min_blue_label_fraction
+}
+
+fn recover_capped_target(
     frame: &Frame,
     bg: &[u8],
     block_mask: &[u8],
     roi: [usize; 4],
     cfg: &Config,
-) -> Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)> {
+) -> Option<(Surface, Option<(f64, f64, i32)>)> {
     let total = frame.width.checked_mul(frame.height)?;
     if block_mask.len() < total {
         return None;
@@ -1349,7 +1348,7 @@ fn recover_medicine_bottle(
     let mut best = None;
     for st in &ccl.stats {
         let [lx, ly, bw, bh] = st.bbox;
-        if bw < min_bw || bh < min_bh || (bh as f64) <= 1.2 * (bw as f64) {
+        if bw < min_bw || bh < min_bh {
             continue;
         }
         let bbox = [
@@ -1369,9 +1368,24 @@ fn recover_medicine_bottle(
                 (bbox[0] + bbox[2]).max(cx + cw) - left,
                 (bbox[1] + bbox[3]).max(cy + ch) - top,
             ];
-            let candidate = (hit.0, hit.1, hit.2, hit.3, full_bbox, hit.5, hit.6);
-            if best.as_ref().is_none_or(|b: &(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)| candidate.3 > b.3) {
-                best = Some(candidate);
+            let marker = if has_blue_bottle_label(frame, bg, hit.0, hit.1, hit.3) {
+                None
+            } else {
+                // An ordinary narrow pedestal may have a clear centre marker.
+                // Confirm it independently before using this cap-shaped fragment.
+                let radius = (hit.3 * 0.65).max(14.0 * sx);
+                let Ok(Some(dot)) = crate::vision::find_dot_near(frame, hit.0, hit.1, radius, cfg) else {
+                    continue;
+                };
+                if (dot.0 - hit.0).hypot(dot.1 - hit.1) > hit.3 * 0.28 {
+                    continue;
+                }
+                Some(dot)
+            };
+            let (x, y) = marker.map_or((hit.0, hit.1), |(x, y, _)| (x, y));
+            let candidate = (x, y, hit.2, hit.3, full_bbox, hit.5, hit.6);
+            if best.as_ref().is_none_or(|(b, _): &(Surface, _)| candidate.3 > b.3) {
+                best = Some((candidate, marker));
             }
         }
     }
@@ -1386,6 +1400,7 @@ fn detect_wechat_pay(
     chosen: &Block,
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
+    let profile = &CATALOG.wechat_pay;
     let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
     if bw_i < 16 || bh_i < 12 {
         return None;
@@ -1411,14 +1426,14 @@ fn detect_wechat_pay(
             let p = bgr_at(frame, x, y);
             let (h, s, _, _) = bgr_to_hsv(p);
             let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-            if (45..=78).contains(&h) && s >= 90 && g > r + 35 && g > b + 25 {
+            if profile.green_hue.contains(&h) && s >= 90 && g > r + 35 && g > b + 25 {
                 green_mask[ly * rw + lx] = 255;
                 green_cnt += 1;
             }
         }
     }
 
-    let min_green_area = (36.0 * s_area).round().max(16.0) as usize;
+    let min_green_area = (profile.min_green_area_at_reference * s_area).round().max(16.0) as usize;
     if green_cnt < min_green_area {
         return None;
     }
@@ -1426,11 +1441,23 @@ fn detect_wechat_pay(
     let ccl = two_pass_ccl(&green_mask, rw, rh);
     let min_gw = (10.0 * sx).round().max(6.0) as usize;
     let min_gh = (8.0 * sy).round().max(5.0) as usize;
-    let min_white = (6.0 * s_area).round().max(3.0) as usize;
+    let min_white = (profile.min_white_area_at_reference * s_area).round().max(3.0) as usize;
 
     for st in &ccl.stats {
         let [gx, gy, gw, gh] = st.bbox;
         if st.area < min_green_area || gw < min_gw || gh < min_gh {
+            continue;
+        }
+        // The whole sign must belong to the selected platform. It can be on
+        // the facade below the roof, where a top-face diamond would exclude it.
+        let hw = gw as f64 * 0.5;
+        let hh = gh as f64 * 0.5;
+        let dx = (x0 + gx) as f64 + hw - chosen.x;
+        let dy = (y0 + gy) as f64 + hh - chosen.y;
+        if !profile.logo_width_to_height.contains(&(gw as f64 / gh as f64))
+            || dx.abs() + hw > 0.5 * chosen.top_width
+            || dy.abs() + hh > 0.5 * chosen.top_width
+        {
             continue;
         }
         // Check for a white inner mark inside the green logo bounding box.
@@ -1449,7 +1476,7 @@ fn detect_wechat_pay(
                 } else if row_left_green {
                     let p = bgr_at(frame, x0 + lx, y0 + ly);
                     let (_, s, v, mn) = bgr_to_hsv(p);
-                    if v >= 215 && s <= 35 && (v - mn) <= 32 {
+                    if v >= profile.min_inner_brightness && s <= 35 && (v - mn) <= 32 {
                         row_white_pending += 1;
                     }
                 }
@@ -1458,7 +1485,6 @@ fn detect_wechat_pay(
         if white_in_logo >= min_white && white_in_logo <= (st.area * 2) / 3 {
             return Some(SpecialRefinement {
                 kind: SpecialKind::WeChatPay,
-                bonus: Some(BonusBlock::WeChatPay),
                 x: chosen.x,
                 y: chosen.y,
                 top_y: chosen.top_y,
@@ -1488,6 +1514,7 @@ fn detect_music_box(
         return None;
     }
 
+    let profile = &CATALOG.music_box;
     let slope = cfg.f("axis_slope");
     let signature = |face_only: bool| {
         let mut sampled = 0usize;
@@ -1534,7 +1561,9 @@ fn detect_music_box(
         let pink_frac = pink as f64 / denom;
         let gold_frac = gold as f64 / denom;
         let ornate_frac = (gold + cream) as f64 / denom;
-        (pink_frac >= 0.12 && gold_frac >= 0.025 && pink_frac + ornate_frac >= 0.22)
+        (pink_frac >= profile.min_pink_fraction
+            && gold_frac >= profile.min_gold_fraction
+            && pink_frac + ornate_frac >= profile.min_pink_gold_cream_fraction)
             .then_some((0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99))
     };
 
@@ -1543,7 +1572,6 @@ fn detect_music_box(
     signature(true)?;
     Some(SpecialRefinement {
         kind: SpecialKind::MusicBox,
-        bonus: Some(BonusBlock::MusicBox),
         x: chosen.x,
         y: chosen.y,
         top_y: chosen.top_y,
@@ -1617,15 +1645,13 @@ pub fn recover_special_target(
     let roi = clamp_roi(frame, search_roi)?;
 
     let mut best: Option<SpecialDetection> = None;
-    let mut consider = |kind: SpecialKind,
-                        cand: Option<(f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>)>| {
+    let mut consider = |kind: Option<SpecialKind>, cand: Option<Surface>, dot| {
         if let Some((cx, cy, top_y, top_width, bbox, conf, contour)) = cand {
             if !valid_target_geometry(frame, piece, cx, cy, cfg) {
                 return;
             }
             let det = SpecialDetection {
                 kind,
-                bonus: kind.bonus(),
                 block: Block {
                     x: cx,
                     y: cy,
@@ -1633,7 +1659,7 @@ pub fn recover_special_target(
                     area: (bbox[2].max(1) * bbox[3].max(1)),
                     top_y,
                     top_width,
-                    dot: None,
+                    dot,
                 },
                 confidence: conf,
                 contour,
@@ -1645,21 +1671,23 @@ pub fn recover_special_target(
     };
 
     consider(
-        SpecialKind::RubiksCube,
+        Some(SpecialKind::RubiksCube),
         detect_rubiks_cube(frame, bg, roi, piece, chosen, cfg),
+        None,
     );
     consider(
-        SpecialKind::ConvenienceStore,
+        Some(SpecialKind::ConvenienceStore),
         detect_convenience_store(frame, bg, roi, chosen, cfg),
+        None,
     );
     consider(
-        SpecialKind::SilverPillar,
+        Some(SpecialKind::SilverPillar),
         detect_silver_pillar(frame, bg, roi, None, cfg),
+        None,
     );
-    consider(
-        SpecialKind::MedicineBottle,
-        recover_medicine_bottle(frame, bg, block_mask, roi, cfg),
-    );
+    if let Some((cap, dot)) = recover_capped_target(frame, bg, block_mask, roi, cfg) {
+        consider(dot.is_none().then_some(SpecialKind::MedicineBottle), Some(cap), dot);
+    }
 
     best
 }
@@ -1699,7 +1727,6 @@ pub fn refine_and_classify_target(
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::RubiksCube,
-                bonus: Some(BonusBlock::RubiksCube),
                 x: cx,
                 y: cy,
                 top_y,
@@ -1715,7 +1742,6 @@ pub fn refine_and_classify_target(
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::ConvenienceStore,
-                bonus: Some(BonusBlock::ConvenienceStore),
                 x: cx,
                 y: cy,
                 top_y,
@@ -1732,7 +1758,7 @@ pub fn refine_and_classify_target(
     }
 
     // 5. VinylRecord: dark disc + saturated red label CCL + empirical dy_comp
-    if let Some(res) = detect_vinyl_record(frame, bg, chosen, cfg) {
+    if let Some(res) = detect_vinyl_record(frame, bg, piece, chosen, cfg) {
         return Some(res);
     }
 
@@ -1740,10 +1766,10 @@ pub fn refine_and_classify_target(
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
         if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
             detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
+                .filter(|hit| valid_target_geometry(frame, piece, hit.0, hit.1, cfg))
         {
             return Some(SpecialRefinement {
                 kind: SpecialKind::SilverPillar,
-                bonus: None,
                 x: cx,
                 y: cy,
                 top_y,
@@ -1757,10 +1783,10 @@ pub fn refine_and_classify_target(
     // 7. MedicineBottle: tall upright bottle top-ring enhancement in upper 0.35*bw band
     if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
         enhance_bottle_cap_in_bbox(frame, bg, chosen.bbox, chosen.x, cfg)
+            .filter(|hit| has_blue_bottle_label(frame, bg, hit.0, hit.1, hit.3))
     {
         return Some(SpecialRefinement {
             kind: SpecialKind::MedicineBottle,
-            bonus: None,
             x: cx,
             y: cy,
             top_y,
@@ -1841,14 +1867,13 @@ mod tests {
 
     #[test]
     fn bonus_block_points_mapping() {
-        assert_eq!(BonusBlock::MusicBox.points(), 30);
-        assert_eq!(BonusBlock::ConvenienceStore.points(), 15);
-        assert_eq!(BonusBlock::RubiksCube.points(), 10);
-        assert_eq!(BonusBlock::WeChatPay.points(), 5);
-        assert_eq!(SpecialKind::SilverPillar.bonus(), None);
-        assert_eq!(SpecialKind::VinylRecord.bonus(), None);
-        assert_eq!(SpecialKind::MedicineBottle.bonus(), None);
-        assert_eq!(SpecialKind::MusicBox.bonus(), Some(BonusBlock::MusicBox));
+        assert_eq!(SpecialKind::MusicBox.bonus_points(), Some(30));
+        assert_eq!(SpecialKind::ConvenienceStore.bonus_points(), Some(15));
+        assert_eq!(SpecialKind::RubiksCube.bonus_points(), Some(10));
+        assert_eq!(SpecialKind::WeChatPay.bonus_points(), Some(5));
+        assert_eq!(SpecialKind::SilverPillar.bonus_points(), None);
+        assert_eq!(SpecialKind::VinylRecord.bonus_points(), None);
+        assert_eq!(SpecialKind::MedicineBottle.bonus_points(), None);
     }
 
     #[test]
@@ -1911,8 +1936,8 @@ mod tests {
         for roi in [[0, 0, 0, 0], [347, 417, 4, 4], [560, 410, 30, 30]] {
             assert!(recover_special_target(&frame, &bg, &[], &piece, None, roi, &cfg).is_none());
         }
-        assert_eq!(det.kind, SpecialKind::SilverPillar);
-        assert_eq!(det.bonus, None);
+        assert_eq!(det.kind, Some(SpecialKind::SilverPillar));
+        assert_eq!(det.kind.and_then(SpecialKind::bonus_points), None);
         assert!((det.block.x - tx).abs() <= 2.5, "got x={}", det.block.x);
         assert!((det.block.y - ty).abs() <= 2.5, "got y={}", det.block.y);
     }
@@ -1938,7 +1963,7 @@ mod tests {
         let refined = refine_and_classify_target(&frame, &bg, &default_piece(), &chosen, &cfg)
             .expect("VinylRecord should be refined");
         assert_eq!(refined.kind, SpecialKind::VinylRecord);
-        assert_eq!(refined.bonus, None);
+        assert_eq!(refined.kind.bonus_points(), None);
         assert!((refined.x - tx).abs() <= 2.0);
         // Expected cy includes empirical dy_comp = -1.5 * scale_y (-1.5 px at h=1050).
         assert!((refined.y - (ty - 1.5)).abs() <= 2.0, "got y={}", refined.y);
@@ -2016,9 +2041,9 @@ mod tests {
 
         let det = recover_special_target(&frame, &bg, &[], &piece, None, [270, 360, 180, 150], &cfg)
             .expect("RubiksCube should be recovered");
-        assert_eq!(det.kind, SpecialKind::RubiksCube);
-        assert_eq!(det.bonus, Some(BonusBlock::RubiksCube));
-        assert_eq!(det.bonus.unwrap().points(), 10);
+        assert_eq!(det.kind, Some(SpecialKind::RubiksCube));
+        assert_eq!(det.kind.and_then(SpecialKind::bonus_points), Some(10));
+
         assert!((det.block.x - cx0).abs() <= 4.0, "got x={}", det.block.x);
         assert!((det.block.y - cy0).abs() <= 4.0, "got y={}", det.block.y);
     }
@@ -2041,10 +2066,10 @@ mod tests {
 
         let det = recover_special_target(&frame, &bg, &[], &piece, None, [280, 380, 150, 80], &cfg)
             .expect("ConvenienceStore should be recovered");
-        assert_eq!(det.kind, SpecialKind::ConvenienceStore);
+        assert_eq!(det.kind, Some(SpecialKind::ConvenienceStore));
         assert_eq!(det.block.bbox, [300, 400, 104, 28]);
-        assert_eq!(det.bonus, Some(BonusBlock::ConvenienceStore));
-        assert_eq!(det.bonus.unwrap().points(), 15);
+        assert_eq!(det.kind.and_then(SpecialKind::bonus_points), Some(15));
+
         assert!((det.block.x - 352.0).abs() <= 4.0, "got x={}", det.block.x);
         assert!((det.block.y - 414.0).abs() <= 4.0, "got y={}", det.block.y);
     }
@@ -2092,10 +2117,10 @@ mod tests {
             &cfg,
         )
         .expect("MedicineBottle should be recovered");
-        assert_eq!(det.kind, SpecialKind::MedicineBottle);
+        assert_eq!(det.kind, Some(SpecialKind::MedicineBottle));
         assert!(det.block.bbox[1] <= 379);
         assert_eq!(det.block.bbox[1] + det.block.bbox[3], 528);
-        assert_eq!(det.bonus, None);
+        assert_eq!(det.kind.and_then(SpecialKind::bonus_points), None);
         assert!((det.block.x - tx).abs() <= 3.0);
         assert!((det.block.y - ty).abs() <= 3.0);
     }
@@ -2120,11 +2145,10 @@ mod tests {
         let mb_ref = refine_and_classify_target(&mb_frame, &mb_bg, &default_piece(), &mb_block, &cfg)
             .expect("MusicBox should be classified");
         assert_eq!(mb_ref.kind, SpecialKind::MusicBox);
-        assert_eq!(mb_ref.bonus, Some(BonusBlock::MusicBox));
-        assert_eq!(mb_ref.bonus.unwrap().points(), 30);
+        assert_eq!(mb_ref.kind.bonus_points(), Some(30));
 
         // A tall pink body dilutes the horn in the whole-box check, but never in the face check.
-        for (height, expected) in [(180, Some(BonusBlock::MusicBox)), (360, None)] {
+        for (height, expected) in [(180, Some(30)), (360, None)] {
             let (mut tall, bg) = make_frame(553, 1050, [210, 215, 220]);
             fill_rect(&mut tall, 315, 380, 60, height, [185, 145, 235]);
             fill_ellipse(&mut tall, 345.0, 397.0, 13.0, 8.0, [55, 190, 235]);
@@ -2136,7 +2160,7 @@ mod tests {
                 ..mb_block.clone()
             };
             let hit = refine_and_classify_target(&tall, &bg, &default_piece(), &block, &cfg);
-            assert_eq!(hit.and_then(|r| r.bonus), expected, "height {height}");
+            assert_eq!(hit.and_then(|r| r.kind.bonus_points()), expected, "height {height}");
         }
 
         // 2. WeChatPay (+5): WeChat green logo + white inner mark
@@ -2156,8 +2180,8 @@ mod tests {
         let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &default_piece(), &wx_block, &cfg)
             .expect("WeChatPay should be classified");
         assert_eq!(wx_ref.kind, SpecialKind::WeChatPay);
-        assert_eq!(wx_ref.bonus, Some(BonusBlock::WeChatPay));
-        assert_eq!(wx_ref.bonus.unwrap().points(), 5);
+        assert_eq!(wx_ref.kind.bonus_points(), Some(5));
+
 
         // 3. Ordinary plain block must NOT be misclassified as any special/bonus block
         let (mut plain_frame, plain_bg) = make_frame(553, 1050, [220, 220, 220]);
@@ -2211,7 +2235,7 @@ mod tests {
         let store_ref = refine_and_classify_target(&store_frame, &store_bg, &default_piece(), &store_block, &cfg)
             .expect("ConvenienceStore refinement");
         assert_eq!(store_ref.kind, SpecialKind::ConvenienceStore);
-        assert_eq!(store_ref.bonus, Some(BonusBlock::ConvenienceStore));
+        assert_eq!(store_ref.kind.bonus_points(), Some(15));
 
         // SilverPillar refinement
         let (mut sp_frame, sp_bg) = make_frame(553, 1050, [195, 195, 195]);
