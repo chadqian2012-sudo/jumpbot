@@ -28,7 +28,9 @@
     "cap_width_to_height": { "start": 1.10, "end": 3.50 },
     "min_cap_to_body_width": 0.40,
     "max_cap_to_body_width": 1.15,
-    "min_blue_label_fraction": 0.30
+    "min_blue_label_fraction": 0.30,
+    "lid_to_body_width": 0.77,
+    "lid_to_base_in_body_widths": 1.40
   },
   "music_box": {
     "bonus_points": 30,

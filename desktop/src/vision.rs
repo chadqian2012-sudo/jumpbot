@@ -1209,7 +1209,14 @@ fn strip_ground_shadow(
     }
 
     if split_x == bx + bw && core_shadow_cols + 2 >= bw {
-        return ShadowStripOutcome::ShadowOnly;
+        // A detached left cast shadow ends on a descending diagonal; a flat
+        // rectangular patch of the same shade alone cannot establish that.
+        let lower_edge = |x: usize| (0..bh).rfind(|&r| mask[r * w + x] != 0);
+        if let (Some(left), Some(right)) = (lower_edge(bx + bw / 4), lower_edge(bx + 3 * bw / 4)) {
+            if right.saturating_sub(left) > bw / 6 {
+                return ShadowStripOutcome::ShadowOnly;
+            }
+        }
     }
     if split_x <= bx || split_x >= bx + bw || core_shadow_cols == 0 {
         return ShadowStripOutcome::Unchanged;
@@ -2129,7 +2136,7 @@ fn visible_bottle_lid(
             && (f64::from(bh) - slope * width).abs() <= 2.
             && points_close(center, (b.x, expected_y), 0.10 * width)
             && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], cx, cy)
-            && crate::special_blocks::has_blue_bottle_label(frame, bg, center.0, center.1, width)
+            && crate::special_blocks::supports_bottle_lid(frame, bg, center, width)
         {
             return Some(center);
         }
@@ -2478,6 +2485,7 @@ fn find_target(
         let (x, y) = dot.map_or((cx, cy), |(x, y, _)| (x, y));
         let block = Block { x, y, dot, ..b.clone() };
         if face_dot.is_some() {
+            diag.special_kind = Some(crate::special_blocks::SpecialKind::MedicineBottle);
             Ok(TargetSelection::Found { block, strict })
         } else {
             Ok(TargetSelection::UnmarkedBottle(block))
@@ -2488,21 +2496,7 @@ fn find_target(
     }
 
     let width = chosen.bbox[2] as f64;
-    // A cut through the neck can leave only the blue label and white base.
-    // The exposed shoulder is then ranked as an ordinary block, even without its lid.
-    let [bx, by, bw, bh] = chosen.bbox.map(f64::from);
-    let mid = bx + (bw - 1.) * 0.5;
-    let bottom = by + bh - 1.;
-    let lid_width = 0.77 * bw;
-    let lid_y = bottom - 1.4 * bw;
-    if by > lid_y + 0.5 * lid_width * slope
-        && crate::special_blocks::has_blue_bottle_label(frame, row_bg, mid, lid_y, lid_width)
-        && [-0.18, 0., 0.18].into_iter().all(|offset| {
-            let p = pixel((mid + bw * offset).round() as usize, (bottom - 0.10 * bw).round().clamp(by, bottom) as usize);
-            let min = *p.iter().min().unwrap();
-            min >= 216 && p.iter().all(|&v| v - min <= 3)
-        })
-    {
+    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope) {
         return Ok(TargetSelection::Ambiguous);
     }
     // Detached left cast shadow of a bottle.
@@ -3163,12 +3157,33 @@ impl Vision {
                 (max_y - top_y).max(8),
             ];
             match selection {
+                _ if prior_lid.is_some_and(|old| {
+                    let same_board = points_close(old.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
+                    let lid = match &selection {
+                        TargetSelection::UnmarkedBottle(block) => Some(block),
+                        TargetSelection::Found { block, .. }
+                            if diag.special_kind == Some(crate::special_blocks::SpecialKind::MedicineBottle) => Some(block),
+                        _ => None,
+                    };
+                    same_board && !lid.is_some_and(|b| {
+                        points_close(old.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
+                    })
+                }) => {
+                    // On the same board another object cannot replace the obscured cap.
+                    self.unmarked_bottle = prior_lid;
+                    d.ambiguous_target = true;
+                    d.target = None;
+                }
                 TargetSelection::UnmarkedBottle(block) => {
                     let aim = Aim { piece: (p.x, p.y), target: (block.x, block.y) };
                     // A single erased marker can be pixel-identical to an unmarked lid.
                     // Require the pawn and intact bottle to move together between captures.
                     let corroborated = prior_lid.is_some_and(|old| {
-                        aim.confirmed(Some(old), &self.cfg) && aim.vector_stable(old, 1.)
+                        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
+                        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
+                        aim.confirmed(Some(old), &self.cfg)
+                            && aim.vector_stable(old, 1.)
+                            && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
                             && !points_close(aim.piece, old.piece, 0.5)
                             && !points_close(aim.target, old.target, 0.5)
                     });
@@ -3771,6 +3786,7 @@ mod tests {
         for (name, [x0, y0, x1, y1]) in [
             ("entire top", [127, 475, 183, 506]),
             ("cut rim", [162, 476, 189, 514]),
+            ("gap between lid and labelled body", [128, 509, 181, 516]),
             ("only the labelled body survives", [122, 475, 189, 536]),
         ] {
             let mut covered = settled.clone();
@@ -3785,6 +3801,20 @@ mod tests {
                 let d = vision.detect(&covered).unwrap();
                 assert!(d.piece.is_some() && d.target.is_none(), "{name}: {:?}", d.target);
             }
+        }
+        let mut other = settled.clone();
+        for y in 470..600 {
+            let row = &mut other.bgr.as_chunks_mut::<3>().0[y * settled.width..][..settled.width];
+            let background = row[43];
+            row[60..200].fill(background);
+        }
+        draw_diamond_for_test(&mut other, 272., 555., 45., 0.5774, [64, 133, 211], [45, 95, 160]);
+        vision.reset_prior();
+        assert!(vision.detect(&other).unwrap().target.is_some());
+        vision.reset_prior();
+        vision.detect(&arriving).unwrap();
+        for _ in 0..2 {
+            assert!(vision.detect(&other).unwrap().target.is_none());
         }
         vision.reset_prior();
         assert!(vision.detect(&settled).unwrap().target.is_none());

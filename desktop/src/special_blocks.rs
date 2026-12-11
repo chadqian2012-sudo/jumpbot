@@ -1300,7 +1300,7 @@ fn enhance_bottle_cap_in_bbox(
 
 // A bright cap also occurs on ordinary columns. Measure the blue label below
 // it relative to cap width, excluding the colour of the backdrop on each row.
-pub(super) fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64) -> bool {
+fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64) -> bool {
     let mut blue = 0;
     for row in 0..5 {
         let y = (cy + (0.90 + 0.10 * row as f64) * width).round() as i32;
@@ -1321,6 +1321,45 @@ pub(super) fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, 
         }
     }
     blue as f64 >= 25.0 * CATALOG.medicine_bottle.min_blue_label_fraction
+}
+
+pub(super) fn supports_bottle_lid(
+    frame: &Frame, bg: &[u8], (cx, cy): (f64, f64), width: f64,
+) -> bool {
+    if !has_blue_bottle_label(frame, bg, cx, cy, width) {
+        return false;
+    }
+    // Follow the pale neck from the front rim down towards the label.
+    let top = (cy + 0.31 * width).round() as usize;
+    let bottom = (cy + 0.54 * width).round() as usize;
+    bottom < frame.height && (top..=bottom).all(|y| {
+        let backdrop = row_bg_at(frame, bg, y);
+        [-0.18, 0., 0.18].into_iter().filter(|offset| {
+            let x = (cx + offset * width).round() as usize;
+            let p = bgr_at(frame, x, y);
+            let light = *p.iter().min().unwrap();
+            light >= 216 && p.iter().all(|&v| v - light <= 8) && bg_dist(p, backdrop) >= 12
+        }).count() >= 2
+    })
+}
+
+// A clipped bottle can expose its shoulder as an apparent platform. The blue
+// label and rounded white base locate the missing lid but cannot supply an aim.
+pub(super) fn exposed_bottle_body(frame: &Frame, bg: &[u8], bbox: [i32; 4], slope: f64) -> bool {
+    let [x, y, w, h] = bbox.map(f64::from);
+    let cx = x + (w - 1.) * 0.5;
+    let bottom = y + h - 1.;
+    let profile = &CATALOG.medicine_bottle;
+    let width = profile.lid_to_body_width * w;
+    let lid_y = bottom - profile.lid_to_base_in_body_widths * w;
+    y > lid_y + 0.5 * width * slope
+        && has_blue_bottle_label(frame, bg, cx, lid_y, width)
+        && [-0.18, 0., 0.18].into_iter().all(|offset| {
+            let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
+            let p = bgr_at(frame, (cx + w * offset).round() as usize, base_y);
+            let light = *p.iter().min().unwrap();
+            light >= 216 && p.iter().all(|&v| v - light <= 3)
+        })
 }
 
 fn recover_capped_target(

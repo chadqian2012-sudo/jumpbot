@@ -79,6 +79,8 @@ pub(super) struct MedicineBottle {
     pub min_cap_to_body_width: f64,
     pub max_cap_to_body_width: f64,
     pub min_blue_label_fraction: f64,
+    pub lid_to_body_width: f64,
+    pub lid_to_base_in_body_widths: f64,
 }
 
 #[derive(Deserialize)]
