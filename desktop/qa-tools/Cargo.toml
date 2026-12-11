@@ -1,10 +1,11 @@
 [package]
 name = "jumpbot-qa"
-version = "0.1.0"
+version = "1.8.2"
 edition = "2021"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 libm = "0.2"
 clap = { version = "4", features = ["derive"] }
 csv = "1"

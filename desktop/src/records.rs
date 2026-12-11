@@ -30,11 +30,15 @@ impl Counts {
     fn fields(&self) -> Value {
         let judged = self.hits + self.misses;
         let rate = |a: u64, b: u64| (b != 0).then(|| 100. * a as f64 / b as f64);
-        json!({"attempts":self.n,"landed":self.land,"deaths":self.dead,"hits":self.hits,"misses":self.misses,"unknown":self.n-self.dead-judged,"judged":judged,"hit_rate":rate(self.hits,judged),"landing_rate":rate(self.land,self.n),"judgement_coverage":rate(judged,self.n)})
+        json!({"attempts":self.n,"landed":self.land,"deaths":self.dead,"hits":self.hits,"misses":self.misses,"unknown":self.n.saturating_sub(self.dead).saturating_sub(judged),"judged":judged,"hit_rate":rate(self.hits,judged),"landing_rate":rate(self.land,self.n),"judgement_coverage":rate(judged,self.n)})
     }
 }
 pub(crate) fn same_game_score(previous: Option<i32>, reading: Option<i32>) -> Option<i32> {
     reading.filter(|now| previous.is_none_or(|prev| *now >= prev))
+}
+
+pub(crate) fn is_base_award(points: i32, cap: i32) -> bool {
+    points == 1 || ((2..=cap).contains(&points) && (points % 2 == 0 || points == cap))
 }
 
 pub(crate) struct Records {
@@ -47,7 +51,9 @@ pub(crate) struct Records {
     /// Baseline for one jump. A missing or late score update breaks the delta chain.
     pub prev: Option<i32>,
     /// Same-game lower bound, including across unreadable jumps.
-    pub last_known_score: Option<i32>,
+    last_known_score: Option<i32>,
+    /// Expected HUD total and combo if the last platform pays before the next press.
+    delayed_bonus: Option<(i32, i32)>,
     pub streak: i32,
     pub stalled: i32,
     best_streak: i32,
@@ -71,6 +77,7 @@ impl Records {
             index: 0,
             prev: None,
             last_known_score: None,
+            delayed_bonus: None,
             streak: 0,
             stalled: 0,
         }
@@ -85,47 +92,233 @@ impl Records {
         // Seeing the pre-gap value again does not recover a missing jump's score.
         self.prev = score.filter(|_| self.prev.is_some() || score != self.last_known_score);
         self.last_known_score = score.or(self.last_known_score);
+        self.delayed_bonus = None;
         self.streak = 0;
         self.stalled = 0;
     }
+    pub fn confirm_takeoff(&mut self, score: i32) {
+        if let Some((_, streak)) = self
+            .delayed_bonus
+            .take()
+            .filter(|&(total, _)| total == score)
+        {
+            self.prev = Some(score);
+            self.streak = streak;
+            self.update_bests(score);
+        }
+    }
+
+    fn update_bests(&mut self, score: i32) {
+        self.best_score = Some(self.best_score.map_or(score, |old| old.max(score)));
+        self.best_streak = self.best_streak.max(self.streak);
+    }
+
+    pub fn score_floor(&self) -> Option<i32> {
+        // A takeoff adjustment applies to this press until a landing confirms the new floor.
+        self.prev.or(self.last_known_score)
+    }
+
     pub fn judge(&mut self, result: &'static str, score: Option<i32>, cap: i32) -> Outcome {
-        let score = same_game_score(self.last_known_score, score);
+        self.judge_with_bonus(result, score, cap, None).0
+    }
+    pub(crate) fn judge_with_bonus(
+        &mut self,
+        result: &'static str,
+        score: Option<i32>,
+        cap: i32,
+        expected_bonus: Option<i32>,
+    ) -> (Outcome, i32) {
+        self.judge_with_dwell(result, score, None, cap, expected_bonus)
+    }
+    /// Live takeoff is the HUD confirmed on two frames of the board being left.
+    /// An intermediate equal to the final score represents only one observed increase.
+    pub(crate) fn judge_live(
+        &mut self,
+        result: &'static str,
+        score: Option<i32>,
+        takeoff_score: Option<i32>,
+        intermediate_base_score: Option<i32>,
+        cap: i32,
+        expected_bonus: Option<i32>,
+    ) -> (Outcome, i32) {
+        let floor = self.score_floor();
+        let Some(start) = same_game_score(floor, takeoff_score) else {
+            return self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus);
+        };
+        self.confirm_takeoff(start);
+        if self.prev != Some(start) {
+            self.streak = 0;
+        }
+        if floor != Some(start) {
+            self.stalled = 0;
+        }
+        self.prev = Some(start);
+        self.last_known_score = Some(start);
+        self.update_bests(start);
+
+        if let (Some(now), Some(reward)) = (score, expected_bonus) {
+            let gain = now.saturating_sub(start);
+            let paid_base = gain.saturating_sub(reward);
+            if result == "landed"
+                && intermediate_base_score == Some(now)
+                && reward > 0
+                && is_base_award(gain, cap)
+                && is_base_award(paid_base, cap)
+            {
+                // Only a later total of now + reward proves the base-only interpretation.
+                let next = self.streak.saturating_add(1);
+                let streak_if_paid = if next.saturating_mul(2).min(cap) == gain {
+                    next
+                } else {
+                    gain / 2 + gain % 2
+                };
+                self.delayed_bonus = now.checked_add(reward).map(|total| (total, streak_if_paid));
+                self.record_landing_score(now, true);
+                let hit = (paid_base > 1).then_some(true);
+                return (Outcome { result, score, hit }, 0);
+            }
+        }
+        self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus)
+    }
+
+    pub(crate) fn judge_with_dwell(
+        &mut self,
+        result: &'static str,
+        score: Option<i32>,
+        intermediate_base_score: Option<i32>,
+        cap: i32,
+        expected_bonus: Option<i32>,
+    ) -> (Outcome, i32) {
+        const KNOWN_BONUSES: [i32; 4] = [30, 15, 10, 5];
+        let floor = self.score_floor();
+        let score = same_game_score(floor, score);
         let mut hit = None;
+        let mut applied_bonus = 0;
+        self.delayed_bonus = None;
         if let ("landed", Some(now)) = (result, score) {
-            let advanced = self.last_known_score != Some(now);
+            let advanced = floor != Some(now);
             if advanced {
-                self.stalled = 0;
                 if let Some(prev) = self.prev {
                     let delta = now - prev;
+                    let next_center = self.streak.saturating_add(1).saturating_mul(2).min(cap);
+                    let expected = expected_bonus.filter(|&b| b > 0);
+                    // +6 can mean a third center, or a normal landing (+1) and a +5 reward.
+                    let ambiguous_reward = delta == next_center
+                        && expected == Some(delta - 1)
+                        && intermediate_base_score != prev.checked_add(1);
+
                     if delta == 1 {
                         hit = Some(false);
-                        self.streak = 0
-                    } else if delta <= 200
-                        && delta == self.streak.saturating_add(1).saturating_mul(2).min(cap)
-                    {
-                        hit = Some(true);
-                        self.streak = self.streak.saturating_add(1)
-                    } else if (4..=cap.min(200)).contains(&delta) && delta % 2 == 0 {
-                        hit = Some(true);
-                        self.streak = delta / 2
+                        self.streak = 0;
+                    } else if let Some(mid) = intermediate_base_score.filter(|_| !ambiguous_reward) {
+                        let base = mid - prev;
+                        let bonus_part = now - mid;
+                        let bonus_matches = expected.map_or_else(
+                            || KNOWN_BONUSES.contains(&bonus_part),
+                            |b| bonus_part == b,
+                        );
+                        if base >= 1 && (bonus_part == 0 || bonus_matches) {
+                            if base == 1 {
+                                hit = Some(false);
+                                self.streak = 0;
+                                applied_bonus = bonus_part;
+                            } else if base <= 200 && base == next_center {
+                                hit = Some(true);
+                                self.streak = self.streak.saturating_add(1);
+                                applied_bonus = bonus_part;
+                            } else if (4..=cap.min(200)).contains(&base) && base % 2 == 0 {
+                                hit = Some(true);
+                                self.streak = base / 2;
+                                applied_bonus = bonus_part;
+                            }
+                        }
+                    }
+
+                    if hit.is_none() && !ambiguous_reward {
+                        if let Some(b) = expected {
+                            if delta <= b {
+                                if delta <= 200 && delta == next_center {
+                                    hit = Some(true);
+                                    self.streak = self.streak.saturating_add(1);
+                                } else if (4..=cap.min(200)).contains(&delta) && delta % 2 == 0 {
+                                    hit = Some(true);
+                                    self.streak = delta / 2;
+                                }
+                            } else {
+                                let base = delta - b;
+                                if base == 1 {
+                                    hit = Some(false);
+                                    self.streak = 0;
+                                    applied_bonus = b;
+                                } else if base <= 200 && base == next_center {
+                                    hit = Some(true);
+                                    self.streak = self.streak.saturating_add(1);
+                                    applied_bonus = b;
+                                } else if delta <= 200 && delta == next_center {
+                                    hit = Some(true);
+                                    self.streak = self.streak.saturating_add(1);
+                                } else if (4..=cap.min(200)).contains(&base) && base % 2 == 0 {
+                                    hit = Some(true);
+                                    self.streak = base / 2;
+                                    applied_bonus = b;
+                                }
+                            }
+                        } else if delta <= 200 && delta == next_center {
+                            hit = Some(true);
+                            self.streak = self.streak.saturating_add(1);
+                        } else if (4..=cap.min(200)).contains(&delta) && delta % 2 == 0 {
+                            hit = Some(true);
+                            self.streak = delta / 2;
+                        } else if delta > cap || delta % 2 == 1 {
+                            let mut matched: Option<(Option<bool>, i32, i32)> = None;
+                            let mut count = 0usize;
+                            for b in KNOWN_BONUSES {
+                                if delta <= b {
+                                    continue;
+                                }
+                                let base = delta - b;
+                                if base == 1 {
+                                    matched = Some((Some(false), 0, b));
+                                    count += 1;
+                                } else if base <= 200 && base == next_center {
+                                    matched = Some((Some(true), self.streak.saturating_add(1), b));
+                                    count += 1;
+                                }
+                            }
+                            if count == 1 {
+                                if let Some((h, new_streak, b)) = matched {
+                                    hit = h;
+                                    self.streak = new_streak;
+                                    applied_bonus = b;
+                                }
+                            }
+                        }
+                    }
+                    if (hit.is_some() || ambiguous_reward) && applied_bonus == 0 {
+                        let streak_if_paid = self.streak.saturating_add(i32::from(ambiguous_reward));
+                        self.delayed_bonus = expected
+                            .and_then(|bonus| now.checked_add(bonus))
+                            .map(|total| (total, streak_if_paid));
                     }
                 } else {
                     self.streak = 0;
                 }
-            } else {
-                self.stalled += 1;
             }
-            self.prev = advanced.then_some(now);
-            self.last_known_score = Some(now);
-            self.best_score = Some(self.best_score.map_or(now, |old| old.max(now)));
-            self.best_streak = self.best_streak.max(self.streak);
+            self.record_landing_score(now, advanced);
         } else if result == "dead" {
             self.resync(None);
         } else {
             self.resync_same_game(None);
         }
-        Outcome { result, score, hit }
+        (Outcome { result, score, hit }, applied_bonus)
     }
+    fn record_landing_score(&mut self, now: i32, advanced: bool) {
+        self.stalled = if advanced { 0 } else { self.stalled + 1 };
+        self.prev = advanced.then_some(now);
+        self.last_known_score = Some(now);
+        self.update_bests(now);
+    }
+
     pub fn fields(&self) -> Value {
         let mut data = self.all.fields();
         let mut recent = Counts::default();
@@ -161,6 +354,36 @@ impl Records {
         dot_error: Option<f64>,
         detail: &str,
     ) -> Result<()> {
+        self.emit_extended(
+            o, k, after, dist, hold, error, dot, bias, backend, pause, active, times, tol, target,
+            dot_error, detail, None, None, None, None, 0,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_extended(
+        &mut self,
+        o: Outcome,
+        k: f64,
+        after: f64,
+        dist: Option<f64>,
+        hold: f64,
+        error: Option<(f64, f64, &str)>,
+        dot: bool,
+        bias: f64,
+        backend: &str,
+        pause: f64,
+        active: f64,
+        times: [f64; 4],
+        tol: f64,
+        target: Option<&crate::vision::Block>,
+        dot_error: Option<f64>,
+        detail: &str,
+        actual_hold_ms: Option<f64>,
+        jitter_ms: Option<f64>,
+        along_err_px: Option<f64>,
+        cross_err_px: Option<f64>,
+        bonus_delta: i32,
+    ) -> Result<()> {
         let now = Local::now();
         if self.writer.is_none() {
             use std::io::Write;
@@ -174,7 +397,7 @@ impl Records {
             let mut writer = csv::WriterBuilder::new()
                 .terminator(csv::Terminator::CRLF)
                 .from_writer(file);
-            writer.write_record("index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit".split(',')).map_err(|e|e.to_string())?;
+            writer.write_record("index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit,actual_hold_ms,jitter_ms,along_err_px,cross_err_px,bonus_delta".split(',')).map_err(|e|e.to_string())?;
             self.writer = Some(writer);
             let _ = writeln!(std::io::stdout().lock(), "日志 {}", self.path.display());
         }
@@ -192,7 +415,16 @@ impl Records {
             note.push_str(&format!(" tb={x},{y},{w},{h} tw={:.0}", t.top_width))
         }
         let err = error.map(|e| e.0);
-        let fmt = |v: Option<f64>| v.map(|a| format!("{a:.1}")).unwrap_or_default();
+        let fmt = |v: Option<f64>| {
+            v.filter(|a| a.is_finite())
+                .map(|a| format!("{a:.1}"))
+                .unwrap_or_default()
+        };
+        let fmt2 = |v: Option<f64>| {
+            v.filter(|a| a.is_finite())
+                .map(|a| format!("{a:.2}"))
+                .unwrap_or_default()
+        };
         let row = [
             (self.index + 1).to_string(),
             now.format("%H:%M:%S").to_string(),
@@ -219,6 +451,11 @@ impl Records {
             active.to_string(),
             err.map(|e| u8::from(e.abs() < tol).to_string())
                 .unwrap_or_default(),
+            fmt2(actual_hold_ms),
+            fmt2(jitter_ms),
+            fmt(along_err_px),
+            fmt(cross_err_px),
+            bonus_delta.to_string(),
         ];
         let w = self.writer.as_mut().unwrap();
         w.write_record(row).map_err(|e| e.to_string())?;
@@ -291,8 +528,17 @@ mod tests {
         let mut r = Records::new(PathBuf::new());
         r.resync(Some(10));
         assert_eq!(r.judge("landed", Some(10), 32).hit, None);
+        r.confirm_takeoff(10);
         assert_eq!(r.judge("landed", Some(14), 32).hit, None);
         assert_eq!(r.judge("landed", Some(15), 32).hit, Some(false));
+
+        // A missing landing cannot predict a delayed reward or restore the combo.
+        r.resync(Some(98));
+        r.judge_with_bonus("landed", Some(100), 32, Some(5));
+        r.judge("landed", None, 32);
+        r.confirm_takeoff(104);
+        let (outcome, bonus) = r.judge_with_bonus("landed", Some(110), 32, Some(5));
+        assert_eq!((outcome.hit, bonus), (None, 0));
     }
     #[test]
     fn csv_roundtrips_geometry_and_bounded_stats() -> Result<()> {
@@ -340,13 +586,18 @@ mod tests {
         assert_eq!(fields["recent100"]["deaths"], 0);
         assert_eq!(fields["recent100"]["hits"], 0);
         let mut csv = csv::Reader::from_path(&r.path).unwrap();
-        assert_eq!(csv.headers().unwrap().iter().collect::<Vec<_>>().join(","),"index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit");
+        assert_eq!(
+            csv.headers().unwrap().iter().collect::<Vec<_>>().join(","),
+            "index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit,actual_hold_ms,jitter_ms,along_err_px,cross_err_px,bonus_delta"
+        );
         let row = csv.records().nth(2).unwrap().unwrap();
         assert_eq!(&row[4], "927");
         assert_eq!(&row[9], "[miss] tb=79,469,122,112 tw=83");
         assert_eq!(&row[11], "0");
         assert_eq!(&row[17], "-3.1");
         assert_eq!(&row[23], "");
+        assert_eq!(&row[24], "");
+        assert_eq!(&row[28], "0");
         Ok(())
     }
     #[test]
@@ -359,5 +610,297 @@ mod tests {
         r.resync(Some(500));
         assert_eq!(r.judge("landed", Some(532), 32).hit, Some(true));
         assert_eq!(r.judge("unknown", None, 32).hit, None);
+    }
+    #[test]
+    fn off_center_plus_bonus_resets_streak_and_reports_bonus() {
+        for bonus in [5, 10, 15, 30] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(100));
+            assert_eq!(r.judge("landed", Some(102), 32).hit, Some(true));
+            assert_eq!(r.judge("landed", Some(106), 32).hit, Some(true));
+            assert_eq!(r.judge("landed", Some(112), 32).hit, Some(true));
+            assert_eq!(r.streak, 3);
+
+            let (o, applied) = r.judge_with_bonus("landed", Some(112 + 1 + bonus), 32, Some(bonus));
+            assert_eq!(o.hit, Some(false));
+            assert_eq!(r.streak, 0);
+            assert_eq!(applied, bonus);
+        }
+
+        // Unpredicted off-center +10 / +30 also resets streak instead of becoming unknown.
+        for bonus in [10, 30] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(20));
+            assert_eq!(r.judge("landed", Some(22), 32).hit, Some(true));
+            assert_eq!(r.streak, 1);
+            let (o, applied) = r.judge_with_bonus("landed", Some(22 + 1 + bonus), 32, None);
+            assert_eq!(o.hit, Some(false));
+            assert_eq!(r.streak, 0);
+            assert_eq!(applied, bonus);
+        }
+    }
+    #[test]
+    fn center_plus_bonus_increments_streak_for_all_bonus_values() {
+        for bonus in [5, 10, 15, 30] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(50));
+            let (o1, b1) = r.judge_with_bonus("landed", Some(50 + 2 + bonus), 32, Some(bonus));
+            assert_eq!(o1.hit, Some(true));
+            assert_eq!(r.streak, 1);
+            assert_eq!(b1, bonus);
+
+            let (o2, b2) = r.judge_with_bonus("landed", Some(50 + 2 + bonus + 4), 32, None);
+            assert_eq!(o2.hit, Some(true));
+            assert_eq!(r.streak, 2);
+            assert_eq!(b2, 0);
+
+            let (o3, b3) =
+                r.judge_with_bonus("landed", Some(50 + 2 + bonus + 4 + 6 + bonus), 32, Some(bonus));
+            assert_eq!(o3.hit, Some(true));
+            assert_eq!(r.streak, 3);
+            assert_eq!(b3, bonus);
+        }
+    }
+    #[test]
+    fn unpredicted_bonus_above_cap_does_not_drop_to_unknown() {
+        for bonus in [5, 10, 15, 30] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(100));
+            let mut score = 100;
+            for step in 1..=15 {
+                score += (step * 2).min(32);
+                assert_eq!(r.judge("landed", Some(score), 32).hit, Some(true));
+            }
+            assert_eq!(r.streak, 15);
+            // Next center score is cap=32; unpredicted bonus pushes delta above 32.
+            score += 32 + bonus;
+            let (o, applied) = r.judge_with_bonus("landed", Some(score), 32, None);
+            assert_eq!(o.hit, Some(true));
+            assert_eq!(r.streak, 16);
+            assert_eq!(applied, bonus);
+        }
+    }
+    #[test]
+    fn intermediate_dwell_score_disambiguates_bonus_from_streak() {
+        // Case A: streak == 2 (next_center == 6), expected +5, miss (+1) then +5 -> total +6.
+        let mut r_miss = Records::new(PathBuf::new());
+        r_miss.resync(Some(90));
+        assert_eq!(r_miss.judge("landed", Some(92), 32).hit, Some(true));
+        assert_eq!(r_miss.judge("landed", Some(96), 32).hit, Some(true));
+        assert_eq!(r_miss.streak, 2);
+        let (o_miss, b_miss) =
+            r_miss.judge_with_dwell("landed", Some(102), Some(97), 32, Some(5));
+        assert_eq!(o_miss.hit, Some(false));
+        assert_eq!(r_miss.streak, 0);
+        assert_eq!(b_miss, 5);
+
+        // Case B: streak == 2 (next_center == 6), expected +5, center (+6) then +5 -> total +11.
+        let mut r_hit = Records::new(PathBuf::new());
+        r_hit.resync(Some(90));
+        assert_eq!(r_hit.judge("landed", Some(92), 32).hit, Some(true));
+        assert_eq!(r_hit.judge("landed", Some(96), 32).hit, Some(true));
+        assert_eq!(r_hit.streak, 2);
+        let (o_hit, b_hit) = r_hit.judge_with_dwell("landed", Some(107), Some(102), 32, Some(5));
+        assert_eq!(o_hit.hit, Some(true));
+        assert_eq!(r_hit.streak, 3);
+        assert_eq!(b_hit, 5);
+    }
+    #[test]
+    fn intermediate_dwell_score_handles_bonus_post_and_timeout_when_next_center_exceeds_bonus() {
+        let setup_streak_two = || {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(94));
+            assert_eq!(r.judge("landed", Some(96), 32).hit, Some(true));
+            assert_eq!(r.judge("landed", Some(100), 32).hit, Some(true));
+            assert_eq!((r.prev, r.streak), (Some(100), 2));
+            r
+        };
+
+        // 1) Center hit (+6) followed by +5 bonus -> +11 total.
+        let mut r_post = setup_streak_two();
+        let (o_post, b_post) = r_post.judge_with_dwell("landed", Some(111), Some(106), 32, Some(5));
+        assert_eq!(o_post.hit, Some(true));
+        assert_eq!(r_post.streak, 3);
+        assert_eq!(b_post, 5);
+        r_post.confirm_takeoff(116);
+        assert_eq!(r_post.prev, Some(111)); // The +5 was already recorded.
+
+        // 2) A single +6 total cannot distinguish a center from a +1 landing with +5 paid.
+        for mid in [None, Some(106)] {
+            let mut r = setup_streak_two();
+            let (outcome, bonus) = r.judge_with_dwell("landed", Some(106), mid, 32, Some(5));
+            assert_eq!((outcome.hit, bonus), (None, 0));
+            r.confirm_takeoff(111);
+            assert_eq!((r.prev, r.streak), (Some(111), 3));
+            assert_eq!(r.fields()["best_life_score"], 111);
+            assert_eq!(r.judge("landed", Some(112), 32).hit, Some(false));
+            assert_eq!(r.fields()["best_streak"], 3);
+        }
+
+        // 3) Off-center (+1) with +5 bonus timing out -> mid=101, now=101.
+        let mut r_miss = setup_streak_two();
+        let (o_miss, b_miss) =
+            r_miss.judge_with_dwell("landed", Some(101), Some(101), 32, Some(5));
+        assert_eq!(o_miss.hit, Some(false));
+        assert_eq!(r_miss.streak, 0);
+        assert_eq!(b_miss, 0);
+        r_miss.resync_same_game(Some(101));
+        r_miss.confirm_takeoff(106);
+        assert_eq!(r_miss.prev, Some(101)); // Resume starts a new observation interval.
+    }
+    #[test]
+    fn live_takeoff_owns_only_the_current_jump() {
+        for previous in [None, Some(95)] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(previous);
+            let (o, bonus) = r.judge_live("landed", Some(106), Some(100), Some(101), 32, Some(5));
+            assert_eq!((o.score, o.hit, bonus), (Some(106), Some(false), 5));
+            let (next, bonus) = r.judge_live("landed", Some(107), Some(106), None, 32, None);
+            assert_eq!((next.hit, bonus), (Some(false), 0));
+        }
+
+        let mut r = Records::new(PathBuf::new());
+        r.resync(Some(100));
+        // The wait returns no score for an isolated OCR spike. A backward takeoff
+        // must not lower the game floor; a subsequently confirmed landing can advance it.
+        let (o, bonus) = r.judge_live("landed", None, Some(99), None, 32, Some(10));
+        assert_eq!((o.score, o.hit, bonus, r.score_floor()), (None, None, 0, Some(100)));
+        let (o, bonus) = r.judge_live("landed", Some(112), None, None, 32, Some(10));
+        assert_eq!((o.score, o.hit, bonus), (Some(112), None, 0));
+        let (o, _) = r.judge_live("landed", Some(113), Some(112), None, 32, None);
+        assert_eq!((o.hit, r.fields()["best_life_score"].as_i64()), (Some(false), Some(113)));
+        // An already confirmed ordinary landing keeps the offline/blind-jump contract.
+        let (o, bonus) = r.judge_live("landed", Some(115), None, None, 32, None);
+        assert_eq!((o.score, o.hit, bonus), (Some(115), Some(true), 0));
+    }
+
+    #[test]
+    fn single_live_total_never_credits_an_unobserved_reward() {
+        for (reward, single, hit, start, prior_streak) in [
+            (10, 112, Some(true), 112, 0),
+            (10, 112, Some(true), 122, 6),
+            (5, 106, None, 106, 0),
+            (5, 106, None, 111, 3),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            let (o, bonus) =
+                r.judge_live("landed", Some(single), Some(100), Some(single), 32, Some(reward));
+            assert_eq!((o.score, o.hit, bonus), (Some(single), hit, 0));
+            r.confirm_takeoff(start);
+            assert_eq!((r.prev, r.streak), (Some(start), prior_streak));
+            let (next, bonus) = r.judge_live("landed", Some(start + 1), Some(start), None, 32, None);
+            assert_eq!((next.score, next.hit, bonus), (Some(start + 1), Some(false), 0));
+        }
+    }
+
+    #[test]
+    fn live_two_stage_and_unique_totals_credit_the_reward_once() {
+        for (mid, total, hit, streak) in [
+            (Some(102), 112, true, 1),
+            (Some(112), 122, true, 6),
+            (Some(101), 111, false, 0),
+            (None, 142, true, 16),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            let (o, bonus) = r.judge_live("landed", Some(total), Some(100), mid, 32, Some(10));
+            assert_eq!((o.hit, bonus, r.streak), (Some(hit), 10, streak));
+            assert!(r.delayed_bonus.is_none());
+        }
+        // Static replay with no intermediate evidence keeps its existing interpretation.
+        let mut r = Records::new(PathBuf::new());
+        r.resync(Some(100));
+        let (o, bonus) = r.judge_with_dwell("landed", Some(112), None, 32, Some(10));
+        assert_eq!((o.hit, bonus), (Some(true), 10));
+    }
+
+    #[test]
+    fn bonus_timeout_falls_back_to_next_center() {
+        // next_center <= expected_bonus (2 <= 5, 6 <= 15)
+        let mut r = Records::new(PathBuf::new());
+        r.resync(Some(10));
+        let (o1, b1) = r.judge_with_bonus("landed", Some(12), 32, Some(5));
+        assert_eq!(o1.hit, Some(true));
+        assert_eq!(r.streak, 1);
+        assert_eq!(b1, 0);
+
+        assert_eq!(r.judge("landed", Some(16), 32).hit, Some(true));
+        assert_eq!(r.streak, 2);
+        let (o2, b2) = r.judge_with_bonus("landed", Some(22), 32, Some(15));
+        assert_eq!(o2.hit, Some(true));
+        assert_eq!(r.streak, 3);
+        assert_eq!(b2, 0);
+
+        // next_center > expected_bonus (10 > 5, and 14 > 10 where 14 - 10 = 4 is even)
+        assert_eq!(r.judge("landed", Some(30), 32).hit, Some(true));
+        assert_eq!(r.streak, 4);
+        let (o3, b3) = r.judge_with_bonus("landed", Some(40), 32, Some(5));
+        assert_eq!(o3.hit, Some(true));
+        assert_eq!(r.streak, 5);
+        assert_eq!(b3, 0);
+
+        assert_eq!(r.judge("landed", Some(52), 32).hit, Some(true));
+        assert_eq!(r.streak, 6);
+        let (o4, b4) = r.judge_with_bonus("landed", Some(66), 32, Some(10));
+        assert_eq!(o4.hit, Some(true));
+        assert_eq!(r.streak, 7);
+        assert_eq!(b4, 0);
+    }
+    #[test]
+    fn emit_extended_writes_telemetry_and_bonus_columns() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Records::new(dir.path().into());
+        r.resync(Some(10));
+        let (o, bonus) = r.judge_with_bonus("landed", Some(27), 32, Some(15));
+        assert_eq!(o.hit, Some(true));
+        assert_eq!(bonus, 15);
+        r.emit_extended(
+            o,
+            2.61,
+            2.61,
+            Some(200.0),
+            522.0,
+            Some((1.4, 201.4, "closed_loop")),
+            true,
+            0.0,
+            "simd",
+            0.0,
+            2.5,
+            [12.0, 18.0, 6.0, 40.0],
+            12.0,
+            None,
+            None,
+            "",
+            Some(521.68),
+            Some(-0.32),
+            Some(1.4),
+            Some(-0.7),
+            bonus,
+        )?;
+        let raw = fs::read(&r.path).unwrap();
+        assert!(raw.starts_with(b"\xef\xbb\xbf"));
+        assert!(raw.windows(2).any(|w| w == b"\r\n"));
+
+        let mut csv = csv::Reader::from_path(&r.path).unwrap();
+        let headers: Vec<String> = csv.headers().unwrap().iter().map(str::to_owned).collect();
+        assert_eq!(headers.len(), 29);
+        assert_eq!(
+            &headers[24..],
+            [
+                "actual_hold_ms",
+                "jitter_ms",
+                "along_err_px",
+                "cross_err_px",
+                "bonus_delta"
+            ]
+        );
+        let row = csv.records().next().unwrap().unwrap();
+        assert_eq!(&row[9], "[center x1]");
+        assert_eq!(&row[11], "1");
+        assert_eq!(&row[24], "521.68");
+        assert_eq!(&row[25], "-0.32");
+        assert_eq!(&row[26], "1.4");
+        assert_eq!(&row[27], "-0.7");
+        assert_eq!(&row[28], "15");
+        Ok(())
     }
 }

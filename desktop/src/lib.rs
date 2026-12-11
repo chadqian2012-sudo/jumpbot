@@ -1,18 +1,28 @@
 mod calibration;
+#[allow(dead_code, clippy::too_many_arguments)]
+mod closed_loop;
 mod control;
+#[allow(dead_code)]
+mod diag_bundle;
 pub mod diagnostics;
 mod harvest;
 mod landing;
 mod masks;
 mod options;
+#[allow(dead_code)]
 mod platform;
 mod play;
 pub mod profile;
+#[allow(dead_code)]
 mod records;
 mod regions;
+#[allow(dead_code)]
+mod residual_mlp;
 pub mod runtime;
 mod screen;
 mod skin;
+#[allow(clippy::type_complexity, clippy::implicit_saturating_sub)]
+mod special_blocks;
 mod template;
 mod vision;
 
@@ -23,7 +33,7 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
@@ -153,6 +163,14 @@ impl Config {
             if self.f(key) < 0. {
                 return Err(format!("{key} 必须非负"));
             }
+        }
+        let top_bar = self.f("top_bar_ratio");
+        let bottom_bar = self.f("bottom_bar_ratio");
+        if !(0.0..1.0).contains(&top_bar)
+            || !(0.0..1.0).contains(&bottom_bar)
+            || top_bar + bottom_bar >= 1.0
+        {
+            return Err("top_bar_ratio 与 bottom_bar_ratio 必须位于 [0, 1) 且之和小于 1".into());
         }
         for key in [
             "press_duration_max_ms",

@@ -210,6 +210,19 @@ impl Layout {
             self.pixels(rect(24, left_split + 12, 80, 5)),
         ]
     }
+    pub fn divider_dirty_pixels(self, d: Divider) -> RECT {
+        let r = match d {
+            Divider::Columns => rect(24, self.top, self.w - 48, self.h - 24 - self.top),
+            Divider::LeftRow => rect(24, self.top, self.left(), self.h - 24 - self.top),
+            Divider::RightRow => rect(
+                self.right(),
+                self.top,
+                self.w - 24 - self.right(),
+                self.h - 24 - self.top,
+            ),
+        };
+        self.pixels(r)
+    }
     pub fn pixels(self, b: RECT) -> RECT {
         RECT {
             left: self.px(b.left),
@@ -231,9 +244,9 @@ impl Layout {
         let footer = left_split - 45;
         let body = left_split + 12;
         let b = match id {
-            Theme => rect(w - 140, 9, 116, 34),
-            Shortcuts => rect(w - 310, 82, 282, 33),
-            Notice => rect(32, 136, w - 64, 29),
+            Theme => rect(w - 140, 11, 116, 32),
+            Shortcuts => rect(w - 310, 93, 286, 30),
+            Notice => rect(24, 138, w - 48, 30),
             Phase => rect(24 + left - 161, top + 14, 143, 30),
             PhaseNote => rect(44, top + 58, left - 40, 25),
             Window => rect(126, footer, left - 118, 27),
@@ -253,24 +266,24 @@ impl Layout {
                 };
                 rect(
                     right + right_width / 2,
-                    m + i * step + 1,
+                    m + i * step + 2,
                     right_width / 2 - 19,
-                    step,
+                    (step - 3).max(16),
                 )
             }
             ActualBackend => rect(right + 84, split - 43, (right_width / 2 - 74).max(36), 23),
             Kernel => rect(
-                right + right_width / 2 + 79,
+                right + right_width / 2 + 80,
                 split - 43,
-                right_width / 2 - 80,
+                right_width / 2 - 81,
                 23,
             ),
-            Backend => rect(42, body + 70, (left / 3).clamp(128, 186), 180),
+            Backend => rect(42, body + 74, (left / 3).clamp(128, 186), 180),
             Daemon => rect(
                 55 + (left / 3).clamp(128, 186),
-                body + 70,
+                body + 74,
                 left - (left / 3).clamp(128, 186) - 50,
-                34,
+                32,
             ),
             Primary | Stop | Check => {
                 let available = left - 36;
@@ -281,7 +294,7 @@ impl Layout {
                     Stop => (50 + first, secondary),
                     _ => (58 + first + secondary, secondary),
                 };
-                rect(x, body + 113, width, 43)
+                rect(x, body + 115, width, 41)
             }
             LogCopy => rect(w - 24 - 134, split + 19, 44, 26),
             LogSmaller | LogLarger => {
@@ -417,10 +430,47 @@ impl PhaseTone {
     pub fn colors(self, c: Colors) -> (u32, u32, u32, u32) {
         // (bg, border, left_bar, text)
         match self {
-            Self::Idle => (c.chip, c.rule, c.ink, c.ink),
+            Self::Idle => (c.chip, c.rule, c.muted, c.ink),
             Self::Active => (AMBER, AMBER, AMBER, rgb(0x171714)),
             Self::Warm => (lerp_color(c.chip, AMBER, 0.30), AMBER, AMBER, c.ink),
             Self::Alert => (ALERT, ALERT, ALERT, rgb(0xfffefa)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogTone {
+    Normal,
+    Alert,
+    Landed,
+    Info,
+}
+
+impl LogTone {
+    pub fn classify(text: &str) -> Self {
+        if text.contains("本局结束")
+            || text.contains("失败")
+            || text.contains("退出")
+            || text.contains("无法")
+            || text.contains("遮挡")
+            || text.contains("断开")
+        {
+            Self::Alert
+        } else if text.starts_with("第 ") && text.contains("已落地") {
+            Self::Landed
+        } else if text.contains("已找到") || text.contains("通过") || text.contains("识别后端") {
+            Self::Info
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn bar_color(self, rule: u32) -> u32 {
+        match self {
+            Self::Alert => ALERT,
+            Self::Landed => AMBER,
+            Self::Info => rgb(0x6e9e82),
+            Self::Normal => rule,
         }
     }
 }
@@ -449,7 +499,9 @@ pub struct Scene {
     pub phase_blend: Spring,
     pub phase_slide: Spring,
     pub countdown_ratio: Option<f32>,
-    pub log_items: VecDeque<(u64, Instant, String)>,
+    pub log_items: VecDeque<(u64, Instant, LogTone)>,
+    pub fast_resize: bool,
+    pub font_scale: f32,
 }
 thread_local! {pub static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};}
 pub const ENTRY_DURATION: Duration = Duration::from_millis(540);
@@ -549,20 +601,20 @@ impl Scene {
             for (i, hex) in [0xe2a4bc, 0xffb31f, 0xa2c7af].into_iter().enumerate() {
                 box_at(i as i32 * l.w / 3, 0, l.w / 3 + 1, 3, rgb(hex));
             }
-            box_at(24, 13, 25, 25, AMBER);
+            box_at(24, 15, 25, 25, AMBER);
             label(
                 dc,
-                l.pixels(rect(24, 13, 25, 25)),
+                l.pixels(rect(24, 15, 25, 25)),
                 f.latin,
                 rgb(0x171714),
                 "J",
                 DT_CENTER,
             );
-            text(59, 8, 132, 39, f.latin, c.ink, "J U M P B O T");
-            box_at(192, 12, 91, 30, AMBER);
+            text(59, 11, 132, 33, f.latin, c.ink, "J U M P B O T");
+            box_at(192, 13, 91, 29, AMBER);
             label(
                 dc,
-                l.pixels(rect(192, 12, 91, 30)),
+                l.pixels(rect(192, 13, 91, 29)),
                 f.strong,
                 rgb(0x171714),
                 "运行控制",
@@ -660,7 +712,11 @@ impl Scene {
                 continue;
             }
             box_at(x, y, w, h, c.panel);
+            let card_edge = lerp_color(c.paper, c.rule, 0.55);
             box_at(x, y, w, 1, c.rule);
+            box_at(x, y + h - 1, w, 1, card_edge);
+            box_at(x, y + 1, 1, (h - 2).max(1), card_edge);
+            box_at(x + w - 1, y + 1, 1, (h - 2).max(1), card_edge);
             if idx == 3 {
                 text(x + 16, y + 6, 120, 29, f.strong, c.ink, cn);
                 text(
@@ -705,7 +761,7 @@ impl Scene {
                         (Id::Elapsed, "有效运行"),
                     ] {
                         let mut r = l.bounds(id);
-                        let ry = r.top - 1;
+                        let ry = r.top - l.px(2).max(1);
                         r.left = l.px(l.right() + 18);
                         r.right = l.px(l.right() + right_width / 2);
                         fill(dc, rect(r.left, ry, l.px(right_width - 36), 1), c.rule);
@@ -722,7 +778,7 @@ impl Scene {
                         "识别后端",
                     );
                     text(
-                        l.right() + right_width / 2 + 12,
+                        l.right() + right_width / 2 + 14,
                         right_split - 43,
                         60,
                         23,
@@ -732,7 +788,7 @@ impl Scene {
                     );
                 }
                 2 => {
-                    text(42, left_split + 66, 130, 16, f.small, c.muted, "识别后端");
+                    text(42, left_split + 68, 130, 15, f.small, c.muted, "识别后端");
                 }
                 _ => {}
             }
@@ -752,11 +808,13 @@ impl Scene {
         if px_w <= 0 || px_h <= 0 {
             return;
         }
-        if px_w <= 1600 && px_h <= 1200 {
+        if !self.fast_resize && px_w <= 1600 && px_h <= 1200 {
             let ripple_active = self.motion
                 && self.landing.is_some_and(|j| {
                     now.saturating_duration_since(j.started)
                         < j.flight_duration() + Duration::from_millis(440)
+                        || j.bullseye_ripple_start()
+                            .is_some_and(|t| now < t + Jump::BULLSEYE_DURATION)
                 });
             let charge_active = self.charging.value > 0.02;
             let cache_key = (!ripple_active && !charge_active).then_some(DiagramCacheKey {
@@ -803,6 +861,7 @@ impl Scene {
         }
         let saved_clip = SaveDC(dc);
         IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        fill(dc, clip, self.colors.panel);
         self.diagram_scaled(dc, bounds, self.layout.scale, entry, pose, now);
         RestoreDC(dc, saved_clip);
     }
@@ -842,7 +901,7 @@ impl Scene {
             SetDCBrushColor(dc, color);
             Polygon(dc, points.as_ptr(), points.len() as i32);
         };
-        let stroke_diamond = |cx: f32, cy: f32, r: f32, color: u32| {
+        let stroke_diamond = |cx: f32, cy: f32, r: f32, color: u32, thick: i32| {
             let pts = [
                 pt(cx - r, cy),
                 pt(cx, cy - r * 0.36),
@@ -850,8 +909,18 @@ impl Scene {
                 pt(cx, cy + r * 0.36),
             ];
             SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-            SetDCPenColor(dc, color);
-            Polygon(dc, pts.as_ptr(), 4);
+            if thick > 1 {
+                let pen = CreatePen(PS_SOLID, thick, color);
+                if !pen.is_null() {
+                    let old_pen = SelectObject(dc, pen);
+                    Polygon(dc, pts.as_ptr(), 4);
+                    SelectObject(dc, old_pen);
+                    DeleteObject(pen);
+                }
+            } else {
+                SetDCPenColor(dc, color);
+                Polygon(dc, pts.as_ptr(), 4);
+            }
             SelectObject(dc, GetStockObject(DC_BRUSH));
         };
         let oval = |a: POINT, b: POINT, color| {
@@ -914,6 +983,7 @@ impl Scene {
 
         let k_size = (tile * 0.155).min(h * 0.064).min(15.);
 
+        let aa_stroke = (scale / self.layout.scale.max(0.5)).round().clamp(1.0, 3.0) as i32;
         // Landing ripple & charging ring on the tile surface.
         let mut mid_flight = false;
         if let Some(jump) = self.landing.filter(|_| self.motion) {
@@ -921,7 +991,9 @@ impl Scene {
             let flight = jump.flight_duration();
             if age < flight {
                 mid_flight = true;
-                for (ms, color) in [(48, c.rule), (32, c.rule), (16, c.muted), (0, c.muted)] {
+                let samples = [84u64, 70, 56, 42, 28, 14, 0];
+                let mut prev_pt: Option<POINT> = None;
+                for (idx, ms) in samples.into_iter().enumerate() {
                     let past = if ms == 0 {
                         pose
                     } else {
@@ -930,33 +1002,56 @@ impl Scene {
                     let past_along = past.camera + past.along - pose.camera;
                     let (gx, gy) = ground(past_along);
                     let p = pt(gx, gy - past.lift * h);
-                    if ms == 48 {
-                        MoveToEx(dc, p.x, p.y, null_mut());
-                    } else {
-                        SetDCPenColor(dc, color);
-                        LineTo(dc, p.x, p.y);
+                    if let Some(prev) = prev_pt {
+                        let frac = idx as f32 / (samples.len() - 1) as f32;
+                        let col = lerp_color(c.panel, lerp_color(c.muted, AMBER, 0.55), frac * frac);
+                        let pen = CreatePen(PS_SOLID, aa_stroke, col);
+                        if !pen.is_null() {
+                            let old_pen = SelectObject(dc, pen);
+                            MoveToEx(dc, prev.x, prev.y, null_mut());
+                            LineTo(dc, p.x, p.y);
+                            SelectObject(dc, old_pen);
+                            DeleteObject(pen);
+                        }
                     }
+                    prev_pt = Some(p);
                 }
             } else {
+                let (lx, ly) = ground(jump.to as f32 - cam);
                 let post_s = (age - flight).as_secs_f32();
-                if post_s < 0.42 {
+                if post_s < 0.42 && jump.bullseye_ripple_start().is_none_or(|t| now < t) {
                     let rp = (post_s / 0.42).clamp(0.0, 1.0);
                     let ease = 1.0 - (1.0 - rp).powi(3);
-                    let (lx, ly) = ground(jump.to as f32 - cam);
-                    let base_col = if jump.bullseye { AMBER } else { c.muted };
                     stroke_diamond(
                         lx,
                         ly,
                         tile * (0.16 + 0.72 * ease),
-                        lerp_color(base_col, c.chip, rp * rp),
+                        lerp_color(c.muted, c.chip, rp * rp),
+                        aa_stroke,
                     );
-                    if jump.bullseye {
-                        stroke_diamond(
-                            lx,
-                            ly,
-                            tile * (0.10 + 0.46 * ease),
-                            lerp_color(AMBER, c.chip, rp),
-                        );
+                }
+                if let Some(b_start) = jump.bullseye_ripple_start() {
+                    if now >= b_start {
+                        let bs = now.saturating_duration_since(b_start).as_secs_f32();
+                        let b_dur = Jump::BULLSEYE_DURATION.as_secs_f32();
+                        if bs < b_dur {
+                            let rp = (bs / b_dur).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - rp).powi(3);
+                            stroke_diamond(
+                                lx,
+                                ly,
+                                tile * (0.16 + 0.72 * ease),
+                                lerp_color(AMBER, c.chip, rp * rp),
+                                aa_stroke,
+                            );
+                            stroke_diamond(
+                                lx,
+                                ly,
+                                tile * (0.10 + 0.46 * ease),
+                                lerp_color(AMBER, c.chip, rp),
+                                aa_stroke,
+                            );
+                        }
                     }
                 }
             }
@@ -971,13 +1066,23 @@ impl Scene {
         if charge_t > 0.02 {
             let phase_s = now.saturating_duration_since(self.transition).as_secs_f32();
             let pulse = 0.5 + 0.5 * (phase_s * 5.0).sin();
-            let ring_r = tile * (0.26 + 0.10 * charge_t + 0.04 * pulse * charge_t);
+            let ring_r = tile * (0.26 + 0.10 * charge_t + 0.045 * pulse * charge_t);
             stroke_diamond(
                 gx,
                 gy,
                 ring_r,
-                lerp_color(c.chip, AMBER, 0.72 * charge_t),
+                lerp_color(c.chip, AMBER, 0.78 * charge_t),
+                aa_stroke,
             );
+            if charge_t > 0.25 {
+                stroke_diamond(
+                    gx,
+                    gy,
+                    ring_r * (0.68 + 0.08 * (1.0 - pulse)),
+                    lerp_color(c.chip, AMBER, 0.38 * charge_t),
+                    1,
+                );
+            }
         }
 
         // Ground shadow beneath the pawn.
@@ -1051,6 +1156,14 @@ struct BackBuffer {
     h: i32,
 }
 
+fn grow_capacity(needed: i32, current: i32) -> i32 {
+    if needed <= current {
+        current
+    } else {
+        ((needed + 511) & !511).max(current)
+    }
+}
+
 impl BackBuffer {
     const fn empty() -> Self {
         Self {
@@ -1063,7 +1176,7 @@ impl BackBuffer {
     }
     unsafe fn release(&mut self) {
         if !self.dc.is_null() {
-            if !self.old.is_null() {
+            if !self.old.is_null() && self.old as isize != -1 {
                 SelectObject(self.dc, self.old);
             }
             DeleteDC(self.dc);
@@ -1075,8 +1188,8 @@ impl BackBuffer {
     }
     unsafe fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> Option<HDC> {
         if self.dc.is_null() || w > self.w || h > self.h {
-            let nw = w.max(self.w);
-            let nh = h.max(self.h);
+            let nw = grow_capacity(w, self.w);
+            let nh = grow_capacity(h, self.h);
             self.release();
             let dc = CreateCompatibleDC(ref_dc);
             let bmp = CreateCompatibleBitmap(ref_dc, nw, nh);
@@ -1090,7 +1203,7 @@ impl BackBuffer {
                 return None;
             }
             let old = SelectObject(dc, bmp);
-            if old.is_null() {
+            if old.is_null() || old as isize == -1 {
                 DeleteObject(bmp);
                 DeleteDC(dc);
                 return None;
@@ -1127,7 +1240,7 @@ impl DibSurface {
     }
     unsafe fn release(&mut self) {
         if !self.dc.is_null() {
-            if !self.old.is_null() {
+            if !self.old.is_null() && self.old as isize != -1 {
                 SelectObject(self.dc, self.old);
             }
             DeleteDC(self.dc);
@@ -1139,8 +1252,8 @@ impl DibSurface {
     }
     unsafe fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> bool {
         if self.dc.is_null() || w > self.w || h > self.h {
-            let nw = w.max(self.w);
-            let nh = h.max(self.h);
+            let nw = grow_capacity(w, self.w);
+            let nh = grow_capacity(h, self.h);
             self.release();
             let dc = CreateCompatibleDC(ref_dc);
             if dc.is_null() {
@@ -1168,7 +1281,7 @@ impl DibSurface {
                 return false;
             }
             let old = SelectObject(dc, bmp);
-            if old.is_null() {
+            if old.is_null() || old as isize == -1 {
                 DeleteObject(bmp);
                 DeleteDC(dc);
                 return false;
@@ -1205,6 +1318,88 @@ struct DiagramBuffer {
     cache: Option<DiagramCacheKey>,
 }
 
+#[inline]
+fn downsample_2x_row_scalar(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
+    for (x, out) in dst.iter_mut().enumerate() {
+        let x2 = 2 * x;
+        let p00 = r0[x2];
+        let p01 = r0[x2 + 1];
+        let p10 = r1[x2];
+        let p11 = r1[x2 + 1];
+        let rb = ((p00 & 0x00ff_00ff)
+            + (p01 & 0x00ff_00ff)
+            + (p10 & 0x00ff_00ff)
+            + (p11 & 0x00ff_00ff)
+            + 0x0002_0002)
+            >> 2;
+        let g = (((p00 >> 8) & 0x0000_00ff)
+            + ((p01 >> 8) & 0x0000_00ff)
+            + ((p10 >> 8) & 0x0000_00ff)
+            + ((p11 >> 8) & 0x0000_00ff)
+            + 2)
+            >> 2;
+        *out = (rb & 0x00ff_00ff) | ((g & 0x0000_00ff) << 8);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample_2x_row_avx2(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let w = dst.len();
+    let mask_rb = _mm256_set1_epi32(0x00ff_00ffu32 as i32);
+    let mask_g = _mm256_set1_epi32(0x0000_00ff);
+    let two_rb = _mm256_set1_epi32(0x0002_0002);
+    let two_g = _mm256_set1_epi32(2);
+    let even_idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    let mut x = 0usize;
+    while x + 4 <= w {
+        let x2 = 2 * x;
+        let a = _mm256_loadu_si256(r0.as_ptr().add(x2).cast());
+        let b = _mm256_loadu_si256(r1.as_ptr().add(x2).cast());
+
+        let rb_v = _mm256_add_epi16(_mm256_and_si256(a, mask_rb), _mm256_and_si256(b, mask_rb));
+        let rb_swap = _mm256_shuffle_epi32::<0b10_11_00_01>(rb_v);
+        let rb_sum = _mm256_add_epi16(_mm256_add_epi16(rb_v, rb_swap), two_rb);
+        let rb = _mm256_and_si256(_mm256_srli_epi16::<2>(rb_sum), mask_rb);
+
+        let ga = _mm256_and_si256(_mm256_srli_epi32::<8>(a), mask_g);
+        let gb = _mm256_and_si256(_mm256_srli_epi32::<8>(b), mask_g);
+        let g_v = _mm256_add_epi32(ga, gb);
+        let g_swap = _mm256_shuffle_epi32::<0b10_11_00_01>(g_v);
+        let g = _mm256_slli_epi32::<8>(_mm256_srli_epi32::<2>(_mm256_add_epi32(
+            _mm256_add_epi32(g_v, g_swap),
+            two_g,
+        )));
+
+        let combined = _mm256_or_si256(rb, g);
+        let packed = _mm256_permutevar8x32_epi32(combined, even_idx);
+        _mm_storeu_si128(
+            dst.as_mut_ptr().add(x).cast(),
+            _mm256_castsi256_si128(packed),
+        );
+        x += 4;
+    }
+    if x < w {
+        downsample_2x_row_scalar(&r0[2 * x..], &r1[2 * x..], &mut dst[x..]);
+    }
+}
+
+fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32], avx2: bool) {
+    let need = dst.len() * 2;
+    assert!(r0.len() >= need && r1.len() >= need);
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support and slice bounds verified above.
+        unsafe {
+            downsample_2x_row_avx2(r0, r1, dst);
+        }
+        return;
+    }
+    let _ = avx2;
+    downsample_2x_row_scalar(r0, r1, dst);
+}
+
 impl DiagramBuffer {
     const fn empty() -> Self {
         Self {
@@ -1232,35 +1427,23 @@ impl DiagramBuffer {
         }
     }
     unsafe fn downsample_2x(&self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 || self.ss.w < w * 2 || self.ss.h < h * 2 || self.out.w < w || self.out.h < h {
+            return;
+        }
         let ss_stride = self.ss.w as usize;
         let out_stride = self.out.w as usize;
         let w = w as usize;
         let h = h as usize;
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
         GdiFlush();
         for y in 0..h {
             let r0 = std::slice::from_raw_parts(self.ss.bits.add((2 * y) * ss_stride), w * 2);
             let r1 = std::slice::from_raw_parts(self.ss.bits.add((2 * y + 1) * ss_stride), w * 2);
             let dst = std::slice::from_raw_parts_mut(self.out.bits.add(y * out_stride), w);
-            for (x, out) in dst.iter_mut().enumerate() {
-                let x2 = 2 * x;
-                let p00 = r0[x2];
-                let p01 = r0[x2 + 1];
-                let p10 = r1[x2];
-                let p11 = r1[x2 + 1];
-                let rb = ((p00 & 0x00ff_00ff)
-                    + (p01 & 0x00ff_00ff)
-                    + (p10 & 0x00ff_00ff)
-                    + (p11 & 0x00ff_00ff)
-                    + 0x0002_0002)
-                    >> 2;
-                let g = (((p00 >> 8) & 0x0000_00ff)
-                    + ((p01 >> 8) & 0x0000_00ff)
-                    + ((p10 >> 8) & 0x0000_00ff)
-                    + ((p11 >> 8) & 0x0000_00ff)
-                    + 2)
-                    >> 2;
-                *out = (rb & 0x00ff_00ff) | ((g & 0x0000_00ff) << 8);
-            }
+            downsample_2x_row(r0, r1, dst, avx2);
         }
     }
 }
@@ -1268,6 +1451,7 @@ impl DiagramBuffer {
 thread_local! {
     static BACKBUF: RefCell<BackBuffer> = const { RefCell::new(BackBuffer::empty()) };
     static DIAGRAM_BUF: RefCell<DiagramBuffer> = const { RefCell::new(DiagramBuffer::empty()) };
+    static LEDGER_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
 pub unsafe fn release_buffers() {
@@ -1299,6 +1483,34 @@ unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
 }
 
 unsafe fn paint_region(scene: &Scene, dc: HDC, dirty: RECT) {
+    let board = scene.layout.diagram_pixels();
+    let diagram_only = !scene.fast_resize
+        && dirty.left >= board.left
+        && dirty.top >= board.top
+        && dirty.right <= board.right
+        && dirty.bottom <= board.bottom
+        && (board.right - board.left) <= 1600
+        && (board.bottom - board.top) <= 1200;
+    if diagram_only {
+        // DiagramBuffer already renders into its own offscreen DIB and BitBlts atomically;
+        // avoid a redundant BACKBUF clear + double BitBlt on every jump/charging frame.
+        let (t, pose) = animation_frame(
+            scene.motion,
+            scene.frame_time,
+            scene.transition,
+            scene.landing,
+        );
+        let amount = if scene.motion {
+            spring_curve(t * ENTRY_DURATION.as_secs_f32(), 0.36, 0.80)
+        } else {
+            1.
+        };
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        scene.draw_diagram_aa(dc, scene.layout.diagram(), amount, pose, scene.frame_time);
+        RestoreDC(dc, saved);
+        return;
+    }
     with_backbuffer(dc, dirty, |target| scene.draw(target, dirty));
 }
 
@@ -1342,6 +1554,30 @@ unsafe fn chamfered_polygon(dc: HDC, r: RECT, cut: i32, fill_color: u32, stroke_
     Polygon(dc, pts.as_ptr(), 5);
 }
 
+unsafe fn chamfered_outline(dc: HDC, r: RECT, cut: i32, stroke_color: u32) {
+    if r.right - r.left < 3 || r.bottom - r.top < 3 {
+        return;
+    }
+    let cut = cut
+        .min((r.right - r.left) / 3)
+        .min((r.bottom - r.top) / 3)
+        .max(1);
+    let pts = [
+        POINT { x: r.left, y: r.top },
+        POINT { x: r.right - 1, y: r.top },
+        POINT { x: r.right - 1, y: r.bottom - cut },
+        POINT { x: r.right - cut, y: r.bottom - 1 },
+        POINT { x: r.left, y: r.bottom - 1 },
+    ];
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    SetDCPenColor(dc, stroke_color);
+    Polygon(dc, pts.as_ptr(), 5);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+}
+
+const ODS_NOFOCUSRECT: u32 = 0x0200;
+
 unsafe fn draw_theme_slider(
     dc: HDC,
     r: RECT,
@@ -1356,6 +1592,8 @@ unsafe fn draw_theme_slider(
     let cut = s.layout.px(10);
     let border = if off {
         c.rule
+    } else if focus {
+        AMBER
     } else {
         lerp_color(c.ink, AMBER, 0.55 * hover)
     };
@@ -1397,12 +1635,13 @@ unsafe fn draw_theme_slider(
         right: tr,
         bottom: r.bottom - pad - v_inset,
     };
-    let thumb_cut = s
-        .layout
-        .px(6)
-        .min((tr - tl) / 3)
-        .min((thumb_rect.bottom - thumb_rect.top).max(3) / 3)
-        .max(1);
+    // Concentrically match the outer chamfer when resting on the right ("深色") side.
+    let right_cut = (cut - pad).max(3);
+    let left_cut = s.layout.px(4).max(2);
+    let blend = s.theme_thumb.value.clamp(0.0, 1.0);
+    let thumb_cut = (left_cut as f32 + (right_cut - left_cut) as f32 * blend)
+        .round()
+        .clamp(1.0, ((thumb_rect.bottom - thumb_rect.top).max(3) / 2) as f32) as i32;
     let thumb_color = if off { c.chip } else { AMBER };
     chamfered_polygon(
         dc,
@@ -1440,14 +1679,6 @@ unsafe fn draw_theme_slider(
     label(dc, left_rect, s.fonts.small, active_text, "浅色", DT_CENTER);
     label(dc, right_rect, s.fonts.small, active_text, "深色", DT_CENTER);
     RestoreDC(dc, saved);
-
-    if focus {
-        let inset = s.layout.px(5);
-        DrawFocusRect(
-            dc,
-            &rect(inset, inset, r.right - 2 * inset, r.bottom - 2 * inset),
-        );
-    }
 }
 
 pub unsafe fn button(d: &DRAWITEMSTRUCT) {
@@ -1457,7 +1688,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             return;
         };
         let off = d.itemState & ODS_DISABLED != 0;
-        let focus = d.itemState & ODS_FOCUS != 0;
+        let focus = (d.itemState & ODS_FOCUS != 0) && (d.itemState & ODS_NOFOCUSRECT == 0);
         let selected = d.itemState & ODS_SELECTED != 0;
         let anim = s.buttons.get(&id).copied().unwrap_or_default();
         let hover = if off {
@@ -1494,14 +1725,22 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                 right: (r.right - shrink).max(r.left + shrink + 4),
                 bottom: (r.bottom - shrink).max(r.top + shrink + 4),
             };
+            let mut buf = [0u16; 128];
+            let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
+            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            let copied = id == Id::LogCopy && text == "已复制";
             let rest_fill = if off {
                 c.chip
+            } else if copied {
+                AMBER
             } else if dark {
                 rgb(0x292824)
             } else {
                 c.chip
             };
-            let hover_fill = if dark {
+            let hover_fill = if copied {
+                AMBER
+            } else if dark {
                 rgb(0x36342e)
             } else {
                 lerp_color(c.chip, c.ink, 0.08)
@@ -1512,7 +1751,13 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                 let hovered = lerp_color(rest_fill, hover_fill, hover);
                 lerp_color(hovered, AMBER, press)
             };
-            let rest_border = if off || zoom { c.rule } else { c.ink };
+            let rest_border = if copied {
+                AMBER
+            } else if off || zoom {
+                c.rule
+            } else {
+                c.ink
+            };
             let border = if off {
                 c.rule
             } else {
@@ -1529,10 +1774,10 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     AMBER,
                 );
             }
-            let mut buf = [0u16; 128];
-            let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
             let rest_text = if off {
                 c.muted
+            } else if copied {
+                rgb(0x171714)
             } else if dark {
                 rgb(0xfffefa)
             } else {
@@ -1544,19 +1789,16 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                 lerp_color(rest_text, rgb(0x181815), press)
             };
             let font = if zoom { s.fonts.small } else { s.fonts.strong };
-            label(
-                dc,
-                br,
-                font,
-                text_color,
-                &String::from_utf16_lossy(&buf[..n as usize]),
-                DT_CENTER,
-            );
+            label(dc, br, font, text_color, &text, DT_CENTER);
             if focus {
-                let inset = s.layout.px(if zoom { 3 } else { 5 }) + shrink;
-                DrawFocusRect(
+                let inset = s.layout.px(if zoom { 2 } else { 3 }) + shrink;
+                let w = (r.right - r.left - 2 * inset).max(4);
+                let h = (r.bottom - r.top - 2 * inset).max(4);
+                chamfered_outline(
                     dc,
-                    &rect(inset, inset, r.right - 2 * inset, r.bottom - 2 * inset),
+                    rect(r.left + inset, r.top + inset, w, h),
+                    (cut - inset).max(2),
+                    AMBER,
                 );
             }
         });
@@ -1595,7 +1837,7 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
             r,
             font,
             c.ink,
-            &String::from_utf16_lossy(&buf[..n as usize]),
+            &String::from_utf16_lossy(&buf[..n.max(0) as usize]),
             if right_align { DT_RIGHT } else { DT_LEFT },
         );
         SelectObject(dc, old_font);
@@ -1608,14 +1850,23 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     } else {
         ('0'..='9').map(|d| char_width(dc, d)).max().unwrap_or(0)
     };
-    let widths: Vec<i32> = roller
-        .slots
-        .iter()
-        .map(|slot| match slot {
+    let mut stack_widths = [0i32; 32];
+    let mut heap_widths = Vec::new();
+    let widths: &[i32] = if roller.slots.len() <= stack_widths.len() {
+        for (dst, slot) in stack_widths.iter_mut().zip(&roller.slots) {
+            *dst = match slot {
+                Slot::Digit(_) => digit_w,
+                Slot::Static(ch) => char_width(dc, *ch),
+            };
+        }
+        &stack_widths[..roller.slots.len()]
+    } else {
+        heap_widths.extend(roller.slots.iter().map(|slot| match slot {
             Slot::Digit(_) => digit_w,
             Slot::Static(ch) => char_width(dc, *ch),
-        })
-        .collect();
+        }));
+        &heap_widths
+    };
     let total_w: i32 = widths.iter().sum();
     let mut slot_x = if right_align {
         r.right - total_w
@@ -1627,12 +1878,19 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     let clip_bottom = (base_y + line_h).min(r.bottom);
     let pitch = line_h + s.layout.px(2).max(2);
 
-    for (slot, &slot_w) in roller.slots.iter().zip(&widths) {
+    for (slot, &slot_w) in roller.slots.iter().zip(widths) {
         match slot {
             Slot::Static(ch) => {
                 let mut utf16 = [0u16; 2];
                 let slice = ch.encode_utf16(&mut utf16);
-                SetTextColor(dc, c.ink);
+                SetTextColor(
+                    dc,
+                    if *ch == '—' {
+                        lerp_color(c.muted, c.rule, 0.25)
+                    } else {
+                        c.ink
+                    },
+                );
                 let mut sr = rect(slot_x, base_y, slot_w, line_h);
                 DrawTextW(
                     dc,
@@ -1726,7 +1984,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     rect(
                         r.left + 1,
                         r.top + 1,
-                        s.layout.px(4).max(2),
+                        s.layout.px(3).max(2),
                         (r.bottom - r.top - 2).max(1),
                     ),
                     left_bar,
@@ -1745,14 +2003,14 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     );
                 }
             }
-            let dy = ((1.0 - slide_t) * s.layout.px(4) as f32).round() as i32;
+            let dy = ((1.0 - slide_t) * s.layout.px(3) as f32).round() as i32;
             let tr = rect(
                 r.left + s.layout.px(6),
                 r.top + dy,
                 (r.right - r.left - s.layout.px(12)).max(1),
                 (r.bottom - r.top).max(1),
             );
-            let fg_fade = lerp_color(bg, fg, slide_t);
+            let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
             label(mem, tr, s.fonts.strong, fg_fade, &text, DT_CENTER);
         });
     });
@@ -1854,20 +2112,22 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
                     s.layout.px(2).max(2),
                     if disabled { c.muted } else { rgb(0x171714) },
                 );
-                let old_pen = SelectObject(mem, pen);
-                MoveToEx(mem, p0.x, p0.y, null_mut());
-                let seg1 = (chk * 2.0).clamp(0.0, 1.0);
-                let mx = p0.x + ((p1.x - p0.x) as f32 * seg1).round() as i32;
-                let my = p0.y + ((p1.y - p0.y) as f32 * seg1).round() as i32;
-                LineTo(mem, mx, my);
-                if chk > 0.5 {
-                    let seg2 = ((chk - 0.5) * 2.0).clamp(0.0, 1.0);
-                    let ex = p1.x + ((p2.x - p1.x) as f32 * seg2).round() as i32;
-                    let ey = p1.y + ((p2.y - p1.y) as f32 * seg2).round() as i32;
-                    LineTo(mem, ex, ey);
+                if !pen.is_null() {
+                    let old_pen = SelectObject(mem, pen);
+                    MoveToEx(mem, p0.x, p0.y, null_mut());
+                    let seg1 = (chk * 2.0).clamp(0.0, 1.0);
+                    let mx = p0.x + ((p1.x - p0.x) as f32 * seg1).round() as i32;
+                    let my = p0.y + ((p1.y - p0.y) as f32 * seg1).round() as i32;
+                    LineTo(mem, mx, my);
+                    if chk > 0.5 {
+                        let seg2 = ((chk - 0.5) * 2.0).clamp(0.0, 1.0);
+                        let ex = p1.x + ((p2.x - p1.x) as f32 * seg2).round() as i32;
+                        let ey = p1.y + ((p2.y - p1.y) as f32 * seg2).round() as i32;
+                        LineTo(mem, ex, ey);
+                    }
+                    SelectObject(mem, old_pen);
+                    DeleteObject(pen);
                 }
-                SelectObject(mem, old_pen);
-                DeleteObject(pen);
             }
             let tx = bx + sz + s.layout.px(9);
             let tr = rect(
@@ -1886,14 +2146,16 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
             );
             if focused {
                 let inset = s.layout.px(2);
-                DrawFocusRect(
+                chamfered_outline(
                     mem,
-                    &rect(
+                    rect(
                         tx - inset,
                         r.top + inset,
                         (r.right - tx).max(4),
                         (r.bottom - r.top - 2 * inset).max(4),
                     ),
+                    s.layout.px(4),
+                    AMBER,
                 );
             }
         });
@@ -1906,10 +2168,11 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r);
         let sel = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+        let dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+        let mut buf = [0u16; 128];
         let text = if sel >= 0 {
             let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, sel as usize, 0);
-            if len > 0 && len < 256 {
-                let mut buf = vec![0u16; len as usize + 1];
+            if len > 0 && (len as usize) < buf.len() {
                 let got = SendMessageW(hwnd, CB_GETLBTEXT, sel as usize, buf.as_mut_ptr() as isize);
                 if got > 0 {
                     String::from_utf16_lossy(&buf[..got as usize])
@@ -1940,10 +2203,12 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             let bg = if disabled {
                 c.chip
             } else {
-                lerp_color(c.chip, hover_fill, hover)
+                lerp_color(c.chip, hover_fill, if dropped { 1.0 } else { hover })
             };
             let border = if disabled {
                 c.rule
+            } else if dropped {
+                AMBER
             } else {
                 lerp_color(c.ink, AMBER, (hover * 0.65 + press * 0.35).clamp(0.0, 1.0))
             };
@@ -1967,22 +2232,23 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             let cy = (r.top + r.bottom) / 2;
             let aw = s.layout.px(4).max(3);
             let ah = s.layout.px(3).max(2);
-            let tri = [
-                POINT {
-                    x: cx - aw,
-                    y: cy - ah / 2,
-                },
-                POINT {
-                    x: cx + aw,
-                    y: cy - ah / 2,
-                },
-                POINT {
-                    x: cx,
-                    y: cy + ah,
-                },
-            ];
+            let tri = if dropped {
+                [
+                    POINT { x: cx - aw, y: cy + ah / 2 },
+                    POINT { x: cx + aw, y: cy + ah / 2 },
+                    POINT { x: cx, y: cy - ah },
+                ]
+            } else {
+                [
+                    POINT { x: cx - aw, y: cy - ah / 2 },
+                    POINT { x: cx + aw, y: cy - ah / 2 },
+                    POINT { x: cx, y: cy + ah },
+                ]
+            };
             let arrow_col = if disabled {
                 c.muted
+            } else if dropped {
+                AMBER
             } else {
                 lerp_color(c.ink, AMBER, hover * 0.7)
             };
@@ -1992,12 +2258,72 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             SetDCBrushColor(mem, arrow_col);
             Polygon(mem, tri.as_ptr(), 3);
             if focused {
-                let inset = s.layout.px(3);
-                DrawFocusRect(
+                let inset = s.layout.px(2);
+                let w = (r.right - r.left - 2 * inset).max(4);
+                let h = (r.bottom - r.top - 2 * inset).max(4);
+                chamfered_outline(
                     mem,
-                    &rect(inset, inset, r.right - 2 * inset, r.bottom - 2 * inset),
+                    rect(r.left + inset, r.top + inset, w, h),
+                    s.layout.px(6),
+                    AMBER,
                 );
             }
+        });
+    });
+}
+
+pub unsafe fn combo_item(d: &DRAWITEMSTRUCT) {
+    if d.itemID == u32::MAX {
+        return;
+    }
+    SCENE.with_borrow(|s| {
+        let Some(s) = s else { return };
+        let mut buf = [0u16; 128];
+        let len = SendMessageW(d.hwndItem, CB_GETLBTEXTLEN, d.itemID as usize, 0);
+        let text = if len > 0 && (len as usize) < buf.len() {
+            let got = SendMessageW(
+                d.hwndItem,
+                CB_GETLBTEXT,
+                d.itemID as usize,
+                buf.as_mut_ptr() as isize,
+            );
+            if got > 0 {
+                String::from_utf16_lossy(&buf[..got as usize])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let r = d.rcItem;
+        let selected = d.itemState & ODS_SELECTED != 0;
+        let current = SendMessageW(d.hwndItem, CB_GETCURSEL, 0, 0) == d.itemID as isize;
+        let c = s.colors;
+        with_backbuffer(d.hDC, r, |mem| {
+            let bg = if selected { AMBER } else { c.panel };
+            let fg = if selected { rgb(0x171714) } else { c.ink };
+            fill(mem, r, bg);
+            if selected || current {
+                let bar_w = s.layout.px(3).max(2);
+                let pad_y = s.layout.px(3).max(2);
+                fill(
+                    mem,
+                    rect(
+                        r.left + s.layout.px(2),
+                        r.top + pad_y,
+                        bar_w,
+                        (r.bottom - r.top - 2 * pad_y).max(1),
+                    ),
+                    if selected { rgb(0x171714) } else { AMBER },
+                );
+            }
+            let tr = rect(
+                r.left + s.layout.px(11),
+                r.top,
+                (r.right - r.left - s.layout.px(18)).max(1),
+                (r.bottom - r.top).max(1),
+            );
+            label(mem, tr, s.fonts.body, fg, &text, DT_LEFT);
         });
     });
 }
@@ -2012,55 +2338,49 @@ pub unsafe fn ledger_item(d: &DRAWITEMSTRUCT) {
         if !(0..=4096).contains(&len) {
             return;
         }
-        let mut buf = vec![0u16; len as usize + 1];
-        let got = SendMessageW(
-            d.hwndItem,
-            LB_GETTEXT,
-            d.itemID as usize,
-            buf.as_mut_ptr() as isize,
-        );
-        if got < 0 {
-            return;
-        }
-        let text = String::from_utf16_lossy(&buf[..got as usize]);
-        let r = d.rcItem;
-        let c = s.colors;
-        let selected = d.itemState & ODS_SELECTED != 0;
-        let even = d.itemID.is_multiple_of(2);
-        let zebra = if even {
-            c.panel
-        } else {
-            lerp_color(c.panel, c.paper, 0.36)
-        };
-        let bg = if selected {
-            lerp_color(zebra, AMBER, 0.22)
-        } else {
-            zebra
-        };
-        let sage = rgb(0x6e9e82);
-        let mut bar_col = if selected {
-            AMBER
-        } else if text.contains("本局结束")
-            || text.contains("失败")
-            || text.contains("退出")
-            || text.contains("无法")
-            || text.contains("遮挡")
-            || text.contains("断开")
-        {
-            ALERT
-        } else if text.starts_with("第 ") && text.contains("已落地") {
-            AMBER
-        } else if text.contains("已找到") || text.contains("通过") || text.contains("识别后端") {
-            sage
-        } else {
-            c.rule
-        };
-        let mut fg = c.ink;
-        let mut slide_x = 0;
-        if s.motion {
-            if let Some((_, added_at, item_text)) = s.log_items.get(d.itemID as usize) {
-                if item_text == &text {
-                    let age = s.frame_time.saturating_duration_since(*added_at).as_secs_f32();
+        LEDGER_WBUF.with_borrow_mut(|buf| {
+            let needed = len as usize + 1;
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            let got = SendMessageW(
+                d.hwndItem,
+                LB_GETTEXT,
+                d.itemID as usize,
+                buf.as_mut_ptr() as isize,
+            );
+            if got < 0 {
+                return;
+            }
+            let got_len = (got as usize).min(len as usize);
+            let r = d.rcItem;
+            let c = s.colors;
+            let selected = d.itemState & ODS_SELECTED != 0;
+            let even = d.itemID.is_multiple_of(2);
+            let zebra = if even {
+                c.panel
+            } else {
+                lerp_color(c.panel, c.paper, 0.36)
+            };
+            let bg = if selected {
+                lerp_color(zebra, AMBER, 0.22)
+            } else {
+                zebra
+            };
+            let entry = s.log_items.get(d.itemID as usize).copied();
+            let mut bar_col = if selected {
+                AMBER
+            } else {
+                entry
+                    .map(|(_, _, tone)| tone)
+                    .unwrap_or(LogTone::Normal)
+                    .bar_color(c.rule)
+            };
+            let mut fg = c.ink;
+            let mut slide_x = 0;
+            if s.motion {
+                if let Some((_, added_at, _)) = entry {
+                    let age = s.frame_time.saturating_duration_since(added_at).as_secs_f32();
                     if age < 0.22 {
                         let p = age / 0.22;
                         let ease = 1.0 - (1.0 - p).powi(3);
@@ -2070,39 +2390,38 @@ pub unsafe fn ledger_item(d: &DRAWITEMSTRUCT) {
                     }
                 }
             }
-        }
-        with_backbuffer(d.hDC, r, |mem| {
-            fill(mem, r, bg);
-            let bar_w = s.layout.px(3).max(2);
-            let pad_y = s.layout.px(2).max(1);
-            fill(
-                mem,
-                rect(
-                    r.left + s.layout.px(2),
-                    r.top + pad_y,
-                    bar_w,
-                    (r.bottom - r.top - 2 * pad_y).max(1),
-                ),
-                bar_col,
-            );
-            let mut tr = rect(
-                r.left + s.layout.px(11) + slide_x,
-                r.top,
-                (r.right - r.left - s.layout.px(15) - slide_x).max(1),
-                (r.bottom - r.top).max(1),
-            );
-            let old_font = SelectObject(mem, s.fonts.log);
-            SetBkMode(mem, TRANSPARENT as i32);
-            SetTextColor(mem, fg);
-            let wtext = wide(&text);
-            DrawTextW(
-                mem,
-                wtext.as_ptr(),
-                (wtext.len() - 1) as i32,
-                &mut tr,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(mem, old_font);
+            with_backbuffer(d.hDC, r, |mem| {
+                fill(mem, r, bg);
+                let bar_w = s.layout.px(3).max(2);
+                let pad_y = s.layout.px(2).max(1);
+                fill(
+                    mem,
+                    rect(
+                        r.left + s.layout.px(2),
+                        r.top + pad_y,
+                        bar_w,
+                        (r.bottom - r.top - 2 * pad_y).max(1),
+                    ),
+                    bar_col,
+                );
+                let mut tr = rect(
+                    r.left + s.layout.px(11) + slide_x,
+                    r.top,
+                    (r.right - r.left - s.layout.px(15) - slide_x).max(1),
+                    (r.bottom - r.top).max(1),
+                );
+                let old_font = SelectObject(mem, s.fonts.log);
+                SetBkMode(mem, TRANSPARENT as i32);
+                SetTextColor(mem, fg);
+                DrawTextW(
+                    mem,
+                    buf.as_ptr(),
+                    got_len as i32,
+                    &mut tr,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(mem, old_font);
+            });
         });
     });
 }
@@ -2153,5 +2472,52 @@ mod tests {
         );
         assert_eq!(lerp_color(light.paper, light.ink, 0.0), light.paper);
         assert_eq!(lerp_color(light.paper, light.ink, 1.0), light.ink);
+    }
+
+    #[test]
+    fn downsample_2x_avx2_matches_scalar_bit_exact() {
+        for w in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65] {
+            let r0: Vec<u32> = (0..w * 2)
+                .map(|i| {
+                    let b = ((i * 73 + 17) & 0xff) as u32;
+                    let g = ((i * 131 + 29) & 0xff) as u32;
+                    let r = ((i * 197 + 53) & 0xff) as u32;
+                    let a = ((i * 41) & 0xff) as u32;
+                    b | (g << 8) | (r << 16) | (a << 24)
+                })
+                .collect();
+            let r1: Vec<u32> = (0..w * 2)
+                .map(|i| {
+                    let b = ((i * 59 + 211) & 0xff) as u32;
+                    let g = ((i * 89 + 11) & 0xff) as u32;
+                    let r = ((i * 23 + 251) & 0xff) as u32;
+                    let a = 0xff;
+                    b | (g << 8) | (r << 16) | (a << 24)
+                })
+                .collect();
+            let mut expected = vec![0u32; w];
+            let mut actual = vec![0u32; w];
+            downsample_2x_row_scalar(&r0, &r1, &mut expected);
+            #[cfg(target_arch = "x86_64")]
+            let avx2 = is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let avx2 = false;
+            downsample_2x_row(&r0, &r1, &mut actual, avx2);
+            assert_eq!(actual, expected, "width={w}");
+        }
+    }
+
+    #[test]
+    fn log_tone_classification_matches_semantics() {
+        assert_eq!(
+            LogTone::classify("第 3 跳　已落地　分数 12　蓄力 420 ms"),
+            LogTone::Landed
+        );
+        assert_eq!(
+            LogTone::classify("第 4 跳　本局结束　分数 12　蓄力 510 ms"),
+            LogTone::Alert
+        );
+        assert_eq!(LogTone::classify("本轮实际识别后端：simd"), LogTone::Info);
+        assert_eq!(LogTone::classify("已暂停，可以切换窗口。"), LogTone::Normal);
     }
 }

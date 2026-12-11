@@ -1,5 +1,5 @@
 //! Binary masks stored in horizontal words. The morphology kernels visit 64 pixels at once.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Mask {
     width: usize,
     height: usize,
@@ -15,6 +15,8 @@ pub(crate) struct RegionScratch {
     exterior: Vec<bool>,
     ids: Vec<usize>,
     labels: Vec<i32>,
+    span_heads: Vec<u32>,
+    span_next: Vec<u32>,
 }
 
 pub(crate) struct PieceRegions {
@@ -60,12 +62,177 @@ impl PieceRegions {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_pixels_avx2(pixels: &[u8], width: usize, bits: &mut Vec<u64>) {
+    use std::arch::x86_64::*;
+    let zero256 = _mm256_setzero_si256();
+    let zero128 = _mm_setzero_si128();
+    for row in pixels.chunks_exact(width) {
+        for word in row.chunks(64) {
+            let mut value = 0u64;
+            let mut start = 0usize;
+            for lane in word.as_chunks::<32>().0 {
+                let v = _mm256_loadu_si256(lane.as_ptr().cast());
+                let nonzero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero256)) as u32);
+                value |= u64::from(nonzero) << start;
+                start += 32;
+            }
+            for lane in word[start..].as_chunks::<16>().0 {
+                let v = _mm_loadu_si128(lane.as_ptr().cast());
+                let nonzero = !_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero128)) as u16;
+                value |= u64::from(nonzero) << start;
+                start += 16;
+            }
+            for (i, &p) in word[start..].iter().enumerate() {
+                value |= u64::from(p != 0) << (start + i);
+            }
+            bits.push(value);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_le_threshold_avx2(pixels: &[u8], width: usize, thresh: u8, bits: &mut Vec<u64>) {
+    use std::arch::x86_64::*;
+    let vt256 = _mm256_set1_epi8(thresh as i8);
+    let vt128 = _mm_set1_epi8(thresh as i8);
+    for row in pixels.chunks_exact(width) {
+        for word in row.chunks(64) {
+            let mut value = 0u64;
+            let mut start = 0usize;
+            for lane in word.as_chunks::<32>().0 {
+                let v = _mm256_loadu_si256(lane.as_ptr().cast());
+                let le = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v, vt256), v)) as u32;
+                value |= u64::from(le) << start;
+                start += 32;
+            }
+            for lane in word[start..].as_chunks::<16>().0 {
+                let v = _mm_loadu_si128(lane.as_ptr().cast());
+                let le = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(v, vt128), v)) as u16;
+                value |= u64::from(le) << start;
+                start += 16;
+            }
+            for (i, &p) in word[start..].iter().enumerate() {
+                value |= u64::from(p <= thresh) << (start + i);
+            }
+            bits.push(value);
+        }
+    }
+}
+
 impl Mask {
-    pub(crate) fn from_pixels(pixels: &[u8], width: usize, height: usize) -> Self {
+    pub(crate) fn zeros(width: usize, height: usize) -> Self {
         let stride = width.div_ceil(64);
-        let mut bits = Vec::with_capacity(stride * height);
+        Self {
+            width,
+            height,
+            stride,
+            bits: vec![0u64; stride * height],
+        }
+    }
+
+    pub(crate) fn zeros_into(width: usize, height: usize, buf: &mut Vec<u64>) -> Self {
+        let stride = width.div_ceil(64);
+        let mut bits = std::mem::take(buf);
+        bits.clear();
+        bits.resize(stride * height, 0);
+        Self {
+            width,
+            height,
+            stride,
+            bits,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn row_words_mut(&mut self, y: usize) -> &mut [u64] {
+        &mut self.bits[y * self.stride..(y + 1) * self.stride]
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, x: usize, y: usize) -> bool {
+        (self.bits[y * self.stride + (x >> 6)] >> (x & 63)) & 1 != 0
+    }
+
+    pub(crate) fn from_le_threshold_into(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        thresh: u8,
+        buf: &mut Vec<u64>,
+    ) -> Self {
+        let stride = width.div_ceil(64);
+        let mut bits = std::mem::take(buf);
+        bits.clear();
+        bits.reserve(stride * height);
+        if width == 0 || height == 0 {
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
         #[cfg(target_arch = "x86_64")]
-        let has_avx2 = is_x86_feature_detected!("avx2");
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            unsafe { pack_le_threshold_avx2(pixels, width, thresh, &mut bits) };
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
+        for row in pixels.chunks_exact(width) {
+            for word in row.chunks(64) {
+                let mut value = 0u64;
+                for (i, &p) in word.iter().enumerate() {
+                    value |= u64::from(p <= thresh) << i;
+                }
+                bits.push(value);
+            }
+        }
+        Self {
+            width,
+            height,
+            stride,
+            bits,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bits.iter().all(|&w| w == 0)
+    }
+
+    pub(crate) fn from_pixels(pixels: &[u8], width: usize, height: usize) -> Self {
+        let mut bits = Vec::new();
+        Self::from_pixels_into(pixels, width, height, &mut bits)
+    }
+
+    pub(crate) fn from_pixels_into(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        buf: &mut Vec<u64>,
+    ) -> Self {
+        let stride = width.div_ceil(64);
+        let mut bits = std::mem::take(buf);
+        bits.clear();
+        bits.reserve(stride * height);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            unsafe { pack_pixels_avx2(pixels, width, &mut bits) };
+            return Self {
+                width,
+                height,
+                stride,
+                bits,
+            };
+        }
         for row in pixels.chunks_exact(width) {
             for word in row.chunks(64) {
                 let mut value = 0u64;
@@ -73,23 +240,12 @@ impl Mask {
                 #[cfg(target_arch = "x86_64")]
                 {
                     use std::arch::x86_64::*;
-                    if has_avx2 {
-                        for lane in word.as_chunks::<32>().0 {
-                            // AVX2 was detected above and each 32-byte load stays within `lane`.
-                            let nonzero = unsafe {
-                                let v = _mm256_loadu_si256(lane.as_ptr().cast());
-                                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256()))
-                                    as u32)
-                            };
-                            value |= u64::from(nonzero) << start;
-                            start += 32;
-                        }
-                    }
-                    for lane in word[start..].as_chunks::<16>().0 {
+                    let zero128 = unsafe { _mm_setzero_si128() };
+                    for lane in word.as_chunks::<16>().0 {
                         // SSE2 is part of x86-64. Each load is wholly inside this slice.
                         let nonzero = unsafe {
                             let v = _mm_loadu_si128(lane.as_ptr().cast());
-                            !_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) as u16
+                            !_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero128)) as u16
                         };
                         value |= u64::from(nonzero) << start;
                         start += 16;
@@ -109,14 +265,40 @@ impl Mask {
         }
     }
 
-    fn trim(&mut self) {
+    pub(crate) fn recycle(self, buf: &mut Vec<u64>) {
+        *buf = self.bits;
+    }
+
+    fn trim_rows(&mut self, y0: usize, y1: usize) {
         let tail = self.width % 64;
         if tail != 0 {
             let mask = (1u64 << tail) - 1;
-            for row in self.bits.chunks_exact_mut(self.stride) {
-                row[self.stride - 1] &= mask;
+            let stride = self.stride;
+            for row in self.bits[y0 * stride..y1 * stride].chunks_exact_mut(stride) {
+                row[stride - 1] &= mask;
             }
         }
+    }
+
+    fn trim(&mut self) {
+        self.trim_rows(0, self.height);
+    }
+
+    fn active_rows(&self) -> Option<(usize, usize)> {
+        let stride = self.stride;
+        if stride == 0 || self.height == 0 {
+            return None;
+        }
+        let first = self
+            .bits
+            .chunks_exact(stride)
+            .position(|row| row.iter().any(|&w| w != 0))?;
+        let last = self
+            .bits
+            .chunks_exact(stride)
+            .rposition(|row| row.iter().any(|&w| w != 0))
+            .unwrap();
+        Some((first, last + 1))
     }
 
     fn invert(&mut self) {
@@ -126,22 +308,40 @@ impl Mask {
 
     /// Grow a square by Chebyshev distance, doubling the covered interval at each pass.
     fn grow_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
-        scratch.resize(self.bits.len(), 0);
+        if radius == 0 {
+            return;
+        }
+        let Some((mut y0, mut y1)) = self.active_rows() else {
+            return;
+        };
+        let stride = self.stride;
+        let len = self.bits.len();
+        scratch.resize(len, 0);
+        // Keep `scratch` all-zero outside `[y0, y1)` so swaps preserve the zero-row invariant.
+        if y0 > 0 {
+            scratch[..y0 * stride].fill(0);
+        }
+        if y1 < self.height {
+            scratch[y1 * stride..].fill(0);
+        }
         let mut covered = 0;
         while covered < radius {
-            let shift = (2 * covered + 1).min(radius - covered);
+            // Doubling (`covered + 1`) keeps boundary clipping exact with no interior gaps
+            // and capping at 63 prevents `64 - shift` underflow for large radii.
+            let shift = (covered + 1).min(radius - covered).min(63);
             let inv_shift = 64 - shift;
-            for (row, out) in self
-                .bits
-                .chunks_exact(self.stride)
-                .zip(scratch.chunks_exact_mut(self.stride))
+            let lo_idx = y0 * stride;
+            let hi_idx = y1 * stride;
+            for (row, out) in self.bits[lo_idx..hi_idx]
+                .chunks_exact(stride)
+                .zip(scratch[lo_idx..hi_idx].chunks_exact_mut(stride))
             {
-                if self.stride == 1 {
+                if stride == 1 {
                     let here = row[0];
                     out[0] = here | (here << shift) | (here >> shift);
-                } else if self.stride >= 2 {
+                } else if stride >= 2 {
                     out[0] = row[0] | (row[0] << shift) | (row[0] >> shift) | (row[1] << inv_shift);
-                    let last = self.stride - 1;
+                    let last = stride - 1;
                     for i in 1..last {
                         let here = row[i];
                         out[i] = here
@@ -156,48 +356,64 @@ impl Mask {
                 }
             }
             std::mem::swap(&mut self.bits, scratch);
-            self.trim();
+            self.trim_rows(y0, y1);
             if shift < self.height {
-                let step = shift * self.stride;
-                let n = self.bits.len() - step;
+                let ny0 = y0.saturating_sub(shift);
+                let ny1 = (y1 + shift).min(self.height);
+                let step = shift * stride;
                 let bits = &self.bits;
-                if step < n {
-                    for (out, (&a, &b)) in scratch[..step]
-                        .iter_mut()
-                        .zip(bits[..step].iter().zip(&bits[step..2 * step]))
-                    {
+                // Only touch active rows `[ny0, ny1)`; outside this range both buffers stay zero.
+                let seg_start = ny0 * stride;
+                let seg_end = ny1 * stride;
+                let mid_lo = seg_start.max(step).min(seg_end);
+                let mid_hi = seg_end.min(len - step).max(seg_start);
+                if mid_lo <= mid_hi {
+                    // Top band `[seg_start..mid_lo)`: only `bits[i]` and `bits[i + step]`.
+                    for (out, (&a, &b)) in scratch[seg_start..mid_lo].iter_mut().zip(
+                        bits[seg_start..mid_lo]
+                            .iter()
+                            .zip(&bits[seg_start + step..mid_lo + step]),
+                    ) {
                         *out = a | b;
                     }
-                    for (out, ((&a, &lo), &hi)) in scratch[step..n].iter_mut().zip(
-                        bits[step..n]
+                    // Interior `[mid_lo..mid_hi)`: `bits[i] | bits[i - step] | bits[i + step]`.
+                    for (out, ((&a, &lo), &hi)) in scratch[mid_lo..mid_hi].iter_mut().zip(
+                        bits[mid_lo..mid_hi]
                             .iter()
-                            .zip(&bits[..n - step])
-                            .zip(&bits[2 * step..]),
+                            .zip(&bits[mid_lo - step..mid_hi - step])
+                            .zip(&bits[mid_lo + step..mid_hi + step]),
                     ) {
                         *out = a | lo | hi;
                     }
-                    for (out, (&a, &b)) in scratch[n..]
-                        .iter_mut()
-                        .zip(bits[n..].iter().zip(&bits[n - step..n]))
-                    {
+                    // Bottom band `[mid_hi..seg_end)`: only `bits[i]` and `bits[i - step]`.
+                    for (out, (&a, &b)) in scratch[mid_hi..seg_end].iter_mut().zip(
+                        bits[mid_hi..seg_end]
+                            .iter()
+                            .zip(&bits[mid_hi - step..seg_end - step]),
+                    ) {
                         *out = a | b;
                     }
                 } else {
-                    for (out, (&a, &b)) in scratch[..n]
-                        .iter_mut()
-                        .zip(bits[..n].iter().zip(&bits[step..]))
-                    {
+                    // `step > len / 2` (very short image): `mid_hi < mid_lo`.
+                    for (out, (&a, &b)) in scratch[seg_start..mid_hi].iter_mut().zip(
+                        bits[seg_start..mid_hi]
+                            .iter()
+                            .zip(&bits[seg_start + step..mid_hi + step]),
+                    ) {
                         *out = a | b;
                     }
-                    scratch[n..step].copy_from_slice(&bits[n..step]);
-                    for (out, (&a, &b)) in scratch[step..]
-                        .iter_mut()
-                        .zip(bits[step..].iter().zip(&bits[..n]))
-                    {
+                    scratch[mid_hi..mid_lo].copy_from_slice(&bits[mid_hi..mid_lo]);
+                    for (out, (&a, &b)) in scratch[mid_lo..seg_end].iter_mut().zip(
+                        bits[mid_lo..seg_end]
+                            .iter()
+                            .zip(&bits[mid_lo - step..seg_end - step]),
+                    ) {
                         *out = a | b;
                     }
                 }
                 std::mem::swap(&mut self.bits, scratch);
+                y0 = ny0;
+                y1 = ny1;
             }
             covered += shift;
         }
@@ -210,6 +426,9 @@ impl Mask {
     }
 
     fn erode_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if self.is_empty() {
+            return;
+        }
         self.invert();
         self.grow_with(radius, scratch);
         self.invert();
@@ -221,16 +440,153 @@ impl Mask {
         self.erode_with(radius, &mut scratch);
     }
 
-    pub(crate) fn piece(mut self) -> PieceRegions {
-        let mut scratch = Vec::new();
-        self.erode_with(2, &mut scratch);
-        self.grow_with(4, &mut scratch);
-        self.erode_with(2, &mut scratch);
-        let stats = self.stats_only(true);
+    pub(crate) fn erode_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.erode_with(radius, scratch);
+        }
+    }
+
+    pub(crate) fn close_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.grow_with(radius, scratch);
+            self.erode_with(radius, scratch);
+        }
+    }
+
+    pub(crate) fn open_rect(&mut self, radius: usize, scratch: &mut Vec<u64>) {
+        if radius > 0 {
+            self.erode_with(radius, scratch);
+            self.grow_with(radius, scratch);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dims(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn write_padded_i8_interior(&self, out: &mut [i8], stride: usize) {
+        debug_assert_eq!(stride, self.width + 2);
+        debug_assert_eq!(out.len(), stride * (self.height + 2));
+        for (y, row_bits) in self.bits.chunks_exact(self.stride).enumerate() {
+            let out_row = &mut out[(y + 1) * stride + 1..(y + 1) * stride + 1 + self.width];
+            for (wi, &word) in row_bits.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let base = wi * 64;
+                if word == u64::MAX && base + 64 <= self.width {
+                    out_row[base..base + 64].fill(1);
+                    continue;
+                }
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    out_row[base + tz] = 1;
+                    w &= w - 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_subrect_padded_i8(
+        &self,
+        ox: usize,
+        oy: usize,
+        w: usize,
+        h: usize,
+        out: &mut Vec<i8>,
+    ) {
+        let stride = w + 2;
+        out.clear();
+        out.resize(stride * (h + 2), 0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let end_x = ox + w;
+        let first_w = ox / 64;
+        let last_w = (end_x - 1) / 64;
+        for dy in 0..h {
+            let row_bits = &self.bits[(oy + dy) * self.stride..][..self.stride];
+            let out_row = &mut out[(dy + 1) * stride + 1..(dy + 1) * stride + 1 + w];
+            for (wi, &raw) in row_bits.iter().enumerate().take(last_w + 1).skip(first_w) {
+                if raw == 0 {
+                    continue;
+                }
+                let bit_lo = ox.saturating_sub(wi * 64);
+                let bit_hi = (end_x - wi * 64).min(64);
+                let mut word = raw & (u64::MAX << bit_lo) & (u64::MAX >> (64 - bit_hi));
+                if word == 0 {
+                    continue;
+                }
+                if word == u64::MAX && bit_lo == 0 && bit_hi == 64 {
+                    let dst_off = wi * 64 - ox;
+                    out_row[dst_off..dst_off + 64].fill(1);
+                    continue;
+                }
+                let base = wi * 64;
+                while word != 0 {
+                    let tz = word.trailing_zeros() as usize;
+                    out_row[base + tz - ox] = 1;
+                    word &= word - 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), self.width * self.height);
+        out.fill(0);
+        for (row_bits, out_row) in self
+            .bits
+            .chunks_exact(self.stride)
+            .zip(out.chunks_exact_mut(self.width))
+        {
+            for (wi, &word) in row_bits.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let base = wi * 64;
+                if word == u64::MAX && base + 64 <= self.width {
+                    out_row[base..base + 64].fill(255);
+                    continue;
+                }
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    out_row[base + tz] = 255;
+                    w &= w - 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn piece(self) -> PieceRegions {
+        self.piece_with(&mut RegionScratch::default())
+    }
+
+    pub(crate) fn piece_with(mut self, scratch: &mut RegionScratch) -> PieceRegions {
+        if self.is_empty() {
+            return PieceRegions {
+                mask: self,
+                stats: vec![[0; 5]],
+            };
+        }
+        self.erode_with(2, &mut scratch.morph);
+        if self.is_empty() {
+            return PieceRegions {
+                mask: self,
+                stats: vec![[0; 5]],
+            };
+        }
+        self.grow_with(4, &mut scratch.morph);
+        self.erode_with(2, &mut scratch.morph);
+        let stats = self.stats_only_with(true, scratch);
         PieceRegions { mask: self, stats }
     }
 
-    fn paint_span(&mut self, y: usize, x: usize, end: usize, fill: bool) {
+    pub(crate) fn paint_span(&mut self, y: usize, x: usize, end: usize, fill: bool) {
         let row = &mut self.bits[y * self.stride..][..self.stride];
         let last = (end - 1) / 64;
         for (i, word) in row.iter_mut().enumerate().take(last + 1).skip(x / 64) {
@@ -245,18 +601,18 @@ impl Mask {
         }
     }
 
-    fn prepare_blocks(&mut self, mut piece: Mask, scratch: &mut RegionScratch) {
-        piece.grow_with(8, &mut scratch.morph);
-        for (dst, pawn) in self.bits.iter_mut().zip(piece.bits) {
+    fn prepare_blocks(&mut self, piece: &mut Mask, scratch: &mut RegionScratch) {
+        piece.grow_with(2, &mut scratch.morph);
+        for (dst, &pawn) in self.bits.iter_mut().zip(&piece.bits) {
             *dst &= !pawn;
         }
         // Closing can join an isolated rectangular strip to a nearby platform.
         // Its complete perimeter already encloses its final contour. Keep it
         // separate through closing, then restore it as an ordinary candidate.
-        const CLOSE_RADIUS: usize = 4;
+        const CLOSE_RADIUS: usize = 2;
         let neighbor_distance = 2 * CLOSE_RADIUS + 1;
         let mut strips = Vec::new();
-        for stats in self.stats_only(true).into_iter().skip(1) {
+        for stats in self.stats_only_with(true, scratch).into_iter().skip(1) {
             let [x, y, w, h, _] = stats.map(|v| v as usize);
             if h < 3 || w / h < 3 {
                 continue;
@@ -298,28 +654,74 @@ impl Mask {
                 scratch.exterior[root(&mut scratch.parents, span.id)] = true;
             }
         }
-        self.bits.fill(u64::MAX);
-        self.trim();
+        // Restore the foreground and fill only enclosed background spans.
+        self.invert();
         for span in &scratch.spans {
-            if scratch.exterior[root(&mut scratch.parents, span.id)] {
-                self.paint_span(span.y, span.x, span.end, false);
+            if !scratch.exterior[root(&mut scratch.parents, span.id)] {
+                self.paint_span(span.y, span.x, span.end, true);
             }
         }
     }
 
-    pub(crate) fn blocks(mut self, piece: Mask) -> Regions {
+    pub(crate) fn blocks(mut self, mut piece: Mask) -> Regions {
         let mut scratch = RegionScratch::default();
-        self.prepare_blocks(piece, &mut scratch);
+        self.prepare_blocks(&mut piece, &mut scratch);
         self.regions()
     }
 
-    pub(crate) fn blocks_with<'a>(
-        mut self,
-        piece: Mask,
+    pub(crate) fn spans_with<'a>(&self, scratch: &'a mut RegionScratch) -> BlockRegionsRef<'a> {
+        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
+        scratch.ids.clear();
+        scratch.ids.resize(scratch.parents.len(), 0);
+        let mut stats = vec![[0; 5]];
+        scratch.span_heads.clear();
+        scratch.span_heads.push(u32::MAX);
+        scratch.span_next.resize(scratch.spans.len(), u32::MAX);
+        for (idx, span) in scratch.spans.iter().enumerate() {
+            let parent = root(&mut scratch.parents, span.id);
+            let id = if scratch.ids[parent] == 0 {
+                let id = stats.len();
+                scratch.ids[parent] = id;
+                stats.push([
+                    span.x as i32,
+                    span.y as i32,
+                    span.end as i32,
+                    span.y as i32 + 1,
+                    0,
+                ]);
+                scratch.span_heads.push(u32::MAX);
+                id
+            } else {
+                scratch.ids[parent]
+            };
+            let s = &mut stats[id];
+            s[0] = s[0].min(span.x as i32);
+            s[2] = s[2].max(span.end as i32);
+            s[3] = span.y as i32 + 1;
+            s[4] += (span.end - span.x) as i32;
+            scratch.span_next[idx] = scratch.span_heads[id];
+            scratch.span_heads[id] = idx as u32;
+        }
+        for s in &mut stats[1..] {
+            s[2] -= s[0];
+            s[3] -= s[1];
+        }
+        BlockRegionsRef {
+            width: self.width,
+            stats,
+            spans: &scratch.spans,
+            span_heads: &scratch.span_heads,
+            span_next: &scratch.span_next,
+        }
+    }
+
+    pub(crate) fn blocks_spans_with<'a>(
+        &mut self,
+        piece: &mut Mask,
         scratch: &'a mut RegionScratch,
-    ) -> RegionsRef<'a> {
+    ) -> BlockRegionsRef<'a> {
         self.prepare_blocks(piece, scratch);
-        self.regions_with(scratch)
+        self.spans_with(scratch)
     }
 
     fn spans_into(&self, diagonal: bool, spans: &mut Vec<Span>, parents: &mut Vec<usize>) {
@@ -328,9 +730,6 @@ impl Mask {
         let min_cap = self.height.saturating_mul(2);
         if spans.capacity() < min_cap {
             spans.reserve(min_cap - spans.len());
-        }
-        if parents.capacity() < min_cap {
-            parents.reserve(min_cap - parents.len());
         }
         let mut previous = 0..0;
         for (y, row) in self.bits.chunks_exact(self.stride).enumerate() {
@@ -353,20 +752,27 @@ impl Mask {
                         break;
                     }
                 }
-                let id = parents.len();
-                parents.push(id);
                 let margin = usize::from(diagonal);
                 while next < previous.end && spans[next].end + margin <= start {
                     next += 1;
                 }
-                for old in &spans[next..previous.end] {
-                    if old.x >= x + margin {
-                        break;
+                let mut neighbors = spans[next..previous.end]
+                    .iter()
+                    .take_while(|old| old.x < x + margin);
+                let id = if let Some(first) = neighbors.next() {
+                    // A continuing run inherits its label. Only bridges need a union.
+                    let mut label = root(parents, first.id);
+                    for old in neighbors {
+                        let other = root(parents, old.id);
+                        parents[label.max(other)] = label.min(other);
+                        label = label.min(other);
                     }
-                    let a = root(parents, id);
-                    let b = root(parents, old.id);
-                    parents[a.max(b)] = a.min(b);
-                }
+                    label
+                } else {
+                    let label = parents.len();
+                    parents.push(label);
+                    label
+                };
                 spans.push(Span {
                     x: start,
                     end: x,
@@ -378,16 +784,16 @@ impl Mask {
         }
     }
 
-    fn stats_only(&self, diagonal: bool) -> Vec<[i32; 5]> {
-        let (mut spans, mut parents) = (Vec::new(), Vec::new());
-        self.spans_into(diagonal, &mut spans, &mut parents);
-        let mut ids = vec![0; parents.len()];
+    fn stats_only_with(&self, diagonal: bool, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
+        self.spans_into(diagonal, &mut scratch.spans, &mut scratch.parents);
+        scratch.ids.clear();
+        scratch.ids.resize(scratch.parents.len(), 0);
         let mut stats = vec![[0; 5]];
-        for span in spans {
-            let parent = root(&mut parents, span.id);
-            let id = if ids[parent] == 0 {
+        for span in &scratch.spans {
+            let parent = root(&mut scratch.parents, span.id);
+            let id = if scratch.ids[parent] == 0 {
                 let id = stats.len();
-                ids[parent] = id;
+                scratch.ids[parent] = id;
                 stats.push([
                     span.x as i32,
                     span.y as i32,
@@ -397,7 +803,7 @@ impl Mask {
                 ]);
                 id
             } else {
-                ids[parent]
+                scratch.ids[parent]
             };
             let s = &mut stats[id];
             s[0] = s[0].min(span.x as i32);
@@ -418,8 +824,8 @@ impl Mask {
         scratch.ids.resize(scratch.parents.len(), 0);
         let mut stats = vec![[0; 5]];
         let needed = self.width * self.height;
+        scratch.labels.clear();
         scratch.labels.resize(needed, 0);
-        scratch.labels[..needed].fill(0);
         for span in &scratch.spans {
             let parent = root(&mut scratch.parents, span.id);
             let id = if scratch.ids[parent] == 0 {
@@ -449,7 +855,6 @@ impl Mask {
             s[3] -= s[1];
         }
         RegionsRef {
-            width: self.width,
             labels: &scratch.labels[..needed],
             stats,
         }
@@ -490,9 +895,49 @@ pub(crate) struct Regions {
 }
 
 pub(crate) struct RegionsRef<'a> {
-    pub(crate) width: usize,
     pub(crate) labels: &'a [i32],
     pub(crate) stats: Vec<[i32; 5]>,
+}
+
+pub(crate) struct BlockRegionsRef<'a> {
+    pub(crate) width: usize,
+    pub(crate) stats: Vec<[i32; 5]>,
+    spans: &'a [Span],
+    span_heads: &'a [u32],
+    span_next: &'a [u32],
+}
+
+impl BlockRegionsRef<'_> {
+    pub(crate) fn fill_component(&self, id: usize, by: usize, value: u8, mask: &mut [u8]) {
+        let mut cur = self.span_heads[id];
+        while cur != u32::MAX {
+            let span = &self.spans[cur as usize];
+            let base = (span.y - by) * self.width;
+            mask[base + span.x..base + span.end].fill(value);
+            cur = self.span_next[cur as usize];
+        }
+    }
+
+    pub(crate) fn paint_component_into_mask(
+        &self,
+        id: usize,
+        bx: usize,
+        by: usize,
+        pad: usize,
+        dst: &mut Mask,
+    ) {
+        let mut cur = self.span_heads[id];
+        while cur != u32::MAX {
+            let span = &self.spans[cur as usize];
+            dst.paint_span(
+                span.y - by + pad,
+                span.x - bx + pad,
+                span.end - bx + pad,
+                true,
+            );
+            cur = self.span_next[cur as usize];
+        }
+    }
 }
 
 #[cfg(test)]
@@ -580,7 +1025,7 @@ mod tests {
             }
             let expected = step(
                 &step(
-                    &step(&step(&original, w, 4, true), w, 4, false),
+                    &step(&step(&original, w, 2, true), w, 2, false),
                     w,
                     1,
                     false,
@@ -619,38 +1064,27 @@ mod tests {
             );
         }
 
-        fn reference_unfused_grow(p: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-            let mut cur = p.to_vec();
-            let mut scratch = vec![0u8; w * h];
-            let mut covered = 0;
-            while covered < radius {
-                let shift = (2 * covered + 1).min(radius - covered);
-                for y in 0..h {
-                    for x in 0..w {
-                        let lo = x.saturating_sub(shift);
-                        let hi = (x + shift).min(w - 1);
-                        let any_h = (cur[y * w + x] != 0)
-                            || (lo < x && cur[y * w + lo] != 0)
-                            || (hi > x && cur[y * w + hi] != 0)
-                            || cur[y * w + lo..=y * w + hi].iter().any(|&v| v != 0);
-                        scratch[y * w + x] = u8::from(any_h);
+        fn reference_chebyshev_grow(p: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                let y0 = y.saturating_sub(radius);
+                let y1 = (y + radius).min(h - 1);
+                for x in 0..w {
+                    let x0 = x.saturating_sub(radius);
+                    let x1 = (x + radius).min(w - 1);
+                    let mut hit = false;
+                    'scan: for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            if p[yy * w + xx] != 0 {
+                                hit = true;
+                                break 'scan;
+                            }
+                        }
                     }
+                    out[y * w + x] = u8::from(hit);
                 }
-                cur.copy_from_slice(&scratch);
-                if shift < h {
-                    let step = shift * w;
-                    let n = cur.len() - step;
-                    for (out, src) in scratch[step..].iter_mut().zip(&cur[..n]) {
-                        *out |= *src;
-                    }
-                    for (out, src) in scratch[..n].iter_mut().zip(&cur[step..]) {
-                        *out |= *src;
-                    }
-                    cur.copy_from_slice(&scratch);
-                }
-                covered += shift;
             }
-            cur
+            out
         }
 
         for h in [1, 2, 3, 4, 5, 6] {
@@ -664,11 +1098,11 @@ mod tests {
                         let mut mask = Mask::from_pixels(&original, w, h);
                         let expected = if grow {
                             mask.grow(radius);
-                            reference_unfused_grow(&original, w, h, radius)
+                            reference_chebyshev_grow(&original, w, h, radius)
                         } else {
                             mask.erode(radius);
                             let inv: Vec<u8> = original.iter().map(|&v| u8::from(v == 0)).collect();
-                            reference_unfused_grow(&inv, w, h, radius)
+                            reference_chebyshev_grow(&inv, w, h, radius)
                                 .into_iter()
                                 .map(|v| u8::from(v == 0))
                                 .collect()
@@ -686,6 +1120,28 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // Single border pixel at all 4 corners/edges must dilate without gaps, including radius >= 104.
+        for &(w, h, px, py, radius) in &[
+            (20usize, 10usize, 0usize, 0usize, 4usize),
+            (20, 10, 19, 9, 8),
+            (3, 3, 2, 2, 4),
+            (5, 5, 0, 4, 4),
+            (140, 3, 0, 0, 110),
+        ] {
+            let mut p = vec![0u8; w * h];
+            p[py * w + px] = 1;
+            let mut mask = Mask::from_pixels(&p, w, h);
+            mask.grow(radius);
+            let actual: Vec<_> = mask
+                .regions()
+                .labels
+                .into_iter()
+                .map(|v| u8::from(v != 0))
+                .collect();
+            let expected = reference_chebyshev_grow(&p, w, h, radius);
+            assert_eq!(actual, expected, "border grow {w}x{h} ({px},{py}) r={radius}");
         }
     }
 
@@ -767,6 +1223,69 @@ mod tests {
                     "Some w={w} bbox=({bx},{by},{bw},{bh})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fine_piece_occlusion_preserves_nearby_narrow_target() {
+        let (w, h) = (128, 80);
+        let mut fg = vec![0u8; w * h];
+        let mut piece = vec![0u8; w * h];
+        for y in 30..60 {
+            for x in 20..36 {
+                fg[y * w + x] = 1;
+                piece[y * w + x] = 1;
+            }
+        }
+        // Narrow target 4 px to the right of the piece (would be chewed by grow_with(8)).
+        for y in 20..44 {
+            for x in 40..54 {
+                fg[y * w + x] = 1;
+            }
+        }
+        let regions = Mask::from_pixels(&fg, w, h).blocks(Mask::from_pixels(&piece, w, h));
+        assert_eq!(regions.stats.len(), 2);
+        assert_eq!(regions.stats[1], [40, 20, 14, 24, 14 * 24]);
+    }
+
+    #[test]
+    fn close_radius_2_keeps_adjacent_blocks_with_gap_at_least_5_separate() {
+        let (w, h) = (128, 80);
+        let empty_piece = vec![0u8; w * h];
+        for gap in [5usize, 6, 8] {
+            // Horizontal separation between two 16x16 blocks (not thin strips).
+            let mut fg_h = vec![0u8; w * h];
+            for y in 20..36 {
+                fg_h[y * w + 20..y * w + 36].fill(1);
+                fg_h[y * w + (36 + gap)..y * w + (52 + gap)].fill(1);
+            }
+            let regions_h =
+                Mask::from_pixels(&fg_h, w, h).blocks(Mask::from_pixels(&empty_piece, w, h));
+            assert_eq!(regions_h.stats.len(), 3, "horizontal gap={gap}");
+            assert_eq!(regions_h.stats[1], [20, 20, 16, 16, 256], "gap={gap}");
+            assert_eq!(
+                regions_h.stats[2],
+                [36 + gap as i32, 20, 16, 16, 256],
+                "gap={gap}"
+            );
+
+            // Vertical separation between two 16x16 blocks.
+            let mut fg_v = vec![0u8; w * h];
+            for y in 16..32 {
+                fg_v[y * w + 40..y * w + 56].fill(1);
+            }
+            for y in (32 + gap)..(48 + gap) {
+                fg_v[y * w + 40..y * w + 56].fill(1);
+            }
+            let regions_v =
+                Mask::from_pixels(&fg_v, w, h).blocks(Mask::from_pixels(&empty_piece, w, h));
+            assert_eq!(regions_v.stats.len(), 3, "vertical gap={gap}");
+            assert_eq!(regions_v.stats[1], [40, 16, 16, 16, 256], "gap={gap}");
+            assert_eq!(
+                regions_v.stats[2],
+                [40, 32 + gap as i32, 16, 16, 256],
+                "gap={gap}"
+            );
         }
     }
 }

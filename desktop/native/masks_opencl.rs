@@ -196,8 +196,16 @@ impl Opencl {
         rows: [usize; 2],
     ) -> Result<Pair, String> {
         let api = &self.api;
-        let n = f.width * f.height;
-        let sizes = [f.bgr.len(), bg.len(), 2 * n];
+        let n = f
+            .width
+            .checked_mul(f.height)
+            .filter(|&n| n > 0 && n <= i32::MAX as usize && f.width <= i32::MAX as usize)
+            .ok_or("OpenCL 帧尺寸无效")?;
+        if f.bgr.len() != n.saturating_mul(3) || bg.len() != f.height.saturating_mul(3) {
+            return Err("OpenCL 输入缓冲区尺寸不匹配".into());
+        }
+        let out_bytes = n.checked_mul(2).ok_or("OpenCL 缓冲区大小溢出")?;
+        let sizes = [f.bgr.len(), bg.len(), out_bytes];
         unsafe {
             for (i, size) in sizes.into_iter().enumerate() {
                 if size > self.capacities[i] {

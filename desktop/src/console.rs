@@ -34,11 +34,13 @@ pub struct Jump {
     from_cam: f32,
     pub to: i32,
     pub bullseye: bool,
+    pub bullseye_at: Option<Instant>,
 }
 
 impl Jump {
     pub const FLIGHT_DURATION: Duration = Duration::from_millis(340);
     pub const TOTAL_DURATION: Duration = Duration::from_millis(780);
+    pub const BULLSEYE_DURATION: Duration = Duration::from_millis(480);
 
     pub fn next(previous: Option<Self>, now: Instant) -> Self {
         match previous {
@@ -50,6 +52,7 @@ impl Jump {
                 from_cam: 0.0,
                 to: 1,
                 bullseye: false,
+                bullseye_at: None,
             },
             Some(prev) => {
                 let p = prev.pose(now);
@@ -61,6 +64,7 @@ impl Jump {
                     from_cam: p.camera,
                     to: prev.to + 1,
                     bullseye: false,
+                    bullseye_at: None,
                 }
             }
         }
@@ -69,6 +73,7 @@ impl Jump {
     #[cfg(test)]
     pub fn with_bullseye(mut self, bullseye: bool) -> Self {
         self.bullseye = bullseye;
+        self.bullseye_at = bullseye.then_some(self.started + Self::FLIGHT_DURATION);
         self
     }
 
@@ -76,8 +81,20 @@ impl Jump {
         Self::FLIGHT_DURATION
     }
 
+    #[cfg(test)]
     pub fn duration(self) -> Duration {
         Self::TOTAL_DURATION
+    }
+
+    pub fn bullseye_ripple_start(self) -> Option<Instant> {
+        let at = self.bullseye_at?;
+        Some(at.max(self.started + Self::FLIGHT_DURATION))
+    }
+
+    pub fn visual_end(self) -> Instant {
+        let base = self.started + Self::TOTAL_DURATION;
+        self.bullseye_ripple_start()
+            .map_or(base, |t| base.max(t + Self::BULLSEYE_DURATION))
     }
 
     pub fn rest(self) -> Pose {
@@ -153,6 +170,7 @@ pub struct Console {
     pub observed: Instant,
     pub logs: VecDeque<String>,
     pub log_sequence: u64,
+    pub log_epoch: u64,
     pub landed: Option<Jump>,
 }
 impl Console {
@@ -167,11 +185,14 @@ impl Console {
             observed: Instant::now(),
             logs: VecDeque::new(),
             log_sequence: 0,
+            log_epoch: 0,
             landed: None,
         }
     }
     pub fn started(&mut self, test: bool) {
+        let next_epoch = self.log_epoch.wrapping_add(1);
         *self = Self::new(None);
+        self.log_epoch = next_epoch;
         self.phase = if test { "selftest" } else { "starting" }.into();
         self.mode = if test { Mode::Selftest } else { Mode::Live };
     }
@@ -246,6 +267,7 @@ impl Console {
                             if next - prev >= 2 {
                                 if let Some(j) = self.landed.as_mut() {
                                     j.bullseye = true;
+                                    j.bullseye_at = Some(self.observed);
                                 }
                             }
                         }
@@ -428,7 +450,15 @@ mod tests {
         c.update(json!({"state": "landing", "score": 2}));
         assert!(!c.is_charging());
         c.update(json!({"state": "playing", "jump_uid": "j-1", "last_index": 1, "last_result": "landed", "last_hold_ms": 420.0, "score": 4}));
-        assert!(c.landed.is_some_and(|j| j.bullseye));
+        assert!(c.landed.is_some_and(|j| j.bullseye && j.bullseye_at.is_some()));
+
+        // Delayed bullseye confirmation (>760ms after jump start) must still extend visual_end.
+        let mut delayed = Jump::next(None, now);
+        let late_confirm = now + Duration::from_millis(950);
+        delayed.bullseye = true;
+        delayed.bullseye_at = Some(late_confirm);
+        assert_eq!(delayed.bullseye_ripple_start(), Some(late_confirm));
+        assert_eq!(delayed.visual_end(), late_confirm + Jump::BULLSEYE_DURATION);
 
         for fraction in [0.25, 0.7] {
             let interrupt = now + first.duration().mul_f32(fraction);
@@ -543,8 +573,11 @@ mod tests {
         assert_eq!((s.logs.len(), s.log_sequence), (60, before + 75));
         s.exited(false, true, Some(0), None);
         assert!(s.primary_enabled());
+        let epoch_before = s.log_epoch;
         s.started(true);
         assert!(s.logs.is_empty());
+        assert_eq!(s.log_sequence, 0);
+        assert_eq!(s.log_epoch, epoch_before + 1);
         assert!(!s.primary_enabled());
     }
 }

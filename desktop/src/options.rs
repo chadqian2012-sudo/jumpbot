@@ -4,7 +4,7 @@ use serde_json::json;
 use std::{num::NonZeroUsize, path::PathBuf};
 
 #[derive(Parser)]
-#[command(name = "JumpBot", about = "Windows 跳一跳控制与离线识别")]
+#[command(name = "JumpBot", version, about = "Windows 跳一跳控制与离线识别")]
 pub(crate) struct Options {
     #[arg(long, hide = true)]
     pub worker: bool,
@@ -97,6 +97,8 @@ pub(crate) struct Options {
     pub harvest_score: bool,
     #[arg(long)]
     pub score_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub bench_sim: bool,
 }
 impl Options {
     pub fn apply(&self, c: &mut Config) -> Result<()> {

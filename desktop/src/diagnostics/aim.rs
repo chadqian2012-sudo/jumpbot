@@ -1,9 +1,11 @@
-use super::{median, name, paths, Report};
+use super::{
+    before_after_stem, is_preview, median, name, numbered_jump, paths, saved_event, Report,
+};
 use crate::{
     vision::{axis_components, find_dot_near, Vision},
     Config, Frame,
 };
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, path::Path};
 
 const HEADER: [&str; 26] = [
     "src",
@@ -34,6 +36,10 @@ const HEADER: [&str; 26] = [
     "relaxed_dy",
 ];
 
+fn takeoff_raw(name: &str) -> bool {
+    name.strip_suffix("_raw.png").is_some_and(numbered_jump)
+}
+
 fn annotated(frame: &Frame) -> bool {
     let (mut green, mut red) = (0, 0);
     for &[b, g, r] in frame.bgr.as_chunks::<3>().0 {
@@ -62,19 +68,34 @@ fn section(label: &str, v: &mut [f64]) {
         v[n - 1]
     );
 }
-pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Path) -> Report<()> {
+pub(super) fn run(
+    cfg: &Config,
+    debug: &Path,
+    roots: Option<&str>,
+    max: usize,
+    out: &Path,
+) -> Report<()> {
     let radius = cfg.f("center_dot_max_offset_px");
     if radius <= 0. {
         return Err("center_dot_max_offset_px 必须大于 0".into());
     }
     let mut files = Vec::new();
-    for pat in roots.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for pat in roots
+        .unwrap_or("run_*,miss,samples")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         for entry in paths(debug, pat)? {
             if entry.is_dir() {
                 let run = name(&entry).starts_with("run_");
                 files.extend(paths(&entry, "*.png")?.into_iter().filter(|p| {
                     let f = name(p);
-                    !run || !(f.ends_with("_before.png") || f.ends_with("_after.png"))
+                    if run && roots.is_none() {
+                        takeoff_raw(f)
+                    } else {
+                        !run || before_after_stem(f).is_none()
+                    }
                 }));
             } else if entry
                 .extension()
@@ -84,6 +105,17 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
             }
         }
     }
+    if roots.is_none() {
+        files.extend(
+            paths(debug, "*.png")?
+                .into_iter()
+                .filter(|p| saved_event(name(p)).is_some() && p.is_file()),
+        );
+    }
+    let mut seen = HashSet::new();
+    files.retain(|p| {
+        !is_preview(name(p)) && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone()))
+    });
     if max > 0 {
         files.truncate(max)
     }
@@ -102,7 +134,13 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
     let mut extra = vec![];
     for path in &files {
         let Ok(f) = Frame::read(path) else { continue };
-        if annotated(&f) {
+        let file = name(path);
+        let original = takeoff_raw(file)
+            || file
+                .strip_suffix("_raw_after.png")
+                .is_some_and(numbered_jump)
+            || saved_event(file).is_some();
+        if !original && annotated(&f) {
             skipped += 1;
             continue;
         }
@@ -116,13 +154,17 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
         let rel = find_dot_near(&f, t.x, t.y, radius, cfg)?;
         let [x, y, w, h] = t.bbox;
         let ratio = t.top_width / f64::from(w.max(1));
-        let gate = ratio < cfg.f("center_dot_ratio_gate")
-            && f64::from(w) >= cfg.f("center_dot_min_block_width");
+        let gate = dotted
+            .last_target_diag()
+            .is_some_and(|d| d.white_block.is_some());
         let pos = truth.map(|(u, v, _)| axis_components(u - p.x, v - p.y, cfg.f("axis_slope")));
-        let error = truth.map(|(u, v, _)| axis_components(t.x - u, t.y - v, cfg.f("axis_slope")));
+        let error = truth.zip(pos).map(|((u, v, _), (axis, _, _))| {
+            let (dx, dy) = (t.x - u, t.y - v);
+            (dx * axis.0 + dy * axis.1, dx * -axis.1 + dy * axis.0)
+        });
         let dist = truth.map(|(u, v, _)| (t.x - u).hypot(t.y - v));
         let round = |v: f64| (v * 100.).round_ties_even() / 100.;
-        if let (Some((_, a, b)), Some(dist)) = (error, dist) {
+        if let (Some((a, b)), Some(dist)) = (error, dist) {
             for (vec, val) in errs.iter_mut().zip([a, b, dist]) {
                 vec.push(round(val))
             }
@@ -162,8 +204,8 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
             num(truth.map(|b| b.1)),
             truth.map_or_else(String::new, |b| b.2.to_string()),
             num(dist),
+            num(error.map(|u| u.0)),
             num(error.map(|u| u.1)),
-            num(error.map(|u| u.2)),
             format!("{:.2}", p.x),
             format!("{:.2}", p.y),
             num(pos.map(|u| u.1)),
@@ -195,7 +237,7 @@ pub(super) fn run(cfg: &Config, debug: &Path, roots: &str, max: usize, out: &Pat
     {
         if n > 0 {
             println!(
-                "宽度 {band} n={n} 命中 {:.1}% 放宽 {:.1}%",
+                "宽度 {band} n={n} 找到白点 {:.1}% 放宽后找到白点 {:.1}%",
                 100. * t as f64 / n as f64,
                 100. * r as f64 / n as f64
             )

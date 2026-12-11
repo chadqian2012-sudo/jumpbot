@@ -1,13 +1,12 @@
 use crate::Frame;
 use opencv::{
-    core::{self, Mat, Point, Point2f, Rect, Scalar, Size, ToInputArray, Vec3b, Vector},
-    imgproc,
-    prelude::*,
-    Result as CvResult,
+    core::{Mat, Point, Rect, Vec3b},
+    imgproc, Result as CvResult,
 };
 
+mod contours;
 mod material;
-type Contour = Vector<Point>;
+type Contour = Vec<Point>;
 
 struct Shape {
     bounds: Rect,
@@ -73,19 +72,30 @@ fn head_kind(width: i32, b: Rect, circularity: f64, solidity: f64) -> i32 {
     0
 }
 
-fn upright(selection: &Selection, h: Rect, b: Rect, solidity: f64) -> bool {
+fn can_have_upright_body(height: i32, min_foot_ratio: f64, h: Rect) -> bool {
+    let d = diameter(h);
+    let max_bh = (height - 3) - (h.br().y - 2);
+    if max_bh <= 0 || f64::from(max_bh) / d < 1.15 {
+        return false;
+    }
+    let max_gap = (d * 0.35 + 1e-9).floor() as i32;
+    let max_body_h = (d * 3.8 + 1e-9).floor() as i32;
+    let max_foot_y = h.br().y + max_gap + max_body_h;
+    f64::from(max_foot_y) >= f64::from(height) * min_foot_ratio
+}
+
+fn upright_bounds(height: i32, min_foot_ratio: f64, h: Rect, b: Rect) -> bool {
     let diameter = diameter(h);
     let gap = f64::from(b.y - h.br().y);
     let width = h.br().x.max(b.br().x) - h.x.min(b.x);
     let aspect = f64::from(b.br().y - h.y) / f64::from(width);
     (0.55..=1.65).contains(&(f64::from(b.width) / diameter))
         && (1.15..=3.8).contains(&(f64::from(b.height) / diameter))
-        && solidity >= 0.86
         && f64::from(b.height) / f64::from(b.width) >= 1.15
         && (-2.0..=diameter * 0.35).contains(&gap)
         && (center_x(b) - center_x(h)).abs() <= diameter * 0.25
-        && f64::from(b.br().y) >= f64::from(selection.height) * selection.min_foot_ratio
-        && b.br().y < selection.height - 2
+        && f64::from(b.br().y) >= f64::from(height) * min_foot_ratio
+        && b.br().y < height - 2
         && (1.5..=4.8).contains(&aspect)
 }
 
@@ -165,14 +175,576 @@ fn consider(selection: &mut Selection, new: (Rect, SkinMatch)) {
 }
 
 #[derive(Default)]
-pub(crate) struct SkinScratch {
-    lab: Mat,
-    gray: Mat,
-    channels: Vector<Mat>,
-    edge_bufs: [Vec<u8>; 4],
-    pool: Option<crate::screen::WorkPool>,
+pub(super) struct HullScratch {
+    sorted: Vec<Point>,
+    lower: Vec<Point>,
+    upper: Vec<Point>,
+}
+
+#[derive(Default)]
+struct CannyRowScratch {
+    dx: Vec<i16>,
+    dy: Vec<i16>,
+    next_dx: Vec<i16>,
+    next_dy: Vec<i16>,
+    mag_rows: [Vec<u16>; 3],
+}
+
+#[derive(Default)]
+struct CannyScratch {
+    map: Vec<u8>,
+    band_seeds: Vec<Vec<usize>>,
+    stack: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerScratch {
     widths: Vec<i32>,
     median_buf: Vec<i32>,
+    morph_scratch: Vec<u64>,
+    region_scratch: crate::regions::RegionScratch,
+    mat_scratch: material::MaterialScratch,
+    hull_scratch: HullScratch,
+    canny_row: CannyRowScratch,
+    fill_scratch: contours::FillScratch,
+    fill_buf: Vec<u8>,
+    contour_pts: Vec<Point>,
+}
+
+#[derive(Default)]
+pub(crate) struct SkinScratch {
+    lab_buf: Vec<u8>,
+    gray_buf: Vec<u8>,
+    ch_bufs: [Vec<u8>; 3],
+    edge_padded: Vec<i8>,
+    #[cfg(test)]
+    edge_snapshot: Vec<u8>,
+    canny_scratch: [CannyScratch; 4],
+    pool: Option<std::sync::Arc<crate::screen::WorkPool>>,
+    workers: Vec<WorkerScratch>,
+}
+
+impl SkinScratch {
+    pub(crate) fn set_shared_pool(&mut self, pool: Option<std::sync::Arc<crate::screen::WorkPool>>) {
+        if self.pool.is_none() {
+            self.pool = pool;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn split_lab_3ch_ssse3(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let n = ch0.len();
+    let m0a = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m0b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
+    let m0c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
+    let m1a = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m1b = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1);
+    let m1c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14);
+    let m2a = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m2b = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1);
+    let m2c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let p = src.as_ptr().add(i * 3);
+        let a = _mm_loadu_si128(p.cast());
+        let b = _mm_loadu_si128(p.add(16).cast());
+        let c = _mm_loadu_si128(p.add(32).cast());
+        let c0 = _mm_or_si128(
+            _mm_or_si128(_mm_shuffle_epi8(a, m0a), _mm_shuffle_epi8(b, m0b)),
+            _mm_shuffle_epi8(c, m0c),
+        );
+        let c1 = _mm_or_si128(
+            _mm_or_si128(_mm_shuffle_epi8(a, m1a), _mm_shuffle_epi8(b, m1b)),
+            _mm_shuffle_epi8(c, m1c),
+        );
+        let c2 = _mm_or_si128(
+            _mm_or_si128(_mm_shuffle_epi8(a, m2a), _mm_shuffle_epi8(b, m2b)),
+            _mm_shuffle_epi8(c, m2c),
+        );
+        _mm_storeu_si128(ch0.as_mut_ptr().add(i).cast(), c0);
+        _mm_storeu_si128(ch1.as_mut_ptr().add(i).cast(), c1);
+        _mm_storeu_si128(ch2.as_mut_ptr().add(i).cast(), c2);
+        i += 16;
+    }
+    while i < n {
+        let p = i * 3;
+        ch0[i] = src[p];
+        ch1[i] = src[p + 1];
+        ch2[i] = src[p + 2];
+        i += 1;
+    }
+}
+
+fn split_lab_3ch(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &mut [u8]) {
+    let n = ch0.len().min(ch1.len()).min(ch2.len()).min(src.len() / 3);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("ssse3") && n >= 16 {
+        // SAFETY: SSSE3 support verified and all output slices have length `n` with `src.len() >= 3 * n`.
+        unsafe { split_lab_3ch_ssse3(&src[..n * 3], &mut ch0[..n], &mut ch1[..n], &mut ch2[..n]) };
+        return;
+    }
+    for (((p, d0), d1), d2) in src[..n * 3]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(&mut ch0[..n])
+        .zip(&mut ch1[..n])
+        .zip(&mut ch2[..n])
+    {
+        *d0 = p[0];
+        *d1 = p[1];
+        *d2 = p[2];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sobel_3x3_l1_row_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    dx: &mut [i16],
+    dy: &mut [i16],
+    mag: &mut [u16],
+    low: i32,
+) -> bool {
+    use std::arch::x86_64::*;
+    let w = r1.len();
+    let mut vmax = _mm256_setzero_si256();
+    let mut x = 1usize;
+    while x + 16 < w {
+        let p0l = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x - 1).cast()));
+        let p0c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x).cast()));
+        let p0r = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x + 1).cast()));
+        let p1l = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1.as_ptr().add(x - 1).cast()));
+        let p1r = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1.as_ptr().add(x + 1).cast()));
+        let p2l = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(x - 1).cast()));
+        let p2c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(x).cast()));
+        let p2r = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(x + 1).cast()));
+
+        let d0 = _mm256_sub_epi16(p0r, p0l);
+        let d1 = _mm256_sub_epi16(p1r, p1l);
+        let d2 = _mm256_sub_epi16(p2r, p2l);
+        let vdx = _mm256_add_epi16(_mm256_add_epi16(d0, d2), _mm256_slli_epi16::<1>(d1));
+
+        let v0 = _mm256_sub_epi16(p2l, p0l);
+        let v1 = _mm256_sub_epi16(p2c, p0c);
+        let v2 = _mm256_sub_epi16(p2r, p0r);
+        let vdy = _mm256_add_epi16(_mm256_add_epi16(v0, v2), _mm256_slli_epi16::<1>(v1));
+
+        let vmag = _mm256_add_epi16(_mm256_abs_epi16(vdx), _mm256_abs_epi16(vdy));
+        vmax = _mm256_max_epi16(vmax, vmag);
+        _mm256_storeu_si256(dx.as_mut_ptr().add(x).cast(), vdx);
+        _mm256_storeu_si256(dy.as_mut_ptr().add(x).cast(), vdy);
+        _mm256_storeu_si256(mag.as_mut_ptr().add(x + 1).cast(), vmag);
+        x += 16;
+    }
+    let mut any_gt = if low < 0 {
+        true
+    } else if low < i16::MAX as i32 {
+        _mm256_movemask_epi8(_mm256_cmpgt_epi16(vmax, _mm256_set1_epi16(low as i16))) != 0
+    } else {
+        false
+    };
+    while x + 1 < w {
+        let vx = (i16::from(r0[x + 1]) - i16::from(r0[x - 1]))
+            + ((i16::from(r1[x + 1]) - i16::from(r1[x - 1])) << 1)
+            + (i16::from(r2[x + 1]) - i16::from(r2[x - 1]));
+        let vy = (i16::from(r2[x - 1]) - i16::from(r0[x - 1]))
+            + ((i16::from(r2[x]) - i16::from(r0[x])) << 1)
+            + (i16::from(r2[x + 1]) - i16::from(r0[x + 1]));
+        let m = vx.unsigned_abs() + vy.unsigned_abs();
+        dx[x] = vx;
+        dy[x] = vy;
+        mag[x + 1] = m;
+        any_gt |= i32::from(m) > low;
+        x += 1;
+    }
+    any_gt
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn canny_nms_row_avx2(
+    w: usize,
+    cur_dx: &[i16],
+    cur_dy: &[i16],
+    mag_prev: &[u16],
+    mag_cur: &[u16],
+    mag_next: &[u16],
+    low: i16,
+    high: i16,
+    map_row: &mut [u8],
+    global_row_off: usize,
+    seeds: &mut Vec<usize>,
+) -> usize {
+    use std::arch::x86_64::*;
+    let v_low = _mm256_set1_epi16(low);
+    let v_high = _mm256_set1_epi16(high);
+    let v_tg22 = _mm256_set1_epi32(13573);
+    let zero = _mm256_setzero_si256();
+    let ones128 = _mm_set1_epi8(1);
+    let twos128 = _mm_set1_epi8(2);
+    let mut x = 0usize;
+    while x + 16 <= w {
+        let vm = _mm256_loadu_si256(mag_cur.as_ptr().add(x + 1).cast());
+        let gt_low = _mm256_cmpgt_epi16(vm, v_low);
+        if _mm256_testz_si256(gt_low, gt_low) != 0 {
+            _mm_storeu_si128(map_row.as_mut_ptr().add(x + 1).cast(), ones128);
+            x += 16;
+            continue;
+        }
+        let ml = _mm256_loadu_si256(mag_cur.as_ptr().add(x).cast());
+        let mr = _mm256_loadu_si256(mag_cur.as_ptr().add(x + 2).cast());
+        let mu = _mm256_loadu_si256(mag_prev.as_ptr().add(x + 1).cast());
+        let md = _mm256_loadu_si256(mag_next.as_ptr().add(x + 1).cast());
+        let mul = _mm256_loadu_si256(mag_prev.as_ptr().add(x).cast());
+        let mur = _mm256_loadu_si256(mag_prev.as_ptr().add(x + 2).cast());
+        let mdl = _mm256_loadu_si256(mag_next.as_ptr().add(x).cast());
+        let mdr = _mm256_loadu_si256(mag_next.as_ptr().add(x + 2).cast());
+
+        let k_horiz =
+            _mm256_andnot_si256(_mm256_cmpgt_epi16(mr, vm), _mm256_cmpgt_epi16(vm, ml));
+        let k_vert =
+            _mm256_andnot_si256(_mm256_cmpgt_epi16(md, vm), _mm256_cmpgt_epi16(vm, mu));
+        let k_diag1 =
+            _mm256_and_si256(_mm256_cmpgt_epi16(vm, mur), _mm256_cmpgt_epi16(vm, mdl));
+        let k_diag2 =
+            _mm256_and_si256(_mm256_cmpgt_epi16(vm, mul), _mm256_cmpgt_epi16(vm, mdr));
+
+        let vdx = _mm256_loadu_si256(cur_dx.as_ptr().add(x).cast());
+        let vdy = _mm256_loadu_si256(cur_dy.as_ptr().add(x).cast());
+        let is_neg = _mm256_cmpgt_epi16(zero, _mm256_xor_si256(vdx, vdy));
+        let vax = _mm256_abs_epi16(vdx);
+        let vay = _mm256_abs_epi16(vdy);
+
+        // Exact 32-bit OpenCV angle classification for low 8 and high 8 lanes.
+        let ax_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(vax));
+        let ay_lo = _mm256_slli_epi32::<15>(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(vay)));
+        let tg22_lo = _mm256_madd_epi16(ax_lo, v_tg22);
+        let tg67_lo = _mm256_add_epi32(tg22_lo, _mm256_slli_epi32::<16>(ax_lo));
+        let h_lo = _mm256_cmpgt_epi32(tg22_lo, ay_lo);
+        let v_lo = _mm256_cmpgt_epi32(ay_lo, tg67_lo);
+
+        let ax_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(vax));
+        let ay_hi =
+            _mm256_slli_epi32::<15>(_mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(vay)));
+        let tg22_hi = _mm256_madd_epi16(ax_hi, v_tg22);
+        let tg67_hi = _mm256_add_epi32(tg22_hi, _mm256_slli_epi32::<16>(ax_hi));
+        let h_hi = _mm256_cmpgt_epi32(tg22_hi, ay_hi);
+        let v_hi = _mm256_cmpgt_epi32(ay_hi, tg67_hi);
+
+        let is_horiz = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(h_lo, h_hi));
+        let is_vert = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(v_lo, v_hi));
+
+        let k_diag = _mm256_blendv_epi8(k_diag2, k_diag1, is_neg);
+        let k_hv = _mm256_blendv_epi8(k_diag, k_vert, is_vert);
+        let keep16 = _mm256_and_si256(gt_low, _mm256_blendv_epi8(k_hv, k_horiz, is_horiz));
+        let strong16 = _mm256_and_si256(keep16, _mm256_cmpgt_epi16(vm, v_high));
+
+        let keep8 = _mm_packs_epi16(
+            _mm256_castsi256_si128(keep16),
+            _mm256_extracti128_si256::<1>(keep16),
+        );
+        let strong8 = _mm_packs_epi16(
+            _mm256_castsi256_si128(strong16),
+            _mm256_extracti128_si256::<1>(strong16),
+        );
+        let map_bytes = _mm_or_si128(
+            _mm_andnot_si128(keep8, ones128),
+            _mm_and_si128(strong8, twos128),
+        );
+        _mm_storeu_si128(map_row.as_mut_ptr().add(x + 1).cast(), map_bytes);
+
+        let mut strong_mask = _mm_movemask_epi8(strong8) as u32;
+        while strong_mask != 0 {
+            let lane = strong_mask.trailing_zeros() as usize;
+            strong_mask &= strong_mask - 1;
+            seeds.push(global_row_off + x + lane + 1);
+        }
+        x += 16;
+    }
+    x
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn finalize_or4_row_i8_avx2(
+    m0: &[u8],
+    m1: &[u8],
+    m2: &[u8],
+    m3: &[u8],
+    dst_row: &mut [i8],
+) {
+    use std::arch::x86_64::*;
+    let two = _mm256_set1_epi8(2);
+    let one = _mm256_set1_epi8(1);
+    let w = dst_row.len();
+    let mut x = 0usize;
+    while x + 32 <= w {
+        let e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m0.as_ptr().add(x).cast()), two);
+        let e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m1.as_ptr().add(x).cast()), two);
+        let e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m2.as_ptr().add(x).cast()), two);
+        let e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m3.as_ptr().add(x).cast()), two);
+        let merged = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+        _mm256_storeu_si256(dst_row.as_mut_ptr().add(x).cast(), _mm256_and_si256(merged, one));
+        x += 32;
+    }
+    while x < w {
+        dst_row[x] = i8::from(m0[x] == 2 || m1[x] == 2 || m2[x] == 2 || m3[x] == 2);
+        x += 1;
+    }
+}
+
+/// Bit-exact Sobel 3x3 L1 + NMS for horizontal row band `y0..y1` of a `w x h` channel.
+/// Writes flags (`1`=non-edge, `0`=weak candidate, `2`=strong seed) into `map_band`
+/// (which covers rows `y0..y1` of `sc.map` with stride `w + 2`) and records strong seed
+/// positions (in full `sc.map` coordinates) in `seeds`.
+#[allow(clippy::too_many_arguments)]
+fn canny_sobel_nms_band(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    y0: usize,
+    y1: usize,
+    low: i32,
+    high: i32,
+    map_band: &mut [u8],
+    seeds: &mut Vec<usize>,
+    row_sc: &mut CannyRowScratch,
+    avx2: bool,
+) {
+    seeds.clear();
+    if w == 0 || h == 0 || y0 >= y1 {
+        return;
+    }
+    let mapstep = w + 2;
+    row_sc.dx.resize(w, 0);
+    row_sc.dy.resize(w, 0);
+    row_sc.next_dx.resize(w, 0);
+    row_sc.next_dy.resize(w, 0);
+    for m in &mut row_sc.mag_rows {
+        m.resize(w + 2, 0);
+    }
+
+    let compute_row = |y: usize, dx: &mut [i16], dy: &mut [i16], mag: &mut [u16]| -> bool {
+        let r0 = &src[y.saturating_sub(1) * w..][..w];
+        let r1 = &src[y * w..][..w];
+        let r2 = &src[(y + 1).min(h - 1) * w..][..w];
+        mag[0] = 0;
+        mag[w + 1] = 0;
+        if w == 1 {
+            let vy = (i16::from(r2[0]) - i16::from(r0[0])) * 4;
+            dx[0] = 0;
+            dy[0] = vy;
+            let m = vy.unsigned_abs();
+            mag[1] = m;
+            return i32::from(m) > low;
+        }
+        let mut any_gt = false;
+        {
+            let vx = (i16::from(r0[1]) - i16::from(r0[0]))
+                + ((i16::from(r1[1]) - i16::from(r1[0])) << 1)
+                + (i16::from(r2[1]) - i16::from(r2[0]));
+            let vy = (i16::from(r2[0]) - i16::from(r0[0])) * 3
+                + (i16::from(r2[1]) - i16::from(r0[1]));
+            let m = vx.unsigned_abs() + vy.unsigned_abs();
+            dx[0] = vx;
+            dy[0] = vy;
+            mag[1] = m;
+            any_gt |= i32::from(m) > low;
+        }
+        {
+            let last = w - 1;
+            let vx = (i16::from(r0[last]) - i16::from(r0[last - 1]))
+                + ((i16::from(r1[last]) - i16::from(r1[last - 1])) << 1)
+                + (i16::from(r2[last]) - i16::from(r2[last - 1]));
+            let vy = (i16::from(r2[last - 1]) - i16::from(r0[last - 1]))
+                + (i16::from(r2[last]) - i16::from(r0[last])) * 3;
+            let m = vx.unsigned_abs() + vy.unsigned_abs();
+            dx[last] = vx;
+            dy[last] = vy;
+            mag[w] = m;
+            any_gt |= i32::from(m) > low;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && w >= 3 {
+            // SAFETY: AVX2 support verified by caller and slices have length w / w+2.
+            return any_gt | unsafe { sobel_3x3_l1_row_avx2(r0, r1, r2, dx, dy, mag, low) };
+        }
+        for x in 1..w.saturating_sub(1) {
+            let vx = (i16::from(r0[x + 1]) - i16::from(r0[x - 1]))
+                + ((i16::from(r1[x + 1]) - i16::from(r1[x - 1])) << 1)
+                + (i16::from(r2[x + 1]) - i16::from(r2[x - 1]));
+            let vy = (i16::from(r2[x - 1]) - i16::from(r0[x - 1]))
+                + ((i16::from(r2[x]) - i16::from(r0[x])) << 1)
+                + (i16::from(r2[x + 1]) - i16::from(r0[x + 1]));
+            let m = vx.unsigned_abs() + vy.unsigned_abs();
+            dx[x] = vx;
+            dy[x] = vy;
+            mag[x + 1] = m;
+            any_gt |= i32::from(m) > low;
+        }
+        any_gt
+    };
+
+    let mut cur_dx = std::mem::take(&mut row_sc.dx);
+    let mut cur_dy = std::mem::take(&mut row_sc.dy);
+    let mut next_dx = std::mem::take(&mut row_sc.next_dx);
+    let mut next_dy = std::mem::take(&mut row_sc.next_dy);
+    if y0 == 0 {
+        row_sc.mag_rows[0].fill(0);
+    } else {
+        compute_row(y0 - 1, &mut next_dx, &mut next_dy, &mut row_sc.mag_rows[0]);
+    }
+    let mut cur_has_gt = compute_row(y0, &mut cur_dx, &mut cur_dy, &mut row_sc.mag_rows[1]);
+    let mut idx_prev = 0usize;
+    let mut idx_cur = 1usize;
+    let mut idx_next = 2usize;
+
+    const TG22: i32 = 13573;
+    let use_avx2_nms =
+        avx2 && (0..i16::MAX as i32).contains(&low) && (0..i16::MAX as i32).contains(&high);
+    for y in y0..y1 {
+        let next_has_gt = if y + 1 < h {
+            compute_row(
+                y + 1,
+                &mut next_dx,
+                &mut next_dy,
+                &mut row_sc.mag_rows[idx_next],
+            )
+        } else {
+            row_sc.mag_rows[idx_next].fill(0);
+            false
+        };
+        let band_row_off = (y - y0) * mapstep;
+        let map_row = &mut map_band[band_row_off..band_row_off + mapstep];
+        if !cur_has_gt {
+            map_row.fill(1);
+        } else {
+            map_row[0] = 1;
+            map_row[w + 1] = 1;
+            let global_row_off = (y + 1) * mapstep;
+            let mag_prev = row_sc.mag_rows[idx_prev].as_slice();
+            let mag_cur = row_sc.mag_rows[idx_cur].as_slice();
+            let mag_next = row_sc.mag_rows[idx_next].as_slice();
+            let mut x = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_nms && w >= 16 {
+                // SAFETY: AVX2 support verified; `mag_*` have length `w + 2`, `cur_d*` length `w`,
+                // `map_row` length `w + 2`, and `low`/`high` fit in `0..i16::MAX`.
+                x = unsafe {
+                    canny_nms_row_avx2(
+                        w,
+                        &cur_dx,
+                        &cur_dy,
+                        mag_prev,
+                        mag_cur,
+                        mag_next,
+                        low as i16,
+                        high as i16,
+                        map_row,
+                        global_row_off,
+                        seeds,
+                    )
+                };
+            }
+            while x < w {
+                let m = i32::from(mag_cur[x + 1]);
+                if m <= low {
+                    map_row[x + 1] = 1;
+                    x += 1;
+                    continue;
+                }
+                let xs = i32::from(cur_dx[x]);
+                let ys = i32::from(cur_dy[x]);
+                let ax = xs.abs();
+                let ay = ys.abs() << 15;
+                let tg22x = ax * TG22;
+                let keep = if ay < tg22x {
+                    m > i32::from(mag_cur[x]) && m >= i32::from(mag_cur[x + 2])
+                } else {
+                    let tg67x = tg22x + (ax << 16);
+                    if ay > tg67x {
+                        m > i32::from(mag_prev[x + 1]) && m >= i32::from(mag_next[x + 1])
+                    } else if (xs ^ ys) < 0 {
+                        m > i32::from(mag_prev[x + 2]) && m > i32::from(mag_next[x])
+                    } else {
+                        m > i32::from(mag_prev[x]) && m > i32::from(mag_next[x + 2])
+                    }
+                };
+                if keep {
+                    if m > high {
+                        map_row[x + 1] = 2;
+                        seeds.push(global_row_off + x + 1);
+                    } else {
+                        map_row[x + 1] = 0;
+                    }
+                } else {
+                    map_row[x + 1] = 1;
+                }
+                x += 1;
+            }
+        }
+        cur_has_gt = next_has_gt;
+        std::mem::swap(&mut cur_dx, &mut next_dx);
+        std::mem::swap(&mut cur_dy, &mut next_dy);
+        let tmp = idx_prev;
+        idx_prev = idx_cur;
+        idx_cur = idx_next;
+        idx_next = tmp;
+    }
+    row_sc.dx = cur_dx;
+    row_sc.dy = cur_dy;
+    row_sc.next_dx = next_dx;
+    row_sc.next_dy = next_dy;
+}
+
+fn canny_hysteresis(w: usize, sc: &mut CannyScratch) {
+    let mapstep = w + 2;
+    sc.stack.clear();
+    for band in &mut sc.band_seeds {
+        sc.stack.append(band);
+    }
+    let map = sc.map.as_mut_slice();
+    while let Some(pos) = sc.stack.pop() {
+        let offsets = [
+            pos - mapstep - 1,
+            pos - mapstep,
+            pos - mapstep + 1,
+            pos - 1,
+            pos + 1,
+            pos + mapstep - 1,
+            pos + mapstep,
+            pos + mapstep + 1,
+        ];
+        for nb in offsets {
+            if map[nb] == 0 {
+                map[nb] = 2;
+                sc.stack.push(nb);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_nonzero_avx2(bytes: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let mut offset = 0usize;
+    let mut active = 0usize;
+    for chunk in bytes.as_chunks::<32>().0 {
+        let v = _mm256_loadu_si256(chunk.as_ptr().cast());
+        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+        active += eq.count_zeros() as usize;
+        offset += 32;
+    }
+    (active, offset)
 }
 
 fn count_nonzero_bytes(bytes: &[u8]) -> usize {
@@ -180,17 +752,8 @@ fn count_nonzero_bytes(bytes: &[u8]) -> usize {
     let mut active = 0usize;
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
-        use std::arch::x86_64::*;
-        // AVX2 support is verified above and each 32-byte chunk stays inside `bytes`.
-        unsafe {
-            let zero = _mm256_setzero_si256();
-            for chunk in bytes.as_chunks::<32>().0 {
-                let v = _mm256_loadu_si256(chunk.as_ptr().cast());
-                let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
-                active += eq.count_zeros() as usize;
-                offset += 32;
-            }
-        }
+        // SAFETY: AVX2 support is verified above.
+        (active, offset) = unsafe { count_nonzero_avx2(bytes) };
     }
     active + bytes[offset..].iter().filter(|&&b| b != 0).count()
 }
@@ -239,7 +802,7 @@ fn or_assign_bytes(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn or4_avx2(dst: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) -> usize {
     use std::arch::x86_64::*;
@@ -267,6 +830,7 @@ unsafe fn or4_avx2(dst: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) -> usize {
     offset
 }
 
+#[cfg(test)]
 fn or4_bytes(dst: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) {
     let n = dst.len().min(a.len()).min(b.len()).min(c.len());
     let mut offset = 0usize;
@@ -339,48 +903,135 @@ pub(crate) fn detect_skin_with(
     selection.matches.pop().map(|(_, m)| m)
 }
 
-fn contours(src: &impl ToInputArray, mode: i32, offset: Point) -> CvResult<Vector<Contour>> {
-    let mut found = Vector::new();
-    imgproc::find_contours(src, &mut found, mode, imgproc::CHAIN_APPROX_SIMPLE, offset)?;
-    Ok(found)
+#[inline]
+fn bounds_of(pts: &[Point]) -> Rect {
+    let (mut min_x, mut max_x) = (pts[0].x, pts[0].x);
+    let (mut min_y, mut max_y) = (pts[0].y, pts[0].y);
+    for &p in &pts[1..] {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    Rect::new(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
 }
 
-fn hull(contour: &Contour) -> CvResult<(Contour, f64)> {
-    let mut h = Contour::new();
-    imgproc::convex_hull_def(contour, &mut h)?;
-    let area = imgproc::contour_area_def(&h)?;
-    Ok((h, area))
+#[inline]
+fn cross(o: Point, a: Point, b: Point) -> i64 {
+    i64::from(a.x - o.x) * i64::from(b.y - o.y) - i64::from(a.y - o.y) * i64::from(b.x - o.x)
 }
 
-fn circularity(h: &Contour, area: f64) -> CvResult<f64> {
-    let p = imgproc::arc_length(h, true)?;
-    Ok(4. * std::f64::consts::PI * area / (p * p).max(1.))
+fn contour_area_pts(pts: &[Point]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a00 = 0.0f64;
+    let mut prev = pts[n - 1];
+    for &cur in pts {
+        a00 += f64::from(prev.x) * f64::from(cur.y) - f64::from(prev.y) * f64::from(cur.x);
+        prev = cur;
+    }
+    (a00 * 0.5).abs()
 }
 
-fn filled(c: &Contour, bounds: Rect) -> CvResult<Mat> {
-    let mut mask = Mat::zeros(bounds.height, bounds.width, core::CV_8U)?.to_mat()?;
-    imgproc::draw_contours(
-        &mut mask,
-        &Vector::<Contour>::from_iter([c.clone()]),
-        0,
-        Scalar::all(255.),
-        imgproc::FILLED,
-        imgproc::LINE_8,
-        &core::no_array(),
-        0,
-        Point::new(-bounds.x, -bounds.y),
-    )?;
-    Ok(mask)
+fn convex_hull_into<'a>(pts: &[Point], scratch: &'a mut HullScratch) -> &'a [Point] {
+    scratch.lower.clear();
+    if pts.len() <= 1 {
+        scratch.lower.extend_from_slice(pts);
+        return &scratch.lower;
+    }
+    scratch.sorted.clear();
+    scratch.sorted.extend_from_slice(pts);
+    scratch
+        .sorted
+        .sort_unstable_by(|a, b| a.x.cmp(&b.x).then(a.y.cmp(&b.y)));
+    scratch.sorted.dedup();
+    if scratch.sorted.len() <= 2 {
+        scratch.lower.extend_from_slice(&scratch.sorted);
+        return &scratch.lower;
+    }
+    for &p in &scratch.sorted {
+        while scratch.lower.len() >= 2
+            && cross(
+                scratch.lower[scratch.lower.len() - 2],
+                scratch.lower[scratch.lower.len() - 1],
+                p,
+            ) <= 0
+        {
+            scratch.lower.pop();
+        }
+        scratch.lower.push(p);
+    }
+    scratch.upper.clear();
+    for &p in scratch.sorted.iter().rev() {
+        while scratch.upper.len() >= 2
+            && cross(
+                scratch.upper[scratch.upper.len() - 2],
+                scratch.upper[scratch.upper.len() - 1],
+                p,
+            ) <= 0
+        {
+            scratch.upper.pop();
+        }
+        scratch.upper.push(p);
+    }
+    scratch.lower.pop();
+    scratch.upper.pop();
+    scratch.lower.extend_from_slice(&scratch.upper);
+    &scratch.lower
 }
 
-fn erode(mask: &Mat) -> CvResult<Mat> {
-    let mut inner = Mat::default();
-    imgproc::erode_def(mask, &mut inner, &Mat::default())?;
-    Ok(inner)
+pub(super) fn hull_area_with(pts: &[Point], scratch: &mut HullScratch) -> f64 {
+    let h = convex_hull_into(pts, scratch);
+    contour_area_pts(h)
+}
+
+fn circularity(h: &[Point], area: f64) -> f64 {
+    let n = h.len();
+    let mut p = 0.0f64;
+    if n >= 2 {
+        let mut prev = h[n - 1];
+        for &cur in h {
+            let dx = (cur.x - prev.x) as f32;
+            let dy = (cur.y - prev.y) as f32;
+            p += f64::from((dx * dx + dy * dy).sqrt());
+            prev = cur;
+        }
+    }
+    4. * std::f64::consts::PI * area / (p * p).max(1.)
+}
+
+#[inline]
+fn point_in_convex_polygon(hull: &[Point], px: i32, py: i32) -> bool {
+    let n = hull.len();
+    if n < 3 {
+        return false;
+    }
+    let p = Point::new(px, py);
+    let mut prev = hull[n - 1];
+    for &cur in hull {
+        if cross(prev, cur, p) < 0 {
+            return false;
+        }
+        prev = cur;
+    }
+    true
+}
+
+fn erode_bytes(mask: &[u8], w: usize, h: usize, scratch: &mut Vec<u64>) -> Vec<u8> {
+    let mut m = crate::regions::Mask::from_pixels(mask, w, h);
+    m.erode_rect(1, scratch);
+    let mut out = vec![0u8; w * h];
+    m.write_bytes(&mut out);
+    out
 }
 
 struct Scene<'a> {
-    lab: &'a Mat,
+    lab: material::LabView<'a>,
+    lab_l: &'a [u8],
+    lab_a: &'a [u8],
+    lab_b: &'a [u8],
     platforms: Vec<Platform>,
     support: Option<&'a [u8]>,
     width: i32,
@@ -389,14 +1040,9 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
-    fn support_under(
-        &self,
-        x: i32,
-        y: i32,
-        diameter: f64,
-    ) -> CvResult<Option<Vec<(usize, usize)>>> {
+    fn support_under(&self, x: i32, y: i32, diameter: f64) -> Option<Vec<(usize, usize)>> {
         let Some(mask) = self.support else {
-            return Ok(Some(Vec::new()));
+            return Some(Vec::new());
         };
         let left = (x - 4).max(0);
         let right = (x + 5).min(self.width);
@@ -415,7 +1061,7 @@ impl Scene<'_> {
             })
             .count();
         if hits >= 2 {
-            return Ok(Some(Vec::new()));
+            return Some(Vec::new());
         }
         let mut best = Vec::new();
         for p in &self.platforms {
@@ -429,13 +1075,9 @@ impl Scene<'_> {
             let mut supported = 0;
             for &py in &rows {
                 let start = points.len();
+                let local_y = py - self.top;
                 for px in left..right {
-                    if imgproc::point_polygon_test(
-                        &p.hull,
-                        Point2f::new(px as f32, (py - self.top) as f32),
-                        false,
-                    )? >= 0.
-                    {
+                    if point_in_convex_polygon(&p.hull, px, local_y) {
                         points.push((px as usize, py as usize));
                     }
                 }
@@ -449,74 +1091,81 @@ impl Scene<'_> {
                 best = points;
             }
         }
-        Ok((!best.is_empty()).then_some(best))
+        (!best.is_empty()).then_some(best)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn measure(
         &self,
-        selection: &mut Selection,
+        sel_height: i32,
+        sel_min_foot_ratio: f64,
+        out: &mut Vec<(Rect, SkinMatch)>,
         head: &Head,
         sample: &material::Material,
         body: &Shape,
         widths: &mut Vec<i32>,
         median_buf: &mut Vec<i32>,
-    ) -> CvResult<bool> {
+        morph_scratch: &mut Vec<u64>,
+        fill_scratch: &mut contours::FillScratch,
+        fill_buf: &mut Vec<u8>,
+    ) -> bool {
         let origin = Point::new(0, self.top);
         let b = body.bounds;
         let h = head.bounds;
-        if !upright(selection, h + origin, b + origin, body.solidity) {
-            return Ok(false);
+        if body.solidity < 0.86
+            || !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin)
+        {
+            return false;
         }
-        let mask = filled(&body.contour, b)?;
+        contours::fill_poly_into(&body.contour, b, fill_scratch, fill_buf);
+        let mask_bytes = fill_buf.as_slice();
         widths.clear();
         widths.extend(
-            mask.data_bytes()?
+            mask_bytes
                 .chunks_exact(b.width as usize)
                 .map(|row| count_nonzero_bytes(row) as i32),
         );
         if !has_waist(widths, median_buf) {
-            return Ok(false);
+            return false;
         }
-        let core = erode(&mask)?;
-        let Some(colour) = material::median_colour_roi(
+        let core = erode_bytes(mask_bytes, b.width as usize, b.height as usize, morph_scratch);
+        let Some(colour) = material::median_colour_roi_slice(
             self.lab,
             b,
             &core,
+            b.width as usize,
             Rect::new(0, 0, b.width, b.height),
-        )?
+        )
         else {
-            return Ok(false);
+            return false;
         };
         if material::distance(colour, sample.colour) > 35. {
-            return Ok(false);
+            return false;
         }
         let rows = (round(diameter(h) * 0.25).max(3)).min(b.height);
-        let Some(base) = material::median_colour_roi(
+        let Some(base) = material::median_colour_roi_slice(
             self.lab,
             Rect::new(b.x, b.y + b.height - rows, b.width, rows),
             &core,
+            b.width as usize,
             Rect::new(0, b.height - rows, b.width, rows),
-        )?
+        )
         else {
-            return Ok(false);
+            return false;
         };
         if material::distance(base, sample.colour) > 35.
             && (base[1] - sample.colour[1]).hypot(base[2] - sample.colour[2]) > sample.tolerance
         {
-            return Ok(false);
+            return false;
         }
         let foot_y = b.br().y + self.top;
-        let Some(points) = self.support_under(round(center_x(b)), foot_y, diameter(h))? else {
-            return Ok(false);
+        let Some(points) = self.support_under(round(center_x(b)), foot_y, diameter(h)) else {
+            return false;
         };
         let bounds = h | b;
         let mut silhouette = vec![0; bounds.area() as usize];
-        for (part, pixels) in [(h, &sample.mask), (b, &mask)] {
-            for (dy, row) in pixels
-                .data_bytes()?
-                .chunks_exact(part.width as usize)
-                .enumerate()
-            {
+        for (part, pixels) in [(h, sample.mask.as_slice()), (b, mask_bytes)] {
+            for (dy, row) in pixels.chunks_exact(part.width as usize).enumerate() {
                 let start = ((part.y - bounds.y) as usize + dy) * bounds.width as usize
                     + (part.x - bounds.x) as usize;
                 for (dst, &v) in silhouette[start..].iter_mut().zip(row) {
@@ -524,26 +1173,23 @@ impl Scene<'_> {
                 }
             }
         }
-        consider(
-            selection,
-            (
-                h + origin,
-                SkinMatch {
-                    x: center_x(b),
-                    y: f64::from(foot_y),
-                    score: head.roundness.min(body.solidity),
-                    bbox: (
-                        bounds.x as usize,
-                        (bounds.y + self.top) as usize,
-                        bounds.width as usize,
-                        bounds.height as usize,
-                    ),
-                    mask: silhouette,
-                    support_points: points,
-                },
-            ),
-        );
-        Ok(true)
+        out.push((
+            h + origin,
+            SkinMatch {
+                x: center_x(b),
+                y: f64::from(foot_y),
+                score: head.roundness.min(body.solidity),
+                bbox: (
+                    bounds.x as usize,
+                    (bounds.y + self.top) as usize,
+                    bounds.width as usize,
+                    bounds.height as usize,
+                ),
+                mask: silhouette,
+                support_points: points,
+            },
+        ));
+        true
     }
 }
 
@@ -564,205 +1210,709 @@ fn visit(
     let top = (f64::from(height) * 0.35) as i32;
     let crop_rows = height - top;
     let crop_cols = width;
-    let borrowed = crate::template::bgr(frame)?;
-    let crop = borrowed.roi(Rect::new(0, top, width, crop_rows))?;
-    imgproc::cvt_color_def(&crop, &mut scratch.lab, imgproc::COLOR_BGR2Lab)?;
-    imgproc::cvt_color_def(&crop, &mut scratch.gray, imgproc::COLOR_BGR2GRAY)?;
-    core::split(&scratch.lab, &mut scratch.channels)?;
-    let crop_len = crop_rows as usize * crop_cols as usize;
-    for buf in &mut scratch.edge_bufs {
-        buf.resize(crop_len, 0);
+    let crop_rows_u = crop_rows as usize;
+    let crop_cols_u = crop_cols as usize;
+    let crop_len = crop_rows_u * crop_cols_u;
+    scratch.lab_buf.resize(crop_len * 3, 0);
+    scratch.gray_buf.resize(crop_len, 0);
+    for ch in &mut scratch.ch_bufs {
+        ch.resize(crop_len, 0);
     }
-    let ensure_cont = |m: Mat| -> CvResult<Mat> {
-        if m.is_continuous() {
-            Ok(m)
-        } else {
-            m.try_clone()
+    let mapstep = crop_cols_u + 2;
+    scratch.edge_padded.resize(mapstep * (crop_rows_u + 2), 0);
+    let bgr_crop =
+        &frame.bgr[top as usize * crop_cols_u * 3..height as usize * crop_cols_u * 3];
+    let use_pool = crop_len >= 32_768;
+    if use_pool && scratch.pool.is_none() {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .saturating_sub(1);
+        if workers > 0 {
+            scratch.pool = Some(std::sync::Arc::new(crate::screen::WorkPool::new(workers)));
         }
-    };
-    let gray_cont = if scratch.gray.is_continuous() {
-        None
-    } else {
-        Some(scratch.gray.try_clone()?)
-    };
-    let gray_ref = gray_cont.as_ref().unwrap_or(&scratch.gray);
-    let ch0 = ensure_cont(scratch.channels.get(0)?)?;
-    let ch1 = ensure_cont(scratch.channels.get(1)?)?;
-    let ch2 = ensure_cont(scratch.channels.get(2)?)?;
-    let [e0, e1, e2, e3] = &mut scratch.edge_bufs;
-    struct EdgeTask<'a> {
-        src: &'a [u8],
-        dst: &'a mut [u8],
-        t1: f64,
-        t2: f64,
-        err: Option<opencv::Error>,
     }
-    let mut tasks = [
-        EdgeTask {
-            src: gray_ref.data_bytes()?,
-            dst: e0.as_mut_slice(),
-            t1: 25.,
-            t2: 70.,
-            err: None,
-        },
-        EdgeTask {
-            src: ch0.data_bytes()?,
-            dst: e1.as_mut_slice(),
-            t1: 20.,
-            t2: 60.,
-            err: None,
-        },
-        EdgeTask {
-            src: ch1.data_bytes()?,
-            dst: e2.as_mut_slice(),
-            t1: 20.,
-            t2: 60.,
-            err: None,
-        },
-        EdgeTask {
-            src: ch2.data_bytes()?,
-            dst: e3.as_mut_slice(),
-            t1: 20.,
-            t2: 60.,
-            err: None,
-        },
-    ];
-    let run_canny = |_i: usize, task: &mut EdgeTask<'_>| {
-        let res = (|| -> CvResult<()> {
-            let src_mat = Mat::new_rows_cols_with_bytes::<u8>(crop_rows, crop_cols, task.src)?;
-            let mut dst_mat =
-                Mat::new_rows_cols_with_bytes_mut::<u8>(crop_rows, crop_cols, task.dst)?;
-            imgproc::canny_def(&src_mat, &mut dst_mat, task.t1, task.t2)?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            task.err = Some(e);
-        }
-    };
-    if crop_len >= 32_768 {
-        let pool = scratch
+    let pool_threads = if use_pool {
+        scratch
             .pool
-            .get_or_insert_with(|| crate::screen::WorkPool::new(3));
-        pool.for_each_mut(&mut tasks, run_canny);
+            .as_deref()
+            .map_or(1, crate::screen::WorkPool::max_threads)
     } else {
-        for (i, task) in tasks.iter_mut().enumerate() {
-            run_canny(i, task);
-        }
+        1
+    };
+    if scratch.workers.len() < pool_threads {
+        scratch.workers.resize_with(pool_threads, WorkerScratch::default);
     }
-    for task in tasks {
-        if let Some(e) = task.err {
-            return Err(e);
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    {
+        struct ColorBand<'a> {
+            rows: i32,
+            bgr: &'a [u8],
+            lab: &'a mut [u8],
+            gray: &'a mut [u8],
+            ch0: &'a mut [u8],
+            ch1: &'a mut [u8],
+            ch2: &'a mut [u8],
+            err: Option<opencv::Error>,
         }
-    }
-    or4_bytes(e0, e1, e2, e3);
-    let edges_mat = Mat::new_rows_cols_with_bytes::<u8>(crop_rows, crop_cols, e0)?;
-    let (mut heads, mut shapes, mut platforms) = (Vec::new(), Vec::new(), Vec::new());
-    let head_range = 8f64.max(f64::from(width) * 0.018)..=f64::from(width) * 0.10;
-    for c in contours(&edges_mat, imgproc::RETR_LIST, Point::default())? {
-        let b = imgproc::bounding_rect(&c)?;
-        if b.x <= 1
-            || b.br().x >= width - 1
-            || b.width < 5
-            || b.height < 5
-            || b.width * b.height < 20
-        {
-            continue;
-        }
-        let (h, area) = hull(&c)?;
-        if area < 20. {
-            continue;
-        }
-        let solidity = imgproc::contour_area_def(&c)? / area;
-        shapes.push(Shape {
-            bounds: b,
-            contour: c,
-            solidity,
-        });
-        if f64::from(b.width) >= f64::from(width) * 0.08
-            && area >= f64::from(width) * f64::from(height) * 0.003
-        {
-            platforms.push(Platform {
-                bounds: b,
-                hull: h.clone(),
-                area,
+        let n_bands = pool_threads.min(crop_rows_u).max(1);
+        let [c0, c1, c2] = &mut scratch.ch_bufs;
+        let mut bands = Vec::with_capacity(n_bands);
+        let mut rem_bgr = bgr_crop;
+        let mut rem_lab = scratch.lab_buf.as_mut_slice();
+        let mut rem_gray = scratch.gray_buf.as_mut_slice();
+        let mut rem_c0 = c0.as_mut_slice();
+        let mut rem_c1 = c1.as_mut_slice();
+        let mut rem_c2 = c2.as_mut_slice();
+        for b in 0..n_bands {
+            let y0 = b * crop_rows_u / n_bands;
+            let y1 = (b + 1) * crop_rows_u / n_bands;
+            let rows = y1 - y0;
+            let px = rows * crop_cols_u;
+            let (bgr, rb) = rem_bgr.split_at(px * 3);
+            rem_bgr = rb;
+            let (lab, rl) = rem_lab.split_at_mut(px * 3);
+            rem_lab = rl;
+            let (gray, rg) = rem_gray.split_at_mut(px);
+            rem_gray = rg;
+            let (ch0, rc0) = rem_c0.split_at_mut(px);
+            rem_c0 = rc0;
+            let (ch1, rc1) = rem_c1.split_at_mut(px);
+            rem_c1 = rc1;
+            let (ch2, rc2) = rem_c2.split_at_mut(px);
+            rem_c2 = rc2;
+            bands.push(ColorBand {
+                rows: rows as i32,
+                bgr,
+                lab,
+                gray,
+                ch0,
+                ch1,
+                ch2,
+                err: None,
             });
         }
-        if solidity < 0.72 || !head_range.contains(&f64::from(b.width)) {
-            continue;
+        let run_color = |_i: usize, band: &mut ColorBand<'_>| {
+            let res = (|| -> CvResult<()> {
+                let src_mat =
+                    Mat::new_rows_cols_with_bytes::<Vec3b>(band.rows, crop_cols, band.bgr)?;
+                let mut lab_mat =
+                    Mat::new_rows_cols_with_bytes_mut::<Vec3b>(band.rows, crop_cols, band.lab)?;
+                imgproc::cvt_color_def(&src_mat, &mut lab_mat, imgproc::COLOR_BGR2Lab)?;
+                crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
+                split_lab_3ch(band.lab, band.ch0, band.ch1, band.ch2);
+                Ok(())
+            })();
+            if let Err(e) = res {
+                band.err = Some(e);
+            }
+        };
+        if n_bands > 1 {
+            scratch.pool.as_ref().unwrap().for_each_mut(&mut bands, run_color);
+        } else {
+            run_color(0, &mut bands[0]);
         }
-        let roundness = circularity(&h, area)?;
-        match head_kind(width, b, roundness, solidity) {
-            1 => heads.push(Head {
-                bounds: b,
-                hull: h,
-                roundness,
-            }),
-            2 => {
-                for recovered in material::recover_heads(&scratch.lab, &h, b)? {
-                    let (h, area) = hull(&recovered)?;
+        for band in bands {
+            if let Some(e) = band.err {
+                return Err(e);
+            }
+        }
+    }
+    {
+        let mapstep = crop_cols_u + 2;
+        let map_total = mapstep * (crop_rows_u + 2);
+        let n_row_bands = if use_pool && pool_threads > 1 {
+            pool_threads.min(crop_rows_u).max(1)
+        } else {
+            1
+        };
+        for cs in &mut scratch.canny_scratch {
+            cs.map.resize(map_total, 1);
+            cs.map[..mapstep].fill(1);
+            cs.map[(crop_rows_u + 1) * mapstep..].fill(1);
+            if cs.band_seeds.len() < n_row_bands {
+                cs.band_seeds.resize_with(n_row_bands, Vec::new);
+            } else {
+                cs.band_seeds.truncate(n_row_bands);
+            }
+        }
+        if n_row_bands > 1 {
+            struct CannyBandTask<'a> {
+                src: &'a [u8],
+                y0: usize,
+                y1: usize,
+                low: i32,
+                high: i32,
+                map_band: &'a mut [u8],
+                seeds: &'a mut Vec<usize>,
+            }
+            let [cs0, cs1, cs2, cs3] = &mut scratch.canny_scratch;
+            let ordered = [
+                (scratch.ch_bufs[0].as_slice(), 20, 60, cs1),
+                (scratch.gray_buf.as_slice(), 25, 70, cs0),
+                (scratch.ch_bufs[1].as_slice(), 20, 60, cs2),
+                (scratch.ch_bufs[2].as_slice(), 20, 60, cs3),
+            ];
+            let mut tasks: Vec<std::sync::Mutex<CannyBandTask<'_>>> =
+                Vec::with_capacity(4 * n_row_bands);
+            // Push L and gray first so denser bands start immediately under work-stealing.
+            for (src, low, high, cs) in ordered {
+                let mut rem_map = &mut cs.map[mapstep..(crop_rows_u + 1) * mapstep];
+                let mut rem_seeds = cs.band_seeds.as_mut_slice();
+                for b in 0..n_row_bands {
+                    let y0 = b * crop_rows_u / n_row_bands;
+                    let y1 = (b + 1) * crop_rows_u / n_row_bands;
+                    let (map_band, rm) = rem_map.split_at_mut((y1 - y0) * mapstep);
+                    rem_map = rm;
+                    let (sb, rs) = rem_seeds.split_at_mut(1);
+                    rem_seeds = rs;
+                    tasks.push(std::sync::Mutex::new(CannyBandTask {
+                        src,
+                        y0,
+                        y1,
+                        low,
+                        high,
+                        map_band,
+                        seeds: &mut sb[0],
+                    }));
+                }
+            }
+            let next_task = std::sync::atomic::AtomicUsize::new(0);
+            let n_tasks = tasks.len();
+            let run_sobel_nms = |_i: usize, worker: &mut WorkerScratch| loop {
+                let idx = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= n_tasks {
+                    break;
+                }
+                let mut guard = tasks[idx].lock().unwrap_or_else(|e| e.into_inner());
+                let t = &mut *guard;
+                canny_sobel_nms_band(
+                    t.src,
+                    crop_cols_u,
+                    crop_rows_u,
+                    t.y0,
+                    t.y1,
+                    t.low,
+                    t.high,
+                    t.map_band,
+                    t.seeds,
+                    &mut worker.canny_row,
+                    avx2,
+                );
+            };
+            scratch
+                .pool
+                .as_ref()
+                .unwrap()
+                .for_each_mut(&mut scratch.workers[..pool_threads], run_sobel_nms);
+            drop(tasks);
+            scratch
+                .pool
+                .as_ref()
+                .unwrap()
+                .for_each_mut(&mut scratch.canny_scratch, |_i, cs| {
+                    canny_hysteresis(crop_cols_u, cs);
+                });
+        } else {
+            let channels: [(&[u8], i32, i32); 4] = [
+                (scratch.gray_buf.as_slice(), 25, 70),
+                (scratch.ch_bufs[0].as_slice(), 20, 60),
+                (scratch.ch_bufs[1].as_slice(), 20, 60),
+                (scratch.ch_bufs[2].as_slice(), 20, 60),
+            ];
+            let row_sc = &mut scratch.workers[0].canny_row;
+            for ((src, low, high), cs) in channels.into_iter().zip(&mut scratch.canny_scratch) {
+                canny_sobel_nms_band(
+                    src,
+                    crop_cols_u,
+                    crop_rows_u,
+                    0,
+                    crop_rows_u,
+                    low,
+                    high,
+                    &mut cs.map[mapstep..(crop_rows_u + 1) * mapstep],
+                    &mut cs.band_seeds[0],
+                    row_sc,
+                    avx2,
+                );
+                canny_hysteresis(crop_cols_u, cs);
+            }
+        }
+    }
+    {
+        let mapstep = crop_cols_u + 2;
+        let m0 = scratch.canny_scratch[0].map.as_slice();
+        let m1 = scratch.canny_scratch[1].map.as_slice();
+        let m2 = scratch.canny_scratch[2].map.as_slice();
+        let m3 = scratch.canny_scratch[3].map.as_slice();
+        scratch.edge_padded[..mapstep].fill(0);
+        scratch.edge_padded[(crop_rows_u + 1) * mapstep..].fill(0);
+        struct MergeBand<'a> {
+            y0: usize,
+            rows: usize,
+            dst_padded: &'a mut [i8],
+        }
+        let n_bands = pool_threads.min(crop_rows_u).max(1);
+        let mut bands = Vec::with_capacity(n_bands);
+        let mut rem_dst = &mut scratch.edge_padded[mapstep..(crop_rows_u + 1) * mapstep];
+        for b in 0..n_bands {
+            let y0 = b * crop_rows_u / n_bands;
+            let y1 = (b + 1) * crop_rows_u / n_bands;
+            let rows = y1 - y0;
+            let (dst_padded, rest) = rem_dst.split_at_mut(rows * mapstep);
+            rem_dst = rest;
+            bands.push(MergeBand {
+                y0,
+                rows,
+                dst_padded,
+            });
+        }
+        let run_merge = |_i: usize, band: &mut MergeBand<'_>| {
+            for dy in 0..band.rows {
+                let off = (band.y0 + dy + 1) * mapstep + 1;
+                let r0 = &m0[off..off + crop_cols_u];
+                let r1 = &m1[off..off + crop_cols_u];
+                let r2 = &m2[off..off + crop_cols_u];
+                let r3 = &m3[off..off + crop_cols_u];
+                let padded_row = &mut band.dst_padded[dy * mapstep..(dy + 1) * mapstep];
+                padded_row[0] = 0;
+                padded_row[crop_cols_u + 1] = 0;
+                let dst_row = &mut padded_row[1..1 + crop_cols_u];
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 support verified and slices have length `crop_cols_u`.
+                    unsafe { finalize_or4_row_i8_avx2(r0, r1, r2, r3, dst_row) };
+                    continue;
+                }
+                for ((((d, &a), &b), &c), &e) in dst_row
+                    .iter_mut()
+                    .zip(r0)
+                    .zip(r1)
+                    .zip(r2)
+                    .zip(r3)
+                {
+                    *d = i8::from(a == 2 || b == 2 || c == 2 || e == 2);
+                }
+            }
+        };
+        if n_bands > 1 {
+            scratch.pool.as_ref().unwrap().for_each_mut(&mut bands, run_merge);
+        } else {
+            run_merge(0, &mut bands[0]);
+        }
+        #[cfg(test)]
+        {
+            scratch.edge_snapshot.resize(crop_len, 0);
+            for y in 0..crop_rows_u {
+                let src_row = &scratch.edge_padded[(y + 1) * mapstep + 1..(y + 1) * mapstep + 1 + crop_cols_u];
+                let dst_row = &mut scratch.edge_snapshot[y * crop_cols_u..(y + 1) * crop_cols_u];
+                for (&s, d) in src_row.iter().zip(dst_row.iter_mut()) {
+                    *d = if s != 0 { 255 } else { 0 };
+                }
+            }
+        }
+    }
+    let lab_view = material::LabView {
+        pixels: scratch.lab_buf.as_chunks::<3>().0,
+        cols: crop_cols_u,
+        rows: crop_rows_u,
+    };
+    enum HeadSlot {
+        Direct(Head),
+        Recover {
+            fragment: Contour,
+            bounds: Rect,
+            recovered: Vec<Head>,
+        },
+    }
+    let (mut head_slots, mut shapes, mut platforms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rec_count = 0usize;
+    let h_min = 8f64.max(f64::from(width) * 0.018);
+    let h_max = f64::from(width) * 0.10;
+    let d_min = 0.9 * h_min;
+    let d_max = 1.125 * h_max;
+    let min_platform_w = f64::from(width) * 0.08;
+    let min_platform_area = f64::from(width) * f64::from(height) * 0.003;
+    let min_foot_y = f64::from(height) * selection.min_foot_ratio;
+    let origin = Point::new(0, top);
+    let sel_height = selection.height;
+    let sel_min_foot = selection.min_foot_ratio;
+    {
+        let WorkerScratch {
+            hull_scratch: hull_sc,
+            contour_pts,
+            ..
+        } = &mut scratch.workers[0];
+        contours::find_contours_padded_i8(
+            &mut scratch.edge_padded,
+            crop_cols_u,
+            crop_rows_u,
+            false,
+            Point::default(),
+            contour_pts,
+            |pts, b| {
+                if pts.len() < 2 {
+                    return;
+                }
+                if b.x <= 1
+                    || b.br().x >= width - 1
+                    || b.width < 5
+                    || b.height < 5
+                    || b.width * b.height < 20
+                {
+                    return;
+                }
+                let bw = f64::from(b.width);
+                let bh = f64::from(b.height);
+                let maybe_platform = bw >= min_platform_w && bw * bh >= min_platform_area;
+                let maybe_head =
+                    (h_min..=h_max).contains(&bw) && (0.65..=1.55).contains(&(bw / bh));
+                let foot_y = b.br().y + top;
+                let maybe_body = bh >= 1.15 * bw
+                    && f64::from(foot_y) >= min_foot_y
+                    && foot_y < height - 2
+                    && (0.54 * d_min..=1.66 * d_max).contains(&bw)
+                    && (1.14 * d_min..=3.81 * d_max).contains(&bh);
+                if !(maybe_platform || maybe_head || maybe_body) {
+                    return;
+                }
+                let h = convex_hull_into(pts, hull_sc);
+                let area = contour_area_pts(h);
+                if area < 20. {
+                    return;
+                }
+                let solidity = contour_area_pts(pts) / area;
+                if maybe_body && solidity >= 0.86 {
+                    shapes.push(Shape {
+                        bounds: b,
+                        contour: pts.to_vec(),
+                        solidity,
+                    });
+                }
+                if maybe_platform && area >= min_platform_area {
+                    platforms.push(Platform {
+                        bounds: b,
+                        hull: h.to_vec(),
+                        area,
+                    });
+                }
+                if !maybe_head || solidity < 0.72 {
+                    return;
+                }
+                let roundness = circularity(h, area);
+                match head_kind(width, b, roundness, solidity) {
+                    1 => {
+                        if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
+                            head_slots.push(HeadSlot::Direct(Head {
+                                bounds: b,
+                                hull: h.to_vec(),
+                                roundness,
+                            }));
+                        }
+                    }
+                    2 => {
+                        let duplicate = head_slots.iter().position(|slot| {
+                            matches!(
+                                slot,
+                                HeadSlot::Recover { bounds, fragment, .. }
+                                    if *bounds == b && fragment.as_slice() == h
+                            )
+                        });
+                        if let Some(index) = duplicate {
+                            // The last discovery is first in OpenCV's reversed contour order.
+                            head_slots[index..].rotate_left(1);
+                        } else {
+                            rec_count += 1;
+                            head_slots.push(HeadSlot::Recover {
+                                fragment: h.to_vec(),
+                                bounds: b,
+                                recovered: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
+    }
+    // Match OpenCV `find_contours(RETR_LIST)` exact reverse discovery order for deterministic ties.
+    head_slots.reverse();
+    shapes.reverse();
+    platforms.reverse();
+    if rec_count > 0 {
+        let mut rec_items: Vec<(usize, Contour, Rect)> = Vec::with_capacity(rec_count);
+        for (slot_idx, slot) in head_slots.iter_mut().enumerate() {
+            if let HeadSlot::Recover {
+                fragment, bounds, ..
+            } = slot
+            {
+                rec_items.push((slot_idx, std::mem::take(fragment), *bounds));
+            }
+        }
+        let n_rec_threads = if use_pool {
+            pool_threads.min(rec_items.len()).max(1)
+        } else {
+            1
+        };
+        if n_rec_threads > 1 {
+            struct RecSlot {
+                slot_idx: usize,
+                fragment: Contour,
+                bounds: Rect,
+                recovered: Vec<Head>,
+            }
+            let rec_slots: Vec<std::sync::Mutex<RecSlot>> = rec_items
+                .into_iter()
+                .map(|(slot_idx, fragment, bounds)| {
+                    std::sync::Mutex::new(RecSlot {
+                        slot_idx,
+                        fragment,
+                        bounds,
+                        recovered: Vec::new(),
+                    })
+                })
+                .collect();
+            let next_rec = std::sync::atomic::AtomicUsize::new(0);
+            let n_rec = rec_slots.len();
+            let run_rec = |_i: usize, worker: &mut WorkerScratch| loop {
+                let idx = next_rec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= n_rec {
+                    break;
+                }
+                let mut item = rec_slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+                let found = material::recover_heads(
+                    lab_view,
+                    &item.fragment,
+                    item.bounds,
+                    &mut worker.morph_scratch,
+                    &mut worker.region_scratch,
+                    &mut worker.mat_scratch,
+                );
+                for rec in found {
+                    let h = convex_hull_into(&rec, &mut worker.hull_scratch);
+                    let area = contour_area_pts(h);
                     if area < 20. {
                         continue;
                     }
-                    let r = imgproc::bounding_rect(&recovered)?;
-                    let roundness = circularity(&h, area)?;
-                    if head_kind(
-                        width,
-                        r,
-                        roundness,
-                        imgproc::contour_area_def(&recovered)? / area,
-                    ) == 1
+                    let r = bounds_of(&rec);
+                    let roundness = circularity(h, area);
+                    if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
+                        && can_have_upright_body(sel_height, sel_min_foot, r + origin)
                     {
-                        heads.push(Head {
+                        item.recovered.push(Head {
                             bounds: r,
-                            hull: h,
+                            hull: h.to_vec(),
                             roundness,
                         });
                     }
                 }
+            };
+            scratch
+                .pool
+                .as_ref()
+                .unwrap()
+                .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
+            for slot_mtx in rec_slots {
+                let item = slot_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
+                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[item.slot_idx] {
+                    *recovered = item.recovered;
+                }
             }
-            _ => {}
+        } else {
+            let worker = &mut scratch.workers[0];
+            for (slot_idx, fragment, bounds) in rec_items {
+                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[slot_idx] {
+                    for rec in material::recover_heads(
+                        lab_view,
+                        &fragment,
+                        bounds,
+                        &mut worker.morph_scratch,
+                        &mut worker.region_scratch,
+                        &mut worker.mat_scratch,
+                    ) {
+                        let h = convex_hull_into(&rec, &mut worker.hull_scratch);
+                        let area = contour_area_pts(h);
+                        if area < 20. {
+                            continue;
+                        }
+                        let r = bounds_of(&rec);
+                        let roundness = circularity(h, area);
+                        if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
+                            && can_have_upright_body(sel_height, sel_min_foot, r + origin)
+                        {
+                            recovered.push(Head {
+                                bounds: r,
+                                hull: h.to_vec(),
+                                roundness,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut heads: Vec<Head> = Vec::with_capacity(head_slots.len());
+    let mut push_unique_head = |h: Head| {
+        if !heads
+            .iter()
+            .any(|prev| prev.bounds == h.bounds && prev.hull == h.hull)
+        {
+            heads.push(h);
+        }
+    };
+    for slot in head_slots {
+        match slot {
+            HeadSlot::Direct(h) => push_unique_head(h),
+            HeadSlot::Recover { recovered, .. } => {
+                for h in recovered {
+                    push_unique_head(h);
+                }
+            }
         }
     }
     let SkinScratch {
-        lab,
-        widths,
-        median_buf,
+        ch_bufs,
+        pool,
+        workers,
         ..
     } = scratch;
     let scene = Scene {
-        lab,
+        lab: lab_view,
+        lab_l: &ch_bufs[0],
+        lab_a: &ch_bufs[1],
+        lab_b: &ch_bufs[2],
         platforms,
         support,
         width,
         height,
         top,
     };
-    let mut sampled = Vec::with_capacity(heads.len());
-    for h in &heads {
-        if let Some(sample) = material::sample_head(scene.lab, &h.hull, h.bounds)? {
-            sampled.push((h, sample));
-        }
+    struct HeadWork {
+        head: Head,
+        sample: Option<material::Material>,
+        cached_mat: Option<material::CachedMaterial>,
+        matches: Vec<(Rect, SkinMatch)>,
     }
+    let mut work: Vec<std::sync::Mutex<HeadWork>> = heads
+        .into_iter()
+        .map(|head| {
+            std::sync::Mutex::new(HeadWork {
+                head,
+                sample: None,
+                cached_mat: None,
+                matches: Vec::new(),
+            })
+        })
+        .collect();
     for backdrop in [false, true] {
         // Never retry an ambiguous first pass with the backdrop peeled away.
         if backdrop && (!allow_backdrop || !selection.matches.is_empty()) {
             break;
         }
-        for (h, sample) in &sampled {
+        let n_head_threads = if use_pool {
+            pool_threads.min(work.len()).max(1)
+        } else {
+            1
+        };
+        let process_one = |item: &mut HeadWork, w: &mut WorkerScratch| {
+            item.matches.clear();
+            if !backdrop {
+                item.sample = material::sample_head(
+                    scene.lab,
+                    &item.head.hull,
+                    item.head.bounds,
+                    &mut w.morph_scratch,
+                    &mut w.fill_scratch,
+                );
+            }
+            let Some(sample) = item.sample.as_ref() else {
+                return;
+            };
             let mut original_found = false;
             if !backdrop {
                 for body in &shapes {
-                    original_found |= scene.measure(selection, h, sample, body, widths, median_buf)?;
+                    original_found |= scene.measure(
+                        sel_height,
+                        sel_min_foot,
+                        &mut item.matches,
+                        &item.head,
+                        sample,
+                        body,
+                        &mut w.widths,
+                        &mut w.median_buf,
+                        &mut w.morph_scratch,
+                        &mut w.fill_scratch,
+                        &mut w.fill_buf,
+                    );
                 }
             }
+            let head_global = item.head.bounds + origin;
             material::visit_bodies(
                 scene.lab,
-                h.bounds,
+                scene.lab_l,
+                scene.lab_a,
+                scene.lab_b,
+                item.head.bounds,
                 sample,
+                &mut item.cached_mat,
                 backdrop,
                 original_found,
-                |body| scene.measure(selection, h, sample, body, widths, median_buf),
-            )?;
+                sel_height,
+                sel_min_foot,
+                scene.top,
+                &mut w.morph_scratch,
+                &mut w.region_scratch,
+                &mut w.mat_scratch,
+                &mut w.hull_scratch,
+                |b| upright_bounds(sel_height, sel_min_foot, head_global, b + origin),
+                |body, ms| {
+                    scene.measure(
+                        sel_height,
+                        sel_min_foot,
+                        &mut item.matches,
+                        &item.head,
+                        sample,
+                        body,
+                        &mut w.widths,
+                        &mut w.median_buf,
+                        ms,
+                        &mut w.fill_scratch,
+                        &mut w.fill_buf,
+                    )
+                },
+            );
+        };
+        if n_head_threads > 1 {
+            let next_head = std::sync::atomic::AtomicUsize::new(0);
+            let total = work.len();
+            let run_heads = |_i: usize, worker: &mut WorkerScratch| loop {
+                let idx = next_head.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let mut item = work[idx].lock().unwrap_or_else(|e| e.into_inner());
+                process_one(&mut item, worker);
+            };
+            pool.as_ref()
+                .unwrap()
+                .for_each_mut(&mut workers[..n_head_threads], run_heads);
+            for slot_mtx in &mut work {
+                let item = slot_mtx.get_mut().unwrap_or_else(|e| e.into_inner());
+                for m in item.matches.drain(..) {
+                    consider(selection, m);
+                }
+            }
+        } else {
+            let w = &mut workers[0];
+            for slot_mtx in &mut work {
+                let item = slot_mtx.get_mut().unwrap_or_else(|e| e.into_inner());
+                process_one(item, w);
+                for m in item.matches.drain(..) {
+                    consider(selection, m);
+                }
+            }
         }
     }
     Ok(())
@@ -771,6 +1921,10 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencv::{
+        core::{self, Vector},
+        prelude::*,
+    };
     use std::path::Path;
 
     fn fixture(name: &str) -> Frame {
@@ -908,7 +2062,17 @@ mod tests {
             if let Some((x, y)) = foot {
                 let piece = result.piece.expect(name);
                 assert_eq!(piece.source, "skin-shape", "{name}");
-                assert!((piece.x - x).hypot(piece.y - y) <= 4., "{name}: {piece:?}");
+                let foot_bottom_y = f64::from(piece.bbox[1] + piece.bbox[3]);
+                let contact_offset =
+                    reference.f("piece_anchor_dy_ratio").abs() * frame.height as f64;
+                assert!(
+                    (piece.x - x).hypot(foot_bottom_y - y) <= 4.,
+                    "{name}: {piece:?}"
+                );
+                assert!(
+                    (piece.y - (foot_bottom_y - contact_offset)).abs() <= 1e-6,
+                    "{name}: {piece:?}"
+                );
                 assert!(result.target.is_some(), "{name}");
             } else {
                 assert!(result.piece.is_none() && result.target.is_none(), "{name}");
@@ -1050,12 +2214,40 @@ mod tests {
                 ..Selection::default()
             };
             visit(frame, None, true, &mut selection, &mut scratch).unwrap();
-            assert_eq!(
-                scratch.edge_bufs[0].as_slice(),
-                seq_edges.data_bytes().unwrap(),
-                "{}x{}",
+            let seq_g = seq_gray.data_bytes().unwrap();
+            let bgr_crop = &frame.bgr[top as usize * frame.width * 3..];
+            let g_diffs: Vec<_> = scratch
+                .gray_buf
+                .iter()
+                .zip(seq_g)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(10)
+                .map(|(i, (&a, &b))| (i, [bgr_crop[3 * i], bgr_crop[3 * i + 1], bgr_crop[3 * i + 2]], a, b))
+                .collect();
+            assert!(
+                g_diffs.is_empty(),
+                "gray mismatch {}x{}: count={} first={g_diffs:?}",
                 frame.width,
-                frame.height
+                frame.height,
+                scratch.gray_buf.iter().zip(seq_g).filter(|(a, b)| a != b).count()
+            );
+            let seq_e = seq_edges.data_bytes().unwrap();
+            let e_diffs: Vec<_> = scratch
+                .edge_snapshot
+                .iter()
+                .zip(seq_e)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(10)
+                .map(|(i, (&a, &b))| (i, a, b))
+                .collect();
+            assert!(
+                e_diffs.is_empty(),
+                "edge mismatch {}x{}: count={} first={e_diffs:?}",
+                frame.width,
+                frame.height,
+                scratch.edge_snapshot.iter().zip(seq_e).filter(|(a, b)| a != b).count()
             );
         }
     }

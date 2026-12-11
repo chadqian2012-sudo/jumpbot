@@ -1,7 +1,16 @@
-# 跳一跳 屏幕识别自动脚本（自适应版）
+# JumpBot · 跳一跳控制台
 
-在 Windows 上截取微信小游戏「跳一跳」窗口画面，用 OpenCV 识别棋子与目标方块，
-模拟鼠标按住蓄力完成自动跳跃。当前配置按压系数固定为 k=2.61，在线自适应关闭。
+JumpBot 在 Windows 上读取微信小游戏「跳一跳」的画面，识别棋子和下一块平台，并根据窗口大小计算鼠标按住多久。桌面控制台和识别程序使用 Rust，图像处理使用 OpenCV。
+
+## 下载 v1.8.2（Windows x64）
+
+- **首次安装**可以用中文安装向导选择目录、CUDA 和 OpenCL。OpenCV 和运行库随包提供，安装时可断网。[可选组件安装包](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-setup-1.8.2-offline.exe)
+- **完整版**支持 CPU、CUDA 和 OpenCL。没有可用的显卡驱动时会使用 CPU。[完整版安装包](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-setup-1.8.2-full.exe) · [完整版免安装 ZIP](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-win64-v1.8.2-full.zip)
+- **轻量版**使用 CPU，适合只需要 CPU 识别的电脑。[轻量版安装包](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-setup-1.8.2-portable.exe) · [轻量版免安装 ZIP](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-win64-v1.8.2-portable.zip)
+
+使用 ZIP 时先完整解压，再双击 `jumpbot-desktop.exe`。手动打开微信里的小游戏，点击控制台的「启动脚本」。Alt+P 暂停或恢复，F8 停止。
+
+本版修正了普通方块受邻块颜色干扰而误等音乐盒奖励的问题。已识别落点但奖励类型未知时，按普通方块继续跳。遇到已知特殊方块，会分别核对连击分和延迟到账的奖励。[版本说明及校验文件](https://github.com/chadqian2012-sudo/jumpbot/releases/tag/v1.8.2) · [验证记录](TEST_SUMMARY_v1.8.2.md)
 
 ## Windows 桌面控制台
 

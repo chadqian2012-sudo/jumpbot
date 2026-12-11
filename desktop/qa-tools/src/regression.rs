@@ -32,6 +32,15 @@ pub struct Backends {
     #[arg(long,value_delimiter=',',default_value="cpu,simd",value_parser=["cpu","simd","auto","cuda","gpu","opencl"])]
     backend: Vec<String>,
 }
+#[derive(Args)]
+pub struct BenchSim {
+    #[arg(long)]
+    exe: PathBuf,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value = "simd", value_parser = ["cpu", "simd", "auto", "cuda", "gpu", "opencl"])]
+    backend: String,
+}
 fn clean(p: &Path) -> bool {
     let s = p.to_string_lossy().to_lowercase();
     let name = p
@@ -304,6 +313,13 @@ pub fn skin(s: Skin) -> Result<bool> {
     s.images.write(&summary)?;
     Ok(ok)
 }
+fn backend_matches(requested: &str, actual: &str) -> bool {
+    match requested {
+        "auto" => matches!(actual, "cpu" | "simd" | "cuda" | "gpu" | "opencl"),
+        "cuda" | "gpu" => matches!(actual, "cuda" | "gpu"),
+        _ => requested == actual,
+    }
+}
 pub fn backends(s: Backends) -> Result<bool> {
     let paths = s.images.files()?;
     let exe = exe(&s.images.exe)?;
@@ -322,12 +338,11 @@ pub fn backends(s: Backends) -> Result<bool> {
             .iter()
             .filter_map(|v| v["backend"].as_str())
             .collect();
-        let selected = !actual.is_empty()
-            && actual.iter().all(|&v| {
-                backend == "auto"
-                    || backend == v
-                    || (matches!(v, "gpu" | "cuda") && matches!(backend.as_str(), "gpu" | "cuda"))
-            });
+        let selected = values.iter().all(|v| {
+            v["backend"]
+                .as_str()
+                .is_some_and(|v| backend_matches(backend, v))
+        });
         let equal = selected
             && [
                 "changed",
@@ -344,6 +359,84 @@ pub fn backends(s: Backends) -> Result<bool> {
     }
     report["passed"] = ok.into();
     s.images.write(&report)?;
+    Ok(ok)
+}
+fn bench_sim_passes_thresholds(report: &Value, backend: &str) -> bool {
+    let jumps = report["jumps"].as_u64().unwrap_or(0);
+    let hit_rate = report["hit_rate_pct"].as_f64().unwrap_or(0.0);
+    let landing_rate = report["landing_rate_pct"].as_f64().unwrap_or(0.0);
+    let mlp_infer_us = report["mlp_infer_us_mean"]
+        .as_f64()
+        .unwrap_or(f64::INFINITY);
+    let selected = report["backend"]
+        .as_str()
+        .is_some_and(|v| backend_matches(backend, v));
+    let categories = &report["per_category_breakdown"];
+    selected
+        && jumps >= 150
+        && hit_rate > 97.0
+        && hit_rate <= 100.0
+        && (99.3..=100.0).contains(&landing_rate)
+        && (0.0..5.0).contains(&mlp_infer_us)
+        && report["calibrator_left_promoted"] == true
+        && report["calibrator_right_promoted"] == true
+        && report["mlp_holdout_evaluations"].as_u64().is_some_and(|n| n > 0)
+        && report["mlp_promoted"].is_boolean()
+        && [
+            "standard_diamond",
+            "narrow_dot",
+            "white_block_denial",
+            "ripple_dissipation",
+            "ground_shadow",
+            "cylinder_ellipse",
+            "missing_edge_diamond",
+            "special_platforms",
+            "off_center_drift",
+            "real_fixtures",
+        ]
+        .iter()
+        .all(|k| categories[*k]["jumps"].as_u64().is_some_and(|n| n > 0))
+}
+fn parse_bench_sim_stdout(stdout: &str) -> Result<Value> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or("Missing JSON line in --bench-sim output")?;
+    Ok(serde_json::from_str(line)?)
+}
+pub fn bench_sim(b: BenchSim) -> Result<bool> {
+    let exe = exe(&b.exe)?;
+    let mut cmd = Command::new(&exe);
+    cmd.env("JUMPBOT_NO_INPUT", "1")
+        .args(["--backend", &b.backend]);
+    if matches!(b.backend.as_str(), "simd" | "cpu") {
+        cmd.args(["--no-cuda", "--no-opencl"]);
+    }
+    cmd.arg("--bench-sim");
+    let o = cmd.output()?;
+    if !o.status.success() {
+        return Err(format!(
+            "{} {} --bench-sim exited {}: {}",
+            exe.display(),
+            b.backend,
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        )
+        .into());
+    }
+    let stdout = String::from_utf8(o.stdout)?;
+    let mut report = parse_bench_sim_stdout(&stdout)?;
+    let ok = bench_sim_passes_thresholds(&report, &b.backend);
+    report["passed"] = ok.into();
+    report["candidate_sha256"] = sha(&exe)?.into();
+    if let Some(out) = &b.out {
+        if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(p)?;
+        }
+        save(out, &report)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(ok)
 }
 
@@ -363,5 +456,57 @@ mod tests {
         assert!(!clean(Path::new("debug/masks/jump_001_raw.png")));
         assert!(!clean(Path::new("debug/jump_001_after.png")));
         assert!(clean(Path::new("debug/run_1/jump_001_raw_after.png")));
+    }
+
+    #[test]
+    fn bench_sim_passes_thresholds_validates_bounds() {
+        let mut passing = json!({
+            "backend": "simd", "jumps": 160, "hit_rate_pct": 97.5, "landing_rate_pct": 99.3,
+            "mlp_infer_us_mean": 1.2, "calibrator_left_promoted": true,
+            "calibrator_right_promoted": true, "mlp_promoted": false, "mlp_holdout_evaluations": 1
+        });
+        for category in [
+            "standard_diamond",
+            "narrow_dot",
+            "white_block_denial",
+            "ripple_dissipation",
+            "ground_shadow",
+            "cylinder_ellipse",
+            "missing_edge_diamond",
+            "special_platforms",
+            "off_center_drift",
+            "real_fixtures",
+        ] {
+            passing["per_category_breakdown"][category] = json!({"jumps":16});
+        }
+        assert!(bench_sim_passes_thresholds(&passing, "simd"));
+        passing["mlp_promoted"] = true.into();
+        assert!(bench_sim_passes_thresholds(&passing, "simd"));
+        assert!(!bench_sim_passes_thresholds(&passing, "opencl"));
+        for (key, value) in [
+            ("jumps", json!(149)),
+            ("hit_rate_pct", json!(97.0)),
+            ("landing_rate_pct", json!(99.2)),
+            ("mlp_infer_us_mean", json!(5.0)),
+            ("mlp_holdout_evaluations", json!(0)),
+            ("mlp_holdout_evaluations", Value::Null),
+            ("mlp_promoted", json!("false")),
+            ("mlp_promoted", Value::Null),
+            ("calibrator_left_promoted", json!(false)),
+            ("calibrator_right_promoted", json!(false)),
+        ] {
+            let mut invalid = passing.clone();
+            invalid[key] = value;
+            assert!(!bench_sim_passes_thresholds(&invalid, "simd"), "{key}");
+        }
+        passing["per_category_breakdown"]["real_fixtures"]["jumps"] = 0.into();
+        assert!(!bench_sim_passes_thresholds(&passing, "simd"));
+
+        let parsed = parse_bench_sim_stdout(
+            "日志 C:\\temp\\run.csv\n{\"jumps\":160,\"hit_rate_pct\":98.1,\"landing_rate_pct\":100.0,\"mlp_infer_us_mean\":1.1}\n",
+        )
+        .unwrap();
+        assert_eq!(parsed["jumps"], 160);
+        assert!(!bench_sim_passes_thresholds(&parsed, "simd"));
     }
 }

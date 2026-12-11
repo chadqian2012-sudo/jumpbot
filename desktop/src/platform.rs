@@ -14,14 +14,24 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, POINT, RECT},
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, RECT,
+    },
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::*,
     },
     Storage::Xps::{PrintWindow, PW_CLIENTONLY},
     System::Threading::{
-        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread,
+        GetThreadPriority, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+        SetProcessInformation, SetThreadInformation, SetThreadPriority, SetWaitableTimerEx,
+        ThreadPowerThrottling, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_QUERY_LIMITED_INFORMATION, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS,
     },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -98,7 +108,7 @@ fn title(hwnd: HWND) -> String {
         }
         let mut buf = vec![0; length as usize + 1];
         let used = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..used as usize])
+        String::from_utf16_lossy(&buf[..used.clamp(0, buf.len() as i32) as usize])
     }
 }
 
@@ -255,13 +265,17 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
             || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
             return Ok(false);
         }
-        Ok(client_rect(hwnd)? == Some(self.client_rect))
+        match client_rect(hwnd) {
+            Ok(rect) => Ok(rect == Some(self.client_rect)),
+            Err(_) if unsafe { IsWindow(hwnd) == 0 } => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_foreground(&self) -> bool {
@@ -339,18 +353,38 @@ impl Window {
     /// Screen reads visible desktop pixels. PrintWindow requests client pixels
     /// from the target itself and can be used when the desktop is occluded.
     pub fn capture(&self, mode: CaptureMode) -> Result<Option<Frame>> {
-        self.capture_with(mode, |w, h, clear, draw| {
-            ReusableSurface::new(w, h)?.capture(clear, draw)
-        })
+        let mut frame = Frame::default();
+        let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
+            ReusableSurface::new(w, h)?.capture_into(clear, draw, out)
+        })?;
+        Ok(ok.then_some(frame))
     }
 
+    #[cfg(test)]
     fn capture_with<F>(&self, mode: CaptureMode, mut render: F) -> Result<Option<Frame>>
     where
         F: FnMut(i32, i32, bool, &mut dyn FnMut(HDC) -> Result<()>) -> Result<Frame>,
     {
+        let mut frame = Frame::default();
+        let ok = self.capture_into_with(mode, &mut frame, |w, h, clear, draw, out| {
+            *out = render(w, h, clear, draw)?;
+            Ok(())
+        })?;
+        Ok(ok.then_some(frame))
+    }
+
+    fn capture_into_with<F>(
+        &self,
+        mode: CaptureMode,
+        out: &mut Frame,
+        mut render: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(i32, i32, bool, &mut dyn FnMut(HDC) -> Result<()>, &mut Frame) -> Result<()>,
+    {
         let _dpi = PhysicalPixels::enter()?;
         if !self.still_current()? {
-            return Ok(None);
+            return Ok(false);
         }
         if mode == CaptureMode::Screen {
             self.check_screen()?;
@@ -358,15 +392,15 @@ impl Window {
         let width = self.width() as i32;
         let height = self.height() as i32;
         let mut capture = |clear, draw: &mut dyn FnMut(HDC) -> Result<()>| {
-            let frame = render(width, height, clear, draw)?;
-            if frame.is_solid_color()
+            render(width, height, clear, draw, out)?;
+            if out.is_solid_color()
                 && (mode != CaptureMode::Screen || self.overlap(self.client_rect).is_none())
             {
                 return Err("截图只有单一颜色，等待窗口显示内容".into());
             }
-            Ok(frame)
+            Ok(())
         };
-        let frame = match mode {
+        let result = match mode {
             CaptureMode::Screen => capture(false, &mut |dc| unsafe {
                 let screen = GetDC(null_mut());
                 if screen.is_null() {
@@ -406,12 +440,12 @@ impl Window {
             }
         };
         if !self.still_current()? {
-            return Ok(None);
+            return Ok(false);
         }
         if mode == CaptureMode::Screen {
             self.check_screen()?;
         }
-        frame.map(Some)
+        result.map(|()| true)
     }
 
     /// Only jump holds can move to another point. The caller admits each press separately.
@@ -482,14 +516,28 @@ impl Window {
         background: bool,
         admit: impl FnOnce() -> Result<G>,
     ) -> Result<PressOutcome> {
+        self.press_timed(point, duration, background, admit)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Timed variant of `press` returning `(PressOutcome, actual_hold_ms)`
+    /// measured from right after `DOWN` succeeds through `hold_precise_timed`
+    /// and `UP` completion.
+    pub(crate) fn press_timed<G>(
+        &self,
+        point: (f64, f64),
+        duration: Duration,
+        background: bool,
+        admit: impl FnOnce() -> Result<G>,
+    ) -> Result<(PressOutcome, f64)> {
         if no_input() {
-            return Ok(PressOutcome::Suppressed);
+            return Ok((PressOutcome::Suppressed, 0.0));
         }
         if ![point.0, point.1].iter().all(|v| (0.0..1.0).contains(v)) {
             return Err("按压点必须位于客户区内，坐标范围为 [0,1)".into());
         }
         let _dpi = PhysicalPixels::enter()?;
-        dispatch_press(
+        dispatch_press_timed(
             admit,
             || {
                 if no_input() {
@@ -503,7 +551,7 @@ impl Window {
             },
             ButtonTarget::down,
             ButtonTarget::up,
-            || hold_precise(duration),
+            || hold_precise_timed(duration),
         )
     }
 }
@@ -648,7 +696,7 @@ unsafe extern "system" fn check_cover(hwnd: HWND, data: LPARAM) -> i32 {
     let id = pid(hwnd);
     let mut class = [0u16; 256];
     let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-    let class = String::from_utf16_lossy(&class[..n as usize]);
+    let class = String::from_utf16_lossy(&class[..n.clamp(0, class.len() as i32) as usize]);
     if allowed_overlay(&class, &executable(id)) {
         // Keep searching: a transparent sharing border can sit above a real blocker.
         cover.found = Some(Overlay::Allowed);
@@ -732,7 +780,12 @@ impl ReusableSurface {
         }
     }
 
-    fn capture(&self, clear: bool, draw: impl FnOnce(HDC) -> Result<()>) -> Result<Frame> {
+    fn capture_into(
+        &self,
+        clear: bool,
+        draw: impl FnOnce(HDC) -> Result<()>,
+        out: &mut Frame,
+    ) -> Result<()> {
         unsafe {
             if clear {
                 std::ptr::write_bytes(self.bits, 0, self.bytes);
@@ -744,21 +797,25 @@ impl ReusableSurface {
             let w = self.width as usize;
             let h = self.height as usize;
             let raw = std::slice::from_raw_parts(self.bits, self.bytes);
-            let bgr = if self.stride == self.row {
-                raw.to_vec()
+            out.width = w;
+            out.height = h;
+            out.bgr.clear();
+            if self.stride == self.row {
+                out.bgr.extend_from_slice(raw);
             } else {
-                let mut bgr = Vec::with_capacity(self.row * h);
+                out.bgr.reserve(self.row * h);
                 for line in raw.chunks_exact(self.stride) {
-                    bgr.extend_from_slice(&line[..self.row]);
+                    out.bgr.extend_from_slice(&line[..self.row]);
                 }
-                bgr
-            };
-            Ok(Frame {
-                width: w,
-                height: h,
-                bgr,
-            })
+            }
+            Ok(())
         }
+    }
+
+    fn capture(&self, clear: bool, draw: impl FnOnce(HDC) -> Result<()>) -> Result<Frame> {
+        let mut frame = Frame::default();
+        self.capture_into(clear, draw, &mut frame)?;
+        Ok(frame)
     }
 }
 
@@ -830,13 +887,14 @@ impl Capturer {
         }
     }
 
-    fn draw(
+    fn draw_into(
         &mut self,
         width: i32,
         height: i32,
         clear: bool,
         draw: impl FnOnce(HDC) -> Result<()>,
-    ) -> Result<Frame> {
+        out: &mut Frame,
+    ) -> Result<()> {
         let reuse = self
             .surface
             .as_ref()
@@ -845,11 +903,37 @@ impl Capturer {
             self.surface = None;
             self.surface = Some(ReusableSurface::new(width, height)?);
         }
-        self.surface.as_ref().unwrap().capture(clear, draw)
+        self.surface.as_ref().unwrap().capture_into(clear, draw, out)
+    }
+
+    #[cfg(test)]
+    fn draw(
+        &mut self,
+        width: i32,
+        height: i32,
+        clear: bool,
+        draw: impl FnOnce(HDC) -> Result<()>,
+    ) -> Result<Frame> {
+        let mut frame = Frame::default();
+        self.draw_into(width, height, clear, draw, &mut frame)?;
+        Ok(frame)
+    }
+
+    pub(crate) fn capture_into(
+        &mut self,
+        window: &Window,
+        mode: CaptureMode,
+        out: &mut Frame,
+    ) -> Result<bool> {
+        window.capture_into_with(mode, out, |w, h, clear, draw, dst| {
+            self.draw_into(w, h, clear, draw, dst)
+        })
     }
 
     pub(crate) fn capture(&mut self, window: &Window, mode: CaptureMode) -> Result<Option<Frame>> {
-        window.capture_with(mode, |w, h, clear, draw| self.draw(w, h, clear, draw))
+        let mut frame = Frame::default();
+        let ok = self.capture_into(window, mode, &mut frame)?;
+        Ok(ok.then_some(frame))
     }
 }
 
@@ -921,6 +1005,33 @@ impl<F: FnOnce() -> Result<()>> Drop for Release<F> {
     }
 }
 
+fn dispatch_press_timed<G, T>(
+    admit: impl FnOnce() -> Result<G>,
+    prepare: impl FnOnce() -> Result<Option<T>>,
+    down: impl FnOnce(&T) -> Result<()>,
+    up: impl FnOnce(&T) -> Result<()>,
+    hold: impl FnOnce() -> f64,
+) -> Result<(PressOutcome, f64)> {
+    let guard = admit()?;
+    let Some(target) = prepare()? else {
+        return Ok((PressOutcome::WindowChanged, 0.0));
+    };
+    let mut release = Release(Some(|| up(&target)));
+    // Critical section begins: zero logging, zero UI/DWM calls, zero heap allocations.
+    let started = down(&target);
+    let t0 = started.as_ref().ok().map(|()| Instant::now());
+    drop(guard);
+    if started.is_ok() {
+        let _ = hold();
+    }
+    let released = release.0.take().unwrap()();
+    let actual_hold_ms = t0.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
+    // Critical section ends.
+    released?;
+    started.map(|()| (PressOutcome::Sent, actual_hold_ms))
+}
+
+#[cfg(test)]
 fn dispatch_press<G, T>(
     admit: impl FnOnce() -> Result<G>,
     prepare: impl FnOnce() -> Result<Option<T>>,
@@ -928,26 +1039,183 @@ fn dispatch_press<G, T>(
     up: impl FnOnce(&T) -> Result<()>,
     hold: impl FnOnce(),
 ) -> Result<PressOutcome> {
-    let guard = admit()?;
-    let Some(target) = prepare()? else {
-        return Ok(PressOutcome::WindowChanged);
-    };
-    let mut release = Release(Some(|| up(&target)));
-    let started = down(&target);
-    drop(guard);
-    if started.is_ok() {
+    dispatch_press_timed(admit, prepare, down, up, || {
         hold();
-    }
-    release.0.take().unwrap()()?;
-    started.map(|_| PressOutcome::Sent)
+        0.0
+    })
+    .map(|(outcome, _)| outcome)
 }
 
-fn hold_precise(duration: Duration) {
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+const SPIN_WINDOW: Duration = Duration::from_millis(5);
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
+fn ensure_unthrottled_process_timers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    });
+}
+
+struct PriorityGuard {
+    thread: HANDLE,
+    previous: Option<i32>,
+    throttling_disabled: bool,
+}
+
+impl PriorityGuard {
+    fn enter() -> Self {
+        ensure_unthrottled_process_timers();
+        let thread = unsafe { GetCurrentThread() };
+        let thr_state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let throttling_disabled = unsafe {
+            SetThreadInformation(
+                thread,
+                ThreadPowerThrottling,
+                (&thr_state as *const THREAD_POWER_THROTTLING_STATE).cast(),
+                mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            )
+        } != 0;
+        let prev = unsafe { GetThreadPriority(thread) };
+        let previous = if prev != THREAD_PRIORITY_ERROR_RETURN
+            && prev != THREAD_PRIORITY_TIME_CRITICAL
+            && (unsafe { SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL) } != 0
+                || (prev != THREAD_PRIORITY_HIGHEST
+                    && unsafe { SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) } != 0))
+        {
+            Some(prev)
+        } else {
+            None
+        };
+        Self {
+            thread,
+            previous,
+            throttling_disabled,
+        }
+    }
+}
+
+impl Drop for PriorityGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous {
+            unsafe { SetThreadPriority(self.thread, prev) };
+        }
+        if self.throttling_disabled {
+            let restore = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            unsafe {
+                SetThreadInformation(
+                    self.thread,
+                    ThreadPowerThrottling,
+                    (&restore as *const THREAD_POWER_THROTTLING_STATE).cast(),
+                    mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        }
+    }
+}
+
+struct TimerHandle(HANDLE);
+
+impl Drop for TimerHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct TimerPeriodGuard {
+    period: u32,
+    active: bool,
+}
+
+impl TimerPeriodGuard {
+    fn enter(period: u32) -> Self {
+        let active = unsafe { timeBeginPeriod(period) } == 0;
+        Self { period, active }
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe { timeEndPeriod(self.period) };
+        }
+    }
+}
+
+pub(crate) fn hold_precise_timed(duration: Duration) -> f64 {
+    if duration.is_zero() {
+        return 0.0;
+    }
     let start = Instant::now();
-    std::thread::sleep(duration.saturating_sub(Duration::from_millis(3)));
+    let _priority = PriorityGuard::enter();
+    let sleep_dur = duration.saturating_sub(SPIN_WINDOW);
+    if sleep_dur > Duration::ZERO {
+        let _period = TimerPeriodGuard::enter(1);
+        let mut waited_high_res = false;
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if !raw.is_null() {
+            let timer = TimerHandle(raw);
+            let due_100ns: i64 =
+                -((sleep_dur.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64);
+            if unsafe {
+                SetWaitableTimerEx(timer.0, &due_100ns, 0, None, null(), null(), 0)
+            } != 0
+            {
+                let bounded_timeout_ms = u32::try_from(sleep_dur.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(100);
+                unsafe { WaitForSingleObject(timer.0, bounded_timeout_ms) };
+                waited_high_res = true;
+            }
+        }
+        if !waited_high_res {
+            std::thread::sleep(sleep_dur);
+        }
+    }
     while start.elapsed() < duration {
         std::hint::spin_loop();
     }
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[allow(dead_code)]
+fn hold_precise(duration: Duration) {
+    let _ = hold_precise_timed(duration);
 }
 
 pub fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
@@ -2064,5 +2332,87 @@ mod tests {
         let f3 = cap.draw(4, 2, true, |_| Ok(())).unwrap();
         assert_eq!((f3.width, f3.height), (4, 2));
         assert!(f3.bgr.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn hold_precise_zero_duration_and_priority_restore() {
+        let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(hold_precise_timed(Duration::ZERO), 0.0);
+        hold_precise(Duration::from_millis(2));
+        let elapsed_short = hold_precise_timed(Duration::from_millis(2));
+        assert!((1.8..=4.0).contains(&elapsed_short), "2ms hold={elapsed_short}");
+        let _period = TimerPeriodGuard::enter(1);
+        drop(_period);
+        let after = unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(before, after, "thread priority leaked across hold_precise");
+    }
+
+    #[test]
+    fn hold_precise_timed_dispatch_measures_down_to_up() {
+        let mut timed = dispatch_press_timed(
+            || Ok(()),
+            || Ok(Some(())),
+            |()| Ok(()),
+            |()| {
+                let _ = hold_precise_timed(Duration::from_millis(6));
+                Ok(())
+            },
+            || hold_precise_timed(Duration::from_millis(12)),
+        )
+        .unwrap();
+        assert_eq!(timed.0, PressOutcome::Sent);
+        assert!(
+            timed.1 >= 17.0 && timed.1 < 25.0,
+            "expected down..up span ~18ms, got {:.3}ms",
+            timed.1
+        );
+
+        timed = dispatch_press_timed(
+            || Ok(()),
+            || Ok(None::<()>),
+            |()| panic!("unexpected down"),
+            |()| panic!("unexpected up"),
+            || panic!("unexpected hold"),
+        )
+        .unwrap();
+        assert_eq!(timed, (PressOutcome::WindowChanged, 0.0));
+    }
+
+    #[test]
+    fn hold_precise_sub_ms_jitter_benchmark() {
+        // Warm up timer path once before sampling.
+        let _ = hold_precise_timed(Duration::from_millis(10));
+
+        let targets_ms: &[u64] = &[
+            20, 20, 20, 20, 20,
+            60, 60, 60, 60,
+            150, 150, 150, 150,
+            350, 350, 350,
+        ];
+        let mut abs_jitters = Vec::with_capacity(targets_ms.len());
+        for &target_ms in targets_ms {
+            let actual_ms = hold_precise_timed(Duration::from_millis(target_ms));
+            let jitter = actual_ms - target_ms as f64;
+            abs_jitters.push(jitter.abs());
+        }
+        abs_jitters.sort_by(f64::total_cmp);
+        let n = abs_jitters.len();
+        let median = if n % 2 == 1 {
+            abs_jitters[n / 2]
+        } else {
+            0.5 * (abs_jitters[n / 2 - 1] + abs_jitters[n / 2])
+        };
+        let p95_idx = ((n - 1) as f64 * 0.95).ceil() as usize;
+        let p95 = abs_jitters[p95_idx.min(n - 1)];
+        println!(
+            "hold_precise_sub_ms_jitter_benchmark (n={n}): median={median:.4} ms, p95={p95:.4} ms, all={abs_jitters:.4?}"
+        );
+        if cfg!(not(debug_assertions)) {
+            assert!(median < 0.5, "median |jitter| {median:.4} ms >= 0.5 ms");
+            assert!(p95 < 1.0, "p95 |jitter| {p95:.4} ms >= 1.0 ms");
+        } else {
+            assert!(median < 1.5, "debug median |jitter| {median:.4} ms >= 1.5 ms");
+            assert!(p95 < 3.0, "debug p95 |jitter| {p95:.4} ms >= 3.0 ms");
+        }
     }
 }

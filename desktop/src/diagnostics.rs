@@ -9,6 +9,7 @@ use crate::{
     vision::{axis_components, face_center, Vision},
     Config, Frame,
 };
+use chrono::NaiveDateTime;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     path::{Path, PathBuf},
@@ -46,8 +47,9 @@ enum Task {
     AimError {
         #[arg(long)]
         debug: Option<PathBuf>,
-        #[arg(long, default_value = "run_*,miss,samples")]
-        roots: String,
+        /// Input globs under --debug; defaults to run takeoffs, miss, samples and saved events.
+        #[arg(long)]
+        roots: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -63,12 +65,12 @@ enum Task {
         dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t=Class::LowRatio)]
         class: Class,
-        #[arg(long, default_value_t = 0.45)]
-        gate: f64,
-        #[arg(long, default_value_t = 120)]
-        min_width: i32,
-        #[arg(long, default_value_t = 60.)]
-        max_offset: f64,
+        #[arg(long)]
+        gate: Option<f64>,
+        #[arg(long)]
+        min_width: Option<i32>,
+        #[arg(long)]
+        max_offset: Option<f64>,
         #[arg(long, default_value_t = 0)]
         limit: usize,
     },
@@ -82,7 +84,7 @@ enum Task {
         #[arg(long)]
         list: bool,
     },
-    /// Compare mask and phase-correlation landing errors on recorded misses.
+    /// Compare mask and phase-correlation landing errors on saved before/after pairs.
     #[command(alias = "measure_compare")]
     MeasureCompare {
         #[arg(long)]
@@ -121,6 +123,34 @@ fn paths(base: &Path, pattern: &str) -> Report<Vec<PathBuf>> {
 fn name(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
+// Both writers use local time. Rust adds nine fractional digits and the CSV adds a PID.
+fn stamp(id: &str) -> Option<NaiveDateTime> {
+    let fmt = match id.len() {
+        15 => "%Y%m%d_%H%M%S",
+        25 => "%Y%m%d_%H%M%S_%f",
+        _ => return None,
+    };
+    NaiveDateTime::parse_from_str(id, fmt).ok()
+}
+
+fn before_after_stem(name: &str) -> Option<&str> {
+    name.strip_suffix("_before.png")
+        .or_else(|| name.strip_suffix("_after.png"))
+}
+fn saved_event(name: &str) -> Option<&str> {
+    let (tag, id) = before_after_stem(name)?.split_once('_')?;
+    (matches!(tag, "miss" | "dead" | "landed" | "unknown" | "stopped")
+        && id.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        && stamp(id).is_some())
+    .then_some(tag)
+}
+fn numbered_jump(stem: &str) -> bool {
+    stem.strip_prefix("jump_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+fn is_preview(name: &str) -> bool {
+    before_after_stem(name).is_some_and(|stem| stem.ends_with("_diag") || numbered_jump(stem))
+}
 fn median(v: &[f64]) -> f64 {
     let mut sorted = v.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -157,7 +187,7 @@ fn inspect(
         return Ok(false);
     };
     let (w, h) = (frame.width as f64, frame.height as f64);
-    let anchor = piece.y + cfg.f("piece_anchor_dy_ratio") * h;
+    let anchor = piece.y;
     println!(
         "画面 {}x{} 棋子 {:?} 中心 ({:.1},{:.1}) 锚点_y={anchor:.1} tpl={:.3}",
         frame.width, frame.height, piece.bbox, piece.x, piece.y, piece.tpl_score
@@ -228,7 +258,6 @@ fn dispatch(cli: Cli) -> Report<bool> {
         cfg.0["masks_backend"] = backend.into();
     }
     let debug = root.join("debug");
-    let misses = debug.join("miss");
     match cli.task {
         Task::InspectFrame {
             image,
@@ -249,7 +278,7 @@ fn dispatch(cli: Cli) -> Report<bool> {
             aim::run(
                 &cfg,
                 &dir.unwrap_or_else(|| debug.clone()),
-                &roots,
+                roots.as_deref(),
                 max,
                 &out.unwrap_or_else(|| debug.join("aim/dataset.csv")),
             )?;
@@ -264,18 +293,33 @@ fn dispatch(cli: Cli) -> Report<bool> {
             max_offset,
             limit,
         } => {
-            cfg.0["center_dot_ratio_gate"] = gate.into();
-            cfg.0["center_dot_min_block_width"] = min_width.into();
-            cfg.0["center_dot_max_offset_px"] = max_offset.into();
-            coverage::run(&cfg, &csv, &dir.unwrap_or(misses), class, limit)?;
+            if let Some(value) = gate {
+                cfg.0["center_dot_ratio_gate"] = value.into();
+            }
+            if let Some(value) = min_width {
+                cfg.0["center_dot_min_block_width"] = value.into();
+            }
+            if let Some(value) = max_offset {
+                cfg.0["center_dot_max_offset_px"] = value.into();
+            }
+            let dirs = if let Some(dir) = dir {
+                vec![dir]
+            } else {
+                let debug = csv
+                    .parent()
+                    .filter(|p| name(p).eq_ignore_ascii_case("logs"))
+                    .and_then(Path::parent)
+                    .map(|p| p.join("debug"))
+                    .unwrap_or(debug);
+                vec![debug.clone(), debug.join("miss")]
+            };
+            coverage::run(&cfg, &csv, &dirs, class, limit)?;
             Ok(true)
         }
         Task::LandingTruth { dir, tol, list } => {
-            pairs::measure(&cfg, &dir.unwrap_or(misses), tol, Some(list))
+            pairs::measure(&cfg, &dir.unwrap_or(debug), tol, Some(list))
         }
-        Task::MeasureCompare { dir, tol } => {
-            pairs::measure(&cfg, &dir.unwrap_or(misses), tol, None)
-        }
+        Task::MeasureCompare { dir, tol } => pairs::measure(&cfg, &dir.unwrap_or(debug), tol, None),
         Task::ReplayTest { dir, max } => pairs::replay(&cfg, &debug, dir.as_deref(), max as usize),
     }
 }

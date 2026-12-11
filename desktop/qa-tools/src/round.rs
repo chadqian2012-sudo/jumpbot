@@ -129,7 +129,7 @@ fn could_own_input(name: &str, line: &str) -> bool {
     }
     let mut offline = false;
     while let Some(a) = it.next() {
-        if matches!(a, "--selftest" | "--harvest-score") {
+        if matches!(a, "--selftest" | "--harvest-score" | "--bench-sim") {
             offline = true;
             continue;
         }
@@ -250,6 +250,13 @@ fn check_owners() -> Result<()> {
         }
     }
 }
+pub(super) fn meets_rate_thresholds(landed: u64, attempts: u64, hits: u64, judged: u64) -> bool {
+    attempts > 0
+        && judged > 0
+        && u128::from(landed) * 100 >= u128::from(attempts) * 98
+        && u128::from(hits) * 100 >= u128::from(judged) * 95
+}
+
 pub fn finish(s: &Value, counts: &Value, total: u64) -> Result<()> {
     if s["state"] != "stopped" || s["stop_reason"] != "达到最大跳跃次数" || s["paused"] != false
     {
@@ -260,12 +267,10 @@ pub fn finish(s: &Value, counts: &Value, total: u64) -> Result<()> {
             return Err(format!("Worker and CSV disagree on {k}").into());
         }
     }
-    let num = |k: &str| counts[k].as_u64().unwrap_or(0) as u128;
+    let num = |k: &str| counts[k].as_u64().unwrap_or(0);
     if s["jumps"].as_u64() != Some(total)
         || counts["attempts"] != total
-        || num("judged") == 0
-        || num("landed") * 100 < 98 * total as u128
-        || 100 * num("hits") < 95 * num("judged")
+        || !meets_rate_thresholds(num("landed"), total, num("hits"), num("judged"))
     {
         return Err("Sample count or required landing/hit rate was not met".into());
     }
@@ -583,6 +588,9 @@ mod tests {
     }
     #[test]
     fn exact_csv_thresholds_and_terminal_state() {
+        assert!(!meets_rate_thresholds(1999, 2000, 1899, 1999));
+        assert!(!meets_rate_thresholds(1959, 1999, 1959, 1959));
+        assert!(meets_rate_thresholds(1960, 2000, 1862, 1960));
         let counts = json!({"attempts":100,"landed":98,"deaths":2,"hits":76,"misses":4,"judged":80,"unknown":18});
         let mut status = counts.clone();
         status["jumps"] = 100.into();

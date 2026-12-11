@@ -54,6 +54,8 @@ enum Cmd {
     SkinRegress(regression::Skin),
     #[command(alias = "bench_backends")]
     BackendRegress(regression::Backends),
+    #[command(alias = "bench_sim")]
+    BenchSim(regression::BenchSim),
 }
 fn run() -> Result<bool> {
     match Cli::parse().cmd {
@@ -76,6 +78,7 @@ fn run() -> Result<bool> {
         }
         Cmd::SkinRegress(s) => regression::skin(s),
         Cmd::BackendRegress(b) => regression::backends(b),
+        Cmd::BenchSim(b) => regression::bench_sim(b),
     }
 }
 fn main() {
