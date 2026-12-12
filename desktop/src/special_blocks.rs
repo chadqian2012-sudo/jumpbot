@@ -1355,15 +1355,17 @@ pub(super) fn bottle_lid_from_body(
     let profile = &CATALOG.medicine_bottle;
     let width = profile.lid_to_body_width * w;
     let lid_y = bottom - profile.lid_to_base_in_body_widths * w;
-    // For an isolated component only check the exposed shoulder of a clipped bottle.
+    // A joined flank locates the lid even with a covered base if the visible
+    // top is within one projected body radius. A blue face alone is insufficient.
+    let aligned = joined.is_some() && (y - lid_y).abs() <= 0.5 * w * slope;
     let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
     ((joined.is_some() || y > lid_y + 0.5 * width * slope)
         && has_blue_bottle_label(frame, bg, cx, lid_y, width)
-        && [-0.18, 0., 0.18].into_iter().all(|offset| {
+        && (aligned || [-0.18, 0., 0.18].into_iter().all(|offset| {
             let p = bgr_at(frame, (cx + w * offset).round() as usize, base_y);
             let light = *p.iter().min().unwrap();
             light >= 216 && p.iter().all(|&v| v - light <= 3)
-        })).then_some((lid_y, width))
+        }))).then_some((lid_y, width))
 }
 
 fn recover_capped_target(
