@@ -1921,18 +1921,19 @@ fn find_target_dot(
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
-    accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    accepts_position: Option<&dyn Fn(f64, f64, bool) -> bool>,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
-    let accept = &|x, y| accepts_position(x, y, false);
+    let regular = |x, y, on_axis| accepts_position.is_some_and(|test| test(x, y, on_axis));
+    let accept = &|x, y| regular(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_fg = min_dot_area.ceil().max(1.0) as usize;
-    let check_painted = min_value <= 245 && max_sat >= 0;
+    let check_painted = accepts_position.is_some() && min_value <= 245 && max_sat >= 0;
     let slope = cfg.f("axis_slope").max(0.2);
     let scale_x = frame.width as f64 / 553.0;
 
@@ -2025,7 +2026,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        accepts_position,
+        &regular,
         projected_marker,
         Some(diags),
     );
@@ -2180,6 +2181,70 @@ fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope:
         }
     }
     false
+}
+
+fn marker_size(rx: f64, ry: f64, scale_x: f64, slope: f64) -> bool {
+    (rx - 9.0 * scale_x).abs() <= 1.0 && (ry - rx * slope).abs() <= 1.0
+}
+
+// A provisional box can exclude the marker. Recheck only the fitted disc,
+// with or without its label. Keep the fit unless one complete marker agrees.
+fn align_record_marker(
+    frame: &Frame,
+    piece: &Piece,
+    face: &mut Block,
+    cfg: &Config,
+    scratch: &mut TargetScratch<'_>,
+    diag: &mut TargetDiagnostics,
+) {
+    let scale = frame.width as f64 / 553.0;
+    let area = scale * frame.height as f64 / 1050.0;
+    let slope = cfg.f("axis_slope");
+    let tolerance = cfg.f("target_consistency_px");
+    let radius = (cfg.f("center_dot_max_offset_px").min(18.0) * scale).min(face.top_width * 0.5);
+    let marker = |x: f64, y: f64, w: i32, h: i32| {
+        let rx = f64::from(w) * 0.5;
+        let ry = f64::from(h) * 0.5;
+        if !marker_size(rx, ry, scale, slope)
+            || (x - face.x).hypot(y - face.y) > tolerance
+            || (x - face.x).abs() + rx >= radius || (y - face.y).abs() + ry >= radius
+            || axis_components(x - piece.x, y - piece.y, slope).2 > tolerance
+            || y >= piece.y - cfg.f("target_min_up_ratio") * frame.height as f64
+        {
+            return false;
+        }
+        // Ignore the same one-pixel fringe as filled_ellipse. Scaling can
+        // blend the core, but the original ink must dominate each quadrant.
+        let pixels = frame.bgr.as_chunks::<3>().0;
+        let mut ink_balance = [0; 4];
+        for row in (y - ry).ceil() as usize..((y + ry).ceil() as usize).min(frame.height) {
+            let dy = row as f64 - y;
+            for col in (x - rx).ceil() as usize..((x + rx).ceil() as usize).min(frame.width) {
+                let dx = col as f64 - x;
+                if (dx * ry / rx).hypot(dy) > ry - 1.0 {
+                    continue;
+                }
+                let delta = bg_dist(pixels[row * frame.width + col], [245; 3]);
+                if delta > 4 {
+                    return false;
+                }
+                let quadrant = 2 * usize::from(dy >= 0.) + usize::from(dx >= 0.);
+                ink_balance[quadrant] += if delta == 0 { 1 } else { -1 };
+            }
+        }
+        ink_balance.iter().all(|&balance| balance > 0)
+    };
+    // Use only the unique projected ellipse path, never the generic best match.
+    let mut candidates = Vec::new();
+    if let Some(dot) = find_target_dot(
+        frame, face, piece, radius,
+        cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
+        face.y, cfg, scratch.region, scratch.dot_mask, None,
+        None, &marker, &mut candidates,
+    ) {
+        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+        diag.dot_candidates = candidates;
+    }
 }
 
 // A label can vanish while its inset platform still has a complete, uniform rim.
@@ -2805,8 +2870,7 @@ fn find_target(
                     _ => 0.0,
                 };
                 let face_depth = (0.5 * width * slope).max(edge_depth);
-                (rx - 9.0 * scale_x).abs() <= 1.0
-                    && (ry - rx * slope).abs() <= 1.0
+                marker_size(rx, ry, scale_x, slope)
                     && (y - axis_y).abs() <= projected_radius
                     && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
                     && (chosen.top_y..=chosen.top_y + face_depth).contains(&y)
@@ -2825,7 +2889,7 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                &valid,
+                Some(&valid),
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
@@ -3458,6 +3522,9 @@ impl Vision {
                                 chosen.top_y = refined.top_y;
                                 chosen.top_width = refined.top_width;
                                 diag.top_face_model = "special";
+                                if refined.kind == crate::special_blocks::SpecialKind::VinylRecord {
+                                    align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                                }
                                 if !refined.contour.is_empty() {
                                     diag.contour_pts = refined.contour;
                                 }
@@ -3466,6 +3533,7 @@ impl Vision {
                             .filter(|face| face.y < f64::from(max_y))
                         {
                             chosen = face;
+                            align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
                             diag.top_face_model = "ellipse";
                         }
                     }
@@ -4938,6 +5006,28 @@ mod tests {
                 assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
+                if kind == VinylRecord {
+                    // Outside the provisional box's marker gate, a white print
+                    // must not count as the game's ink on either kind of disc.
+                    let mut marked = original.clone();
+                    let (x, y) = (cx as f64, cy as f64 + 1.);
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
+                    assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                    for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(cy).take(3) {
+                        row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                    }
+                    let print = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(print.dot.is_none());
+                    assert_eq!((print.x, print.y), (intact.x, intact.y));
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
+                    let aim = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
+                    assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
+                    assert_eq!(vision.last_target_bonus_points(), None);
+                    let restored = vision.detect(original).unwrap().target.expect(name);
+                    assert!(restored.dot.is_none());
+                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                }
                 let left = cx.saturating_sub(148);
                 for (start, end, top, bottom, slope) in [
                     (left, cx + 148, cy - 76, cy + 9, 0.),
