@@ -2800,19 +2800,21 @@ fn find_target(
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
         if wb.is_white_block {
-            // A clipped edge or the pawn can shorten the fit. Follow the
-            // other slope to the corner of this face, even in a joined mask.
+            // Follow the top surface itself. Clipping can shorten its fitted
+            // width, while protruding sides can extend it beyond both corners.
             let dx = piece.x - chosen.x;
             let clipped = (bx == 0 || bx + bw == frame.width)
                 && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
-            let bound = if left { bx } else { bx + bw - 1 };
-            if selected.model == "diamond"
-                && bw > gap && bh > gap
-                && (clipped || dx.abs() < (chosen.x - bound as f64).abs())
-            {
+            if selected.model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
-                let ink = pixel(apex, by + gap);
+                let cx = apex.clamp(bx + 1, bx + bw - 2);
+                let samples = [cx - 1, cx, cx + 1].map(|x| pixel(x, by + gap));
+                let ink = std::array::from_fn(|c| {
+                    let mut values = samples.map(|p| p[c]);
+                    values.sort_unstable();
+                    values[1]
+                });
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
                 let off_face = |&x: &usize| {
                     let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
@@ -2833,16 +2835,26 @@ fn find_target(
                     }
                     true
                 };
-                let far = if left {
+                let corner = |left: bool| if left {
                     (bx..=apex).rev().find(off_face)
                 } else {
                     (apex..bx + bw).find(off_face)
-                }
-                .unwrap_or(bound);
+                };
+                let bound = if left { bx } else { bx + bw - 1 };
+                let edge = corner(left);
+                let far = edge.unwrap_or(bound);
                 let reach = (chosen.x - far as f64).abs();
                 let mid = chosen.top_y + reach * slope;
                 let bottom = (mid + reach * slope).round() as usize;
-                if far.abs_diff(apex) > gap && chosen.y < mid && mid.round() < (by + bh) as f64 {
+                let shortened = chosen.y < mid
+                    && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
+                // A side wall can reach the frame while both top corners remain visible.
+                let extended = edge.is_some() && chosen.y > mid
+                    && chosen.top_width > 2. * reach + gap as f64
+                    && corner(!left).is_some_and(|near| {
+                        (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
+                    });
+                if (shortened || extended) && far.abs_diff(apex) > gap && mid.round() < (by + bh) as f64 {
                     let mut end = bottom.saturating_sub(gap);
                     let y = if bottom + gap < by + bh && on_face(apex, end) && !on_face(apex, bottom + gap) {
                         while end < bottom + gap && on_face(apex, end + 1) {
