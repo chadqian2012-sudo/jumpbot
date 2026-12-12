@@ -318,33 +318,68 @@ Type: filesandordirs; Name: "{app}\debug"
 #endif
 
 [Code]
-// A clean reinstall may find just the user's retained settings and captures.
-function DirectoryAvailable(Dir: String): Boolean;
+// The script's FindFirst/FindNext helpers conflate errors with an empty
+// directory or the end of a listing. Only accept a completed enumeration.
+type
+  TDirectoryState = (available, occupied, unreadable);
+  TFindDataW = record
+    Attributes: DWORD;
+    CreationTime, AccessTime, WriteTime: TFileTime;
+    SizeHigh, SizeLow, Reserved0, Reserved1: DWORD;
+    Name: array[0..259] of Char;
+    AlternateName: array[0..13] of Char;
+  end;
+
+function FindFirstFileW(Pattern: String; var Data: TFindDataW): THandle;
+  external 'FindFirstFileW@kernel32.dll stdcall';
+function FindNextFileW(Search: THandle; var Data: TFindDataW): Boolean;
+  external 'FindNextFileW@kernel32.dll stdcall';
+function CloseSearch(Search: THandle): Boolean;
+  external 'FindClose@kernel32.dll stdcall';
+
+function DirectoryState(Dir: String): TDirectoryState;
 var
-  Item: TFindRec;
+  Item: TFindDataW;
+  Search: THandle;
   Name: String;
+  I: Integer;
 begin
-  Result := True;
-  if not FindFirst(AddBackslash(Dir) + '*', Item) then Exit;
+  Result := unreadable;
+  Search := FindFirstFileW(AddBackslash(Dir) + '*', Item);
+  if Search = THandle(-1) then begin
+    case DLLGetLastError of
+      2, 3: Result := available; // No files, or the directory does not exist.
+    end;
+    Exit;
+  end;
   try
     repeat
-      Name := Lowercase(Item.Name);
-      if (Name <> '.') and (Name <> '..') then begin
-#if AppFlavor != "offline"
-        if (Item.Attributes and $410) = $10 then begin
-          if (Name = 'templates') or (Name = 'logs') or (Name = 'debug') then Continue;
-          // A 1.3 uninstall can leave user-created templates under _internal.
-          if (Name = '_internal') and DirectoryAvailable(AddBackslash(Dir) + Name) then Continue;
-        end else if ((Item.Attributes and $410) = 0) and
-          ((Name = 'config.json') or (Name = 'config.jumpbot-preserved.json') or
-           (Name = 'ui-state.json')) then Continue;
-#endif
-        Result := False;
-        Exit;
+      Name := '';
+      for I := 0 to 259 do begin
+        if Item.Name[I] = #0 then Break;
+        Name := Name + Item.Name[I];
       end;
-    until not FindNext(Item);
+      Name := Lowercase(Name);
+      if (Name = '.') or (Name = '..') then Continue;
+#if AppFlavor != "offline"
+      if (Item.Attributes and $410) = $10 then begin
+        if (Name = 'templates') or (Name = 'logs') or (Name = 'debug') then Continue;
+        if Name = '_internal' then begin
+          Result := DirectoryState(AddBackslash(Dir) + Name);
+          if Result <> available then Exit;
+          Continue;
+        end;
+      end else if ((Item.Attributes and $410) = 0) and
+        ((Name = 'config.json') or (Name = 'config.jumpbot-preserved.json') or
+         (Name = 'ui-state.json')) then Continue;
+#endif
+      Result := occupied;
+      Exit;
+    until not FindNextFileW(Search, Item);
+    if DLLGetLastError = 18 then Result := available // ERROR_NO_MORE_FILES
+    else Result := unreadable;
   finally
-    FindClose(Item);
+    CloseSearch(Search);
   end;
 end;
 
@@ -403,11 +438,16 @@ begin
   if IsAdminInstallMode then Root := HKLM64 else Root := HKCU64;
   if (ExistingDir <> '') and (CompareText(Dir, AddBackslash(ExistingDir)) <> 0) then
     Result := '请沿用原安装目录 ' + ExistingDir + '。如需换目录，请先卸载原版。'
-  else if DirectoryAvailable(Dir) then begin
-    if SharedDirectory(Root, Dir) then
-      Result := '此目录还有其他版本或账户的安装记录。请先核对 Windows 中的安装位置。';
-  end else if (ExistingDir = '') or not OwnInstallation(Root, Dir, OldVersion, Exe) then
-    Result := '无法确认目录中的文件属于这次安装。为避免覆盖其他副本，请先核对原安装位置。';
+  else case DirectoryState(Dir) of
+    unreadable:
+      Result := '无法完整读取安装目录，已停止安装。请检查文件夹权限和磁盘是否可用。';
+    available:
+      if SharedDirectory(Root, Dir) then
+        Result := '此目录还有其他版本或账户的安装记录。请先核对 Windows 中的安装位置。';
+    occupied:
+      if (ExistingDir = '') or not OwnInstallation(Root, Dir, OldVersion, Exe) then
+        Result := '无法确认目录中的文件属于这次安装。为避免覆盖其他副本，请先核对原安装位置。';
+  end;
 end;
 
 <event('CurStepChanged')>
@@ -797,7 +837,7 @@ begin
     Exit;
   end;
   if GetIniString('Install', 'Channel', '', AddBackslash(Dir) + '.jumpbot-offline-preview.ini') = 'offline-preview' then Exit;
-  if not DirectoryAvailable(Dir) then
+  if DirectoryState(Dir) <> available then
     Result := '此文件夹已包含其他文件。请选择空文件夹，或沿用控制台原安装目录。';
 end;
 
