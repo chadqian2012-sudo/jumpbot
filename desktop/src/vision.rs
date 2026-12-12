@@ -2146,19 +2146,28 @@ fn visible_bottle_lid(
 
 // A horizontal break wider than the first chord of an intact ellipse
 // exposes the wall or cuts through the landing surface. Keep solid, unclipped flat tops.
-fn has_cut_face(frame: &Frame, mask: &[u8], block: &Block, slope: f64) -> bool {
+fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64) -> bool {
     let [left, top, width, height] = block.bbox.map(|v| v as usize);
     let right = left + width;
     let depth = (2. * frame.height as f64 / 1050.).round().max(1.) as usize;
     let max_chord = 2. * (width as f64 * (depth + 1) as f64 / slope).sqrt();
     let step = scaled_topface_gap(frame.width);
     let pixels = frame.bgr.as_chunks::<3>().0;
-    for y in top.max(depth)..top + height.min((width as f64 * slope).ceil() as usize) {
+    // A notch below the equator of a diamond can expose its intact lower half.
+    // Only scan rows with room for a projected half-face underneath.
+    let half_face = (0.5 * block.top_width.min(width as f64) * slope).floor() as usize;
+    let end = height.saturating_sub(half_face).min((width as f64 * slope).ceil() as usize);
+    for y in top.max(depth)..top + end {
         let row = y * frame.width;
         let above = row - depth * frame.width;
+        let sky = row_bg_bgr_at(frame, row_bg, y - depth);
         let mut start = left;
         for x in (left..right).step_by(step) {
-            if mask[above + x] != 0 || mask[row + x] == 0 {
+            // The mask alone also breaks on highlights and low-contrast artwork.
+            if mask[above + x] != 0 || mask[row + x] == 0
+                || bg_dist(pixels[above + x], sky) > 8
+                || bg_dist(pixels[above + x], pixels[row + x]) <= 8
+            {
                 start = x + step;
             } else if (x - start) as f64 > max_chord
                 && (y > top + depth
@@ -2578,7 +2587,7 @@ fn find_target(
 
     let width = chosen.bbox[2] as f64;
     if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope)
-        || has_cut_face(frame, block_mask, &chosen, slope)
+        || has_cut_face(frame, block_mask, row_bg, &chosen, slope)
     {
         return Ok(TargetSelection::Ambiguous);
     }
