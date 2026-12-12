@@ -5,10 +5,10 @@
   #define OutputDir "..\..\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.8.5-rc.1"
+  #define AppVersion "1.9.0-official"
 #endif
 #ifndef AppVersionInfo
-  #define AppVersionInfo "1.8.5.0"
+  #define AppVersionInfo "1.9.0.0"
 #endif
 #ifndef AppFlavor
   #define AppFlavor "full"
