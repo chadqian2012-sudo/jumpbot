@@ -2827,9 +2827,9 @@ fn find_target(
                 let reach = (chosen.x - far as f64).abs();
                 let mid = chosen.top_y + reach * slope;
                 let bottom = (mid + reach * slope).round() as usize;
-                if far.abs_diff(apex) > gap && chosen.y < mid && bottom + gap < by + bh {
+                if far.abs_diff(apex) > gap && chosen.y < mid && mid.round() < (by + bh) as f64 {
                     let mut end = bottom.saturating_sub(gap);
-                    let y = if on_face(apex, end) && !on_face(apex, bottom + gap) {
+                    let y = if bottom + gap < by + bh && on_face(apex, end) && !on_face(apex, bottom + gap) {
                         while end < bottom + gap && on_face(apex, end + 1) {
                             end += 1;
                         }
