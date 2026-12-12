@@ -2193,14 +2193,21 @@ fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Opti
     if block.dot.is_some() || block.top_width >= min_width || axis_y - block.y <= tolerance {
         return None;
     }
-    let (sx, sy) = (block.x.round() as usize, block.y.round() as usize);
+    // The provisional apex can be on the deck. Sample both sides of the label
+    // on the projected diameter, then let the visible rim determine the center.
+    let sy = axis_y.round() as usize;
+    let l = (block.x - 0.5 * min_width).round() as usize;
+    let r = (block.x + 0.5 * min_width).round() as usize;
     let bottom = top + height.min((width as f64 * slope).ceil() as usize);
-    if !(left..left + width).contains(&sx) || !(top..bottom).contains(&sy) {
+    if !(top..bottom).contains(&sy) || l < left || r >= left + width {
         return None;
     }
     let pixels = frame.bgr.as_chunks::<3>().0;
-    let ink = pixels[sy * frame.width + sx];
+    let ink = pixels[sy * frame.width + l];
     let on_rim = |p: &[u8; 3]| bg_dist(*p, ink) <= 4;
+    if !on_rim(&pixels[sy * frame.width + r]) {
+        return None;
+    }
     let mut spans = Vec::new();
     let mut first = top;
     for y in top..bottom {
