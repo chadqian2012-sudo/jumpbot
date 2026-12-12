@@ -2,7 +2,13 @@
 
 JumpBot 在 Windows 上读取微信小游戏「跳一跳」的画面，识别棋子和下一块平台，并根据窗口大小计算鼠标按住多久。桌面控制台和识别程序使用 Rust，图像处理使用 OpenCV。
 
-## 下载 v1.8.3（Windows x64）
+## v1.8.4-official（Windows x64）
+
+本地交付版已修正支付台与木凳的瞄点。平台只露出上沿、落点被挡住时，程序会等待画面恢复。解压完整版或轻量版后，运行 `jumpbot-desktop.exe` 打开控制台。
+
+[查看本版验证记录](TEST_SUMMARY_v1.8.4-official.md)
+
+## 历史下载 v1.8.3（Windows x64）
 
 本版收录七类特殊方块的识别参数。药瓶的纯白盖顶没有灰点时，程序会核对白盖轮廓、瓶颈与蓝标，再用连续画面确认落点。同一局的 500 跳离线回放已完成。[本版验证记录](TEST_SUMMARY_v1.8.3.md) · [v1.8.3 发布页](https://github.com/chadqian2012-sudo/jumpbot/releases/tag/v1.8.3)
 
