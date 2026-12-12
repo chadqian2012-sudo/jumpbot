@@ -1921,18 +1921,19 @@ fn find_target_dot(
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
-    accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    accepts_position: Option<&dyn Fn(f64, f64, bool) -> bool>,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
-    let accept = &|x, y| accepts_position(x, y, false);
+    let regular = |x, y, on_axis| accepts_position.is_some_and(|test| test(x, y, on_axis));
+    let accept = &|x, y| regular(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_fg = min_dot_area.ceil().max(1.0) as usize;
-    let check_painted = min_value <= 245 && max_sat >= 0;
+    let check_painted = accepts_position.is_some() && min_value <= 245 && max_sat >= 0;
     let slope = cfg.f("axis_slope").max(0.2);
     let scale_x = frame.width as f64 / 553.0;
 
@@ -2025,7 +2026,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        accepts_position,
+        &regular,
         projected_marker,
         Some(diags),
     );
@@ -2212,15 +2213,26 @@ fn align_record_marker(
         {
             return false;
         }
-        // The printed motif may be light. Require the game's unblended ink
-        // inside the ellipse, not just a high-contrast patch on the label.
-        let cx = x.round() as usize;
-        let cy = y.round() as usize;
+        // Ignore the same one-pixel fringe as filled_ellipse. Scaling can
+        // blend the core, but the original ink must dominate each quadrant.
         let pixels = frame.bgr.as_chunks::<3>().0;
-        cx > 0 && cx + 1 < frame.width && cy > 0 && cy + 1 < frame.height
-            && (cy - 1..=cy + 1).all(|row| {
-                pixels[row * frame.width + cx - 1..][..3] == [[245; 3]; 3]
-            })
+        let mut ink_balance = [0; 4];
+        for row in (y - ry).ceil() as usize..((y + ry).ceil() as usize).min(frame.height) {
+            let dy = row as f64 - y;
+            for col in (x - rx).ceil() as usize..((x + rx).ceil() as usize).min(frame.width) {
+                let dx = col as f64 - x;
+                if (dx * ry / rx).hypot(dy) > ry - 1.0 {
+                    continue;
+                }
+                let delta = bg_dist(pixels[row * frame.width + col], [245; 3]);
+                if delta > 4 {
+                    return false;
+                }
+                let quadrant = 2 * usize::from(dy >= 0.) + usize::from(dx >= 0.);
+                ink_balance[quadrant] += if delta == 0 { 1 } else { -1 };
+            }
+        }
+        ink_balance.iter().all(|&balance| balance > 0)
     };
     // Use only the unique projected ellipse path, never the generic best match.
     let mut candidates = Vec::new();
@@ -2228,7 +2240,7 @@ fn align_record_marker(
         frame, face, piece, radius,
         cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
         face.y, cfg, scratch.region, scratch.dot_mask, None,
-        &|_, _, _| false, &marker, &mut candidates,
+        None, &marker, &mut candidates,
     ) {
         (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
         diag.dot_candidates = candidates;
@@ -2908,7 +2920,7 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                &valid,
+                Some(&valid),
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
@@ -5061,6 +5073,12 @@ mod tests {
                     let (x, y) = (cx as f64, cy as f64 + 1.);
                     draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
                     assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                    for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(cy).take(3) {
+                        row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                    }
+                    let print = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(print.dot.is_none());
+                    assert_eq!((print.x, print.y), (intact.x, intact.y));
                     draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
                     let aim = vision.detect(&marked).unwrap().target.expect(name);
                     assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
