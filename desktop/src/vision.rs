@@ -2778,6 +2778,19 @@ fn find_target(
             }
         }
     }
+    // A wall can fit one apparent slope. Without a marker, require visible
+    // support at the inferred apex and a reachable face when clipped.
+    if chosen.dot.is_none() {
+        let apex = chosen.x.round() as usize;
+        let clipped = chosen.x.min(w - 1. - chosen.x) < 0.5 * chosen.top_width;
+        if selected.degenerate
+            || (clipped && misses_axis(&chosen))
+            || (block_mask[by * frame.width + apex] == 0
+                && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8)
+        {
+            return Ok(TargetSelection::Ambiguous);
+        }
+    }
     Ok(TargetSelection::Found {
         block: chosen,
         strict: chosen_strict,
@@ -4866,15 +4879,25 @@ mod tests {
                 assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
-                for (left, right, top, bottom) in [
-                    (cx.saturating_sub(148), cx + 148, cy - 76, cy + 9),
-                    (cx + 8, cx + 105, cy - 75, cy + 26),
+                let left = cx.saturating_sub(148);
+                for (start, end, top, bottom, slope) in [
+                    (left, cx + 148, cy - 76, cy + 9, 0.),
+                    (cx + 8, cx + 105, cy - 75, cy + 26, 0.),
+                    (left, cx + 1, cy - 86, cy + 150, 0.),
+                    (cx, cx + 148, cy - 86, cy + 150, 0.),
+                    // Follow the front edges so both walls and the sign stay visible.
+                    (left, cx + 148, cy - 86, cy + 83, vision.cfg.f("axis_slope")),
                 ] {
                     let mut cut = original.clone();
-                    for row in cut.bgr.chunks_exact_mut(cut.width * 3).skip(top).take(bottom - top) {
+                    let rows = cut.bgr.chunks_exact_mut(cut.width * 3);
+                    for (y, row) in rows.enumerate().take(bottom).skip(top) {
                         let pixels = row.as_chunks_mut::<3>().0;
                         let background = pixels[13];
-                        pixels[left..right.min(cut.width)].fill(background);
+                        for (x, p) in pixels.iter_mut().enumerate().take(end).skip(start) {
+                            if (x.abs_diff(cx) as f64) * slope < (bottom - y) as f64 {
+                                *p = background;
+                            }
+                        }
                     }
                     for _ in 0..2 {
                         let seen = vision.detect(&cut).unwrap();
