@@ -2671,11 +2671,13 @@ fn find_target(
     let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
-    let missing_tip = block_mask[by * frame.width + apex] == 0;
+    let top = &block_mask[by * frame.width..][..frame.width];
+    let missing_tip = top[apex] == 0;
     let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
-    // An upright fragment can fit an ellipse centered on its flat upper edge.
-    // If the jump axis misses that face, require the same evidence as for a cut side.
-    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64;
+    // A short fit can also come from a curved rim. A flat panel spans
+    // its width on the first row, allowing the usual small mask gaps.
+    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+        && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
         || ((flat_wall || one_sided) && misses_axis(&chosen))
