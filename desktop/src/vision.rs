@@ -2679,8 +2679,8 @@ fn find_target(
         || (one_sided && (misses_axis(&chosen)
             || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
-    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
+        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
@@ -2731,8 +2731,8 @@ fn find_target(
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
         if wb.is_white_block {
-            // A nearby pawn can end the two-sided fit early. Confirm the opposite
-            // corner and the lower tip in the original white surface.
+            // The pawn can truncate one side. Use the lower tip when visible,
+            // otherwise the opposite corner must agree with the jump axis.
             let dx = piece.x - chosen.x;
             let far = if dx > 0. { bx } else { bx + bw - 1 };
             let reach = (chosen.x - far as f64).abs();
@@ -2748,19 +2748,18 @@ fn find_target(
                 let ink = pixel(apex, by + gap);
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
                 let inside = if far == bx { far + gap } else { far - gap };
-                if on_face(inside, mid.round() as usize)
-                    && on_face(apex, bottom - gap)
-                    && !on_face(apex, bottom + gap)
-                {
+                let tip = on_face(apex, bottom - gap) && !on_face(apex, bottom + gap);
+                let mut y = mid;
+                if tip {
                     let mut end = bottom - gap;
                     while end < bottom + gap && on_face(apex, end + 1) {
                         end += 1;
                     }
-                    let y = (chosen.top_y + end as f64) * 0.5;
-                    if reachable(chosen.x, y) {
-                        chosen.y = y;
-                        chosen.top_width = (end as f64 - chosen.top_y) / slope;
-                    }
+                    y = (chosen.top_y + end as f64) * 0.5;
+                }
+                if (tip || on_face(inside, mid.round() as usize)) && reachable(chosen.x, y) {
+                    chosen.y = y;
+                    chosen.top_width = 2.0 * (y - chosen.top_y) / slope;
                 }
             }
         } else {
@@ -2863,16 +2862,8 @@ fn find_target(
             }
         }
     }
-    // The exterior contour fills enclosed holes. Check the actual landing
-    // surface before accepting any unmarked center, even on a complete rim.
-    if chosen.dot.is_none() {
-        let supported = dot_roi_bounds(frame, chosen.x, chosen.y, gap as f64).is_some_and(|bounds| {
-            let [x, y, w, h] = bounds.map(|v| v as usize);
-            (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
-        });
-        if needs_marker || !supported {
-            return Ok(TargetSelection::Ambiguous);
-        }
+    if needs_marker && chosen.dot.is_none() {
+        return Ok(TargetSelection::Ambiguous);
     }
     Ok(TargetSelection::Found {
         block: chosen,
@@ -3506,6 +3497,24 @@ impl Vision {
                         }
                     }
                     d.target = (!d.ambiguous_target).then_some(chosen);
+                }
+            }
+            // Contours fill holes and refinement can move the aim. Check the
+            // raw surface around the final unmarked point, including bonus tiles.
+            if let Some(b) = d.target.as_ref().filter(|b| b.dot.is_none()) {
+                let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
+                let r = scaled_topface_gap(frame.width) / 3;
+                let pixels = frame.bgr.as_chunks::<3>().0;
+                let mut surface = 0;
+                for y in cy.saturating_sub(r)..(cy + r + 1).min(frame.height) {
+                    let bg = row_bg_bgr_at(frame, row_bg, y);
+                    surface += (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
+                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count();
+                }
+                if 2 * surface <= (2 * r + 1).pow(2) {
+                    d.target = None;
+                    d.ambiguous_target = true;
+                    diag.special_kind = None;
                 }
             }
             self.last_target_diag = Some(diag);
@@ -4285,12 +4294,15 @@ mod tests {
         assert!((target.x - 360.0).abs() <= 2.0 && (target.y - 520.0).abs() <= 2.5);
 
         // An intact perimeter must not hide a missing landing surface.
-        let mut covered = frame.clone();
-        draw_dot_ellipse(&mut covered, 360.0, 520.0, 18.0, 13.0, [180, 190, 200]);
-        let hidden = vision.detect(&covered).unwrap();
-        assert!(hidden.piece.is_some() && hidden.target.is_none());
-        let restored = vision.detect(&frame).unwrap().target.unwrap();
-        assert_eq!((restored.x, restored.y), (target.x, target.y));
+        for rx in [18.0, 2.5] {
+            let mut covered = frame.clone();
+            draw_dot_ellipse(&mut covered, 360.0, 520.0, rx, 13.0, [180, 190, 200]);
+            let hidden = vision.detect(&covered).unwrap();
+            assert!(hidden.piece.is_some() && hidden.target.is_none());
+            assert_eq!(vision.last_target_bonus_points(), None);
+            let restored = vision.detect(&frame).unwrap().target.unwrap();
+            assert_eq!((restored.x, restored.y), (target.x, target.y));
+        }
 
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
         //    must NOT falsely classify as white block (median_bg_dist < 12).
