@@ -2816,7 +2816,22 @@ fn find_target(
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
                 let off_face = |&x: &usize| {
                     let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
-                    !(y..(y + gap + 1).min(by + bh)).any(|row| on_face(x, row))
+                    // Cross a short, brighter reflection only if the face resumes
+                    // underneath it. A background gap or a darker side ends the scan.
+                    for row in y..(y + 2 * gap + 1).min(by + bh) {
+                        if on_face(x, row) {
+                            return false;
+                        }
+                        if row >= y + gap {
+                            let p = pixel(x, row);
+                            if p.iter().min() <= ink.iter().max()
+                                || bg_dist(p, row_bg_bgr_at(frame, row_bg, row)) <= 8
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    true
                 };
                 let far = if left {
                     (bx..=apex).rev().find(off_face)
@@ -4397,7 +4412,7 @@ mod tests {
         }
 
         // Both vertical tips remain visible when one lateral corner is off screen.
-        for (cx, pawn) in [(68., 392), (484., 160)] {
+        for (cx, pawn, glint_x) in [(68., 392, 148.), (484., 160, 404.)] {
             let mut edge = make_synthetic_frame(w, h, [180, 190, 200]);
             draw_pawn_for_test(&mut edge, pawn, 672);
             draw_diamond_for_test(&mut edge, cx, 470., 104., slope, [248; 3], [210; 3]);
@@ -4405,6 +4420,11 @@ mod tests {
             assert!((t.x - cx).hypot(t.y - 470.) <= 2. && t.dot.is_none());
             draw_dot_ellipse(&mut edge, cx, 470., 2.5, 13., [180, 190, 200]);
             assert!(vision.detect(&edge).unwrap().target.is_none());
+
+            draw_diamond_for_test(&mut edge, cx, 470., 104., slope, [246; 3], [210; 3]);
+            draw_dot_ellipse(&mut edge, glint_x, 459., 2., 3., [255; 3]);
+            let lit = vision.detect(&edge).unwrap().target.unwrap();
+            assert_eq!((lit.x, lit.y, lit.dot), (t.x, t.y, t.dot));
         }
 
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
