@@ -2673,11 +2673,13 @@ fn find_target(
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
     let missing_tip = block_mask[by * frame.width + apex] == 0;
     let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
-    // A one-sided fit above the jump axis needs a second visible edge.
+    // An upright fragment can fit an ellipse centered on its flat upper edge.
+    // If the jump axis misses that face, require the same evidence as for a cut side.
+    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
-        || (one_sided && (misses_axis(&chosen)
-            || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
+        || ((flat_wall || one_sided) && misses_axis(&chosen))
+        || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     if needs_marker {
         let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
@@ -5025,6 +5027,16 @@ mod tests {
                 }
             }
         }
+
+        // A detached front panel below the jump axis has a solid rim but no roof.
+        let mut panel = make_synthetic_frame(553, 1050, [215; 3]);
+        draw_pawn_for_test(&mut panel, 160, 640);
+        for row in panel.bgr.chunks_exact_mut(panel.width * 3).skip(554).take(74) {
+            row[334 * 3..390 * 3].as_chunks_mut::<3>().0.fill([140, 160, 75]);
+        }
+        vision.reset_prior();
+        let seen = vision.detect(&panel).unwrap();
+        assert!(seen.piece.is_some() && seen.ambiguous_target && seen.target.is_none());
     }
 
     #[test]
