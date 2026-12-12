@@ -1516,8 +1516,8 @@ fn eval_bright_dot_candidates(
             }
         };
 
-        // B2: flat-ellipse aspect ratio [1.10, 2.90] & fill_rate >= 0.48
-        if !(1.10..=2.90).contains(&aspect) || fill_rate < 0.48 {
+        // A rectangular sticker fills all four corners of its bounding box.
+        if !(1.10..=2.90).contains(&aspect) || !(0.48..1.0).contains(&fill_rate) {
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
@@ -1686,7 +1686,8 @@ fn find_dot_on_mask(
         let dy = sy_acc as f64 / f64::from(area) + f64::from(y0);
         // A projected disc must be complete, near the face estimate, and filled
         // like an ellipse. Allow one raster pixel at the antialiased boundary.
-        if x == 0
+        if area == bw * bh
+            || x == 0
             || y == 0
             || x + bw == bounds[2]
             || y + bh == bounds[3]
@@ -4544,6 +4545,15 @@ mod tests {
             [90, 110, 180],
             [65, 80, 140],
         );
+        // A sticker can match either the bright mask or the exact marker ink.
+        for shade in [240, 245] {
+            let mut sticker = f_small.clone();
+            for row in sticker.bgr.chunks_exact_mut(sticker.width * 3).skip(517).take(7) {
+                row[355 * 3..365 * 3].fill(shade);
+            }
+            assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
+            vision.reset_prior();
+        }
         draw_dot_ellipse(&mut f_small, 361.5, 521.0, 7.0, 4.0, [243, 243, 243]);
         let d_small = vision.detect(&f_small).unwrap();
         let t_small = d_small.target.unwrap();
