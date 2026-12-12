@@ -1,5 +1,5 @@
 use crate::regions::{Mask, RegionScratch, Regions};
-use crate::special_blocks::bg_dist;
+use crate::special_blocks::{bg_dist, PaymentRoof};
 use crate::{Config, Frame};
 use serde::Serialize;
 
@@ -1921,18 +1921,19 @@ fn find_target_dot(
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
-    accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    accepts_position: Option<&dyn Fn(f64, f64, bool) -> bool>,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
-    let accept = &|x, y| accepts_position(x, y, false);
+    let regular = |x, y, on_axis| accepts_position.is_some_and(|test| test(x, y, on_axis));
+    let accept = &|x, y| regular(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_fg = min_dot_area.ceil().max(1.0) as usize;
-    let check_painted = min_value <= 245 && max_sat >= 0;
+    let check_painted = accepts_position.is_some() && min_value <= 245 && max_sat >= 0;
     let slope = cfg.f("axis_slope").max(0.2);
     let scale_x = frame.width as f64 / 553.0;
 
@@ -2025,7 +2026,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        accepts_position,
+        &regular,
         projected_marker,
         Some(diags),
     );
@@ -2180,6 +2181,70 @@ fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope:
         }
     }
     false
+}
+
+fn marker_size(rx: f64, ry: f64, scale_x: f64, slope: f64) -> bool {
+    (rx - 9.0 * scale_x).abs() <= 1.0 && (ry - rx * slope).abs() <= 1.0
+}
+
+// A provisional box can exclude the marker. Recheck only the fitted disc,
+// with or without its label. Keep the fit unless one complete marker agrees.
+fn align_record_marker(
+    frame: &Frame,
+    piece: &Piece,
+    face: &mut Block,
+    cfg: &Config,
+    scratch: &mut TargetScratch<'_>,
+    diag: &mut TargetDiagnostics,
+) {
+    let scale = frame.width as f64 / 553.0;
+    let area = scale * frame.height as f64 / 1050.0;
+    let slope = cfg.f("axis_slope");
+    let tolerance = cfg.f("target_consistency_px");
+    let radius = (cfg.f("center_dot_max_offset_px").min(18.0) * scale).min(face.top_width * 0.5);
+    let marker = |x: f64, y: f64, w: i32, h: i32| {
+        let rx = f64::from(w) * 0.5;
+        let ry = f64::from(h) * 0.5;
+        if !marker_size(rx, ry, scale, slope)
+            || (x - face.x).hypot(y - face.y) > tolerance
+            || (x - face.x).abs() + rx >= radius || (y - face.y).abs() + ry >= radius
+            || axis_components(x - piece.x, y - piece.y, slope).2 > tolerance
+            || y >= piece.y - cfg.f("target_min_up_ratio") * frame.height as f64
+        {
+            return false;
+        }
+        // Ignore the same one-pixel fringe as filled_ellipse. Scaling can
+        // blend the core, but the original ink must dominate each quadrant.
+        let pixels = frame.bgr.as_chunks::<3>().0;
+        let mut ink_balance = [0; 4];
+        for row in (y - ry).ceil() as usize..((y + ry).ceil() as usize).min(frame.height) {
+            let dy = row as f64 - y;
+            for col in (x - rx).ceil() as usize..((x + rx).ceil() as usize).min(frame.width) {
+                let dx = col as f64 - x;
+                if (dx * ry / rx).hypot(dy) > ry - 1.0 {
+                    continue;
+                }
+                let delta = bg_dist(pixels[row * frame.width + col], [245; 3]);
+                if delta > 4 {
+                    return false;
+                }
+                let quadrant = 2 * usize::from(dy >= 0.) + usize::from(dx >= 0.);
+                ink_balance[quadrant] += if delta == 0 { 1 } else { -1 };
+            }
+        }
+        ink_balance.iter().all(|&balance| balance > 0)
+    };
+    // Use only the unique projected ellipse path, never the generic best match.
+    let mut candidates = Vec::new();
+    if let Some(dot) = find_target_dot(
+        frame, face, piece, radius,
+        cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
+        face.y, cfg, scratch.region, scratch.dot_mask, None,
+        None, &marker, &mut candidates,
+    ) {
+        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+        diag.dot_candidates = candidates;
+    }
 }
 
 // A label can vanish while its inset platform still has a complete, uniform rim.
@@ -2671,13 +2736,17 @@ fn find_target(
     let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
-    let missing_tip = block_mask[by * frame.width + apex] == 0;
+    let top = &block_mask[by * frame.width..][..frame.width];
+    let missing_tip = top[apex] == 0;
     let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
-    // A one-sided fit above the jump axis needs a second visible edge.
+    // A short fit can also come from a curved rim. A flat panel spans
+    // its width on the first row, allowing the usual small mask gaps.
+    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+        && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
-        || (one_sided && (misses_axis(&chosen)
-            || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
+        || ((flat_wall || one_sided) && misses_axis(&chosen))
+        || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     if needs_marker {
         let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
@@ -2709,16 +2778,11 @@ fn find_target(
                 chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
                 (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
                 diag.top_face_model = "diamond";
-                // The upper edges can survive a cut across the landing point.
-                // Without a marker, require a visible surface across each nearby row.
-                needs_marker = !dot_roi_bounds(frame, center, y, gap as f64).is_some_and(|bounds| {
-                    let [x, y, w, h] = bounds.map(|v| v as usize);
-                    (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
-                });
+                needs_marker = false;
             }
         }
     }
-    let [bx, _, bw, _] = chosen.bbox.map(|v| v as usize);
+    let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
 
     // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
@@ -2731,7 +2795,43 @@ fn find_target(
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
-        if !wb.is_white_block {
+        let reachable = |dx: f64, dy: f64| {
+            let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+            dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+        };
+        if wb.is_white_block {
+            // The pawn can truncate one side. Use the lower tip when visible,
+            // otherwise the opposite corner must agree with the jump axis.
+            let dx = piece.x - chosen.x;
+            let far = if dx > 0. { bx } else { bx + bw - 1 };
+            let reach = (chosen.x - far as f64).abs();
+            let mid = chosen.top_y + reach * slope;
+            let bottom = (mid + reach * slope).round() as usize;
+            if selected.model == "diamond"
+                && dx.abs() < reach && bw > gap
+                && chosen.y + (gap as f64) < mid
+                && (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
+                && bottom + gap < by + bh
+            {
+                let apex = chosen.x.round() as usize;
+                let ink = pixel(apex, by + gap);
+                let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
+                let inside = if far == bx { far + gap } else { far - gap };
+                let tip = on_face(apex, bottom - gap) && !on_face(apex, bottom + gap);
+                let mut y = mid;
+                if tip {
+                    let mut end = bottom - gap;
+                    while end < bottom + gap && on_face(apex, end + 1) {
+                        end += 1;
+                    }
+                    y = (chosen.top_y + end as f64) * 0.5;
+                }
+                if (tip || on_face(inside, mid.round() as usize)) && reachable(chosen.x, y) {
+                    chosen.y = y;
+                    chosen.top_width = 2.0 * (y - chosen.top_y) / slope;
+                }
+            }
+        } else {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -2762,10 +2862,6 @@ fn find_target(
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
             });
-            let reachable = |dx: f64, dy: f64| {
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
-            };
             let valid = |dx: f64, dy: f64, at_axis: bool| {
                 let span = if at_axis {
                     let Some((l, r, span, _)) = observed else { return false };
@@ -2805,8 +2901,7 @@ fn find_target(
                     _ => 0.0,
                 };
                 let face_depth = (0.5 * width * slope).max(edge_depth);
-                (rx - 9.0 * scale_x).abs() <= 1.0
-                    && (ry - rx * slope).abs() <= 1.0
+                marker_size(rx, ry, scale_x, slope)
                     && (y - axis_y).abs() <= projected_radius
                     && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
                     && (chosen.top_y..=chosen.top_y + face_depth).contains(&y)
@@ -2825,7 +2920,7 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                &valid,
+                Some(&valid),
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
@@ -3425,7 +3520,19 @@ impl Vision {
                         }
                     }
                     if !recovered {
-                        if let Some(refined) = crate::special_blocks::refine_and_classify_target(
+                        if let Some(roof) = crate::special_blocks::detect_wechat_pay(frame, p, &chosen, &self.cfg) {
+                            match roof {
+                                PaymentRoof::Confirmed(x, y) => {
+                                    diag.special_kind = Some(crate::special_blocks::SpecialKind::WeChatPay);
+                                    if chosen.dot.is_none() {
+                                        (chosen.x, chosen.y) = (x, y);
+                                        diag.top_face_model = "special";
+                                    }
+                                }
+                                PaymentRoof::Ordinary(y) => chosen.y = y,
+                                PaymentRoof::Obscured => d.ambiguous_target = true,
+                            }
+                        } else if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
                             p,
@@ -3446,6 +3553,9 @@ impl Vision {
                                 chosen.top_y = refined.top_y;
                                 chosen.top_width = refined.top_width;
                                 diag.top_face_model = "special";
+                                if refined.kind == crate::special_blocks::SpecialKind::VinylRecord {
+                                    align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                                }
                                 if !refined.contour.is_empty() {
                                     diag.contour_pts = refined.contour;
                                 }
@@ -3454,10 +3564,29 @@ impl Vision {
                             .filter(|face| face.y < f64::from(max_y))
                         {
                             chosen = face;
+                            align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
                             diag.top_face_model = "ellipse";
                         }
                     }
-                    d.target = Some(chosen);
+                    d.target = (!d.ambiguous_target).then_some(chosen);
+                }
+            }
+            // Contours fill holes and refinement can move the aim. Check the
+            // raw surface around the final unmarked point, including bonus tiles.
+            if let Some(b) = d.target.as_ref().filter(|b| b.dot.is_none()) {
+                let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
+                let r = scaled_topface_gap(frame.width) / 3;
+                let pixels = frame.bgr.as_chunks::<3>().0;
+                let mut surface = 0;
+                for y in cy.saturating_sub(r)..(cy + r + 1).min(frame.height) {
+                    let bg = row_bg_bgr_at(frame, row_bg, y);
+                    surface += (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
+                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count();
+                }
+                if 2 * surface <= (2 * r + 1).pow(2) {
+                    d.target = None;
+                    d.ambiguous_target = true;
+                    diag.special_kind = None;
                 }
             }
             self.last_target_diag = Some(diag);
@@ -4236,6 +4365,17 @@ mod tests {
         assert!(diag.white_block.is_some_and(|wb| wb.is_white_block));
         assert!((target.x - 360.0).abs() <= 2.0 && (target.y - 520.0).abs() <= 2.5);
 
+        // An intact perimeter must not hide a missing landing surface.
+        for rx in [18.0, 2.5] {
+            let mut covered = frame.clone();
+            draw_dot_ellipse(&mut covered, 360.0, 520.0, rx, 13.0, [180, 190, 200]);
+            let hidden = vision.detect(&covered).unwrap();
+            assert!(hidden.piece.is_some() && hidden.target.is_none());
+            assert_eq!(vision.last_target_bonus_points(), None);
+            let restored = vision.detect(&frame).unwrap().target.unwrap();
+            assert_eq!((restored.x, restored.y), (target.x, target.y));
+        }
+
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
         //    must NOT falsely classify as white block (median_bg_dist < 12).
         let row_bg = [242u8, 244, 246].repeat(h);
@@ -4926,6 +5066,28 @@ mod tests {
                 assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
+                if kind == VinylRecord {
+                    // Outside the provisional box's marker gate, a white print
+                    // must not count as the game's ink on either kind of disc.
+                    let mut marked = original.clone();
+                    let (x, y) = (cx as f64, cy as f64 + 1.);
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
+                    assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                    for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(cy).take(3) {
+                        row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                    }
+                    let print = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(print.dot.is_none());
+                    assert_eq!((print.x, print.y), (intact.x, intact.y));
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
+                    let aim = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
+                    assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
+                    assert_eq!(vision.last_target_bonus_points(), None);
+                    let restored = vision.detect(original).unwrap().target.expect(name);
+                    assert!(restored.dot.is_none());
+                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                }
                 let left = cx.saturating_sub(148);
                 for (start, end, top, bottom, slope) in [
                     (left, cx + 148, cy - 76, cy + 9, 0.),
@@ -4957,6 +5119,16 @@ mod tests {
                 }
             }
         }
+
+        // A detached front panel below the jump axis has a solid rim but no roof.
+        let mut panel = make_synthetic_frame(553, 1050, [215; 3]);
+        draw_pawn_for_test(&mut panel, 160, 640);
+        for row in panel.bgr.chunks_exact_mut(panel.width * 3).skip(554).take(74) {
+            row[334 * 3..390 * 3].as_chunks_mut::<3>().0.fill([140, 160, 75]);
+        }
+        vision.reset_prior();
+        let seen = vision.detect(&panel).unwrap();
+        assert!(seen.piece.is_some() && seen.ambiguous_target && seen.target.is_none());
     }
 
     #[test]
