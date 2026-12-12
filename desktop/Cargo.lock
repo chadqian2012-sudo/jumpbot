@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "jumpbot-desktop"
-version = "1.8.4-official"
+version = "1.8.5-rc.1"
 dependencies = [
  "chrono",
  "clap",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "jumpbot-dist"
-version = "1.8.4-official"
+version = "1.8.5-rc.1"
 dependencies = [
  "clap",
  "regex",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "jumpbot-qa"
-version = "1.8.4-official"
+version = "1.8.5-rc.1"
 dependencies = [
  "chrono",
  "clap",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "jumpbot-vision"
-version = "1.8.4-official"
+version = "1.8.5-rc.1"
 
 [[package]]
 name = "libc"
