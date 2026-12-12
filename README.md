@@ -2,6 +2,17 @@
 
 JumpBot 在 Windows 上读取微信小游戏「跳一跳」的画面，识别棋子和下一块平台，并根据窗口大小计算鼠标按住多久。桌面控制台和识别程序使用 Rust，图像处理使用 OpenCV。
 
+## 下载 v1.8.3（Windows x64）
+
+本版收录七类特殊方块的识别参数。药瓶的纯白盖顶没有灰点时，程序会核对白盖轮廓、瓶颈与蓝标，再用连续画面确认落点。同一局的 500 跳离线回放已完成。[本版验证记录](TEST_SUMMARY_v1.8.3.md) · [v1.8.3 发布页](https://github.com/chadqian2012-sudo/jumpbot/releases/tag/v1.8.3)
+
+- **完整版（full）** 支持 CPU、CUDA 和 OpenCL。显卡驱动不可用时回退到 CPU。[安装 EXE](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.3/jumpbot-setup-1.8.3-full.exe) · [免安装 ZIP](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.3/jumpbot-win64-v1.8.3-full.zip)
+- **轻量版（portable）** 使用 CPU。解压 ZIP 后运行 `jumpbot-desktop.exe` 即可打开控制台。[安装 EXE](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.3/jumpbot-setup-1.8.3-portable.exe) · [免安装 ZIP](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.3/jumpbot-win64-v1.8.3-portable.zip)
+- **离线可选组件安装包（offline）** 可在中文安装向导中选择 CUDA 和 OpenCL。OpenCV 和运行库随包提供。[可选组件安装 EXE](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.3/jumpbot-setup-1.8.3-offline.exe)
+
+<details>
+<summary>上一版 v1.8.2 下载与验证记录</summary>
+
 ## 下载 v1.8.2（Windows x64）
 
 - **首次安装**可以用中文安装向导选择目录、CUDA 和 OpenCL。OpenCV 和运行库随包提供，安装时可断网。[可选组件安装包](https://github.com/chadqian2012-sudo/jumpbot/releases/download/v1.8.2/jumpbot-setup-1.8.2-offline.exe)
@@ -11,6 +22,8 @@ JumpBot 在 Windows 上读取微信小游戏「跳一跳」的画面，识别棋
 使用 ZIP 时先完整解压，再双击 `jumpbot-desktop.exe`。手动打开微信里的小游戏，点击控制台的「启动脚本」。Alt+P 暂停或恢复，F8 停止。
 
 本版修正了普通方块受邻块颜色干扰而误等音乐盒奖励的问题。已识别落点但奖励类型未知时，按普通方块继续跳。遇到已知特殊方块，会分别核对连击分和延迟到账的奖励。[版本说明及校验文件](https://github.com/chadqian2012-sudo/jumpbot/releases/tag/v1.8.2) · [验证记录](TEST_SUMMARY_v1.8.2.md)
+
+</details>
 
 ## Windows 桌面控制台
 
