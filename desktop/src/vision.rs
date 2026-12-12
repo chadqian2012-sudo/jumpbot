@@ -2664,6 +2664,63 @@ fn find_target(
         }
     }
 
+    // A wall can fit one apparent slope. If the mask lost the roof, trace
+    // both edges in the source pixels before accepting an unmarked face.
+    let apex = chosen.x.round() as usize;
+    let gap = scaled_topface_gap(frame.width);
+    let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
+    // The coordinates address pixel centers, half a pixel inside each bound.
+    let overhang = 0.5 * chosen.top_width - (flank + 0.5);
+    let missing_tip = block_mask[by * frame.width + apex] == 0;
+    let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+    // A one-sided fit above the jump axis needs a second visible edge.
+    let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
+    let mut needs_marker = selected.degenerate
+        || (one_sided && (misses_axis(&chosen)
+            || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
+        || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
+    if needs_marker {
+        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
+        let start = by.saturating_sub((width * slope).ceil() as usize);
+        let tip = (start..=by).find_map(|y| {
+            let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
+            let l = row.next()?;
+            Some((y, (l + row.next_back().unwrap_or(l)) as f64 * 0.5))
+        });
+        if let Some((top, cx)) = tip {
+            let follows_edge = |&x: &usize| {
+                let y = (top as f64 + (x as f64 - cx).abs() * slope).round() as usize;
+                y >= gap && y < frame.height.saturating_sub(gap) && !visible(x, y - gap)
+                    && (y - gap + 1..=y + gap).any(|row| visible(x, row))
+            };
+            let x = cx.round() as usize;
+            let left = (0..=x).rev().take_while(follows_edge).last().unwrap_or(x);
+            let right = (x..frame.width).take_while(follows_edge).last().unwrap_or(x);
+            let span = (right - left + 1) as f64;
+            let center = (left + right) as f64 * 0.5;
+            let y = top as f64 + 0.5 * span * slope;
+            let axis_y = piece.y - (center - piece.x).abs() * slope;
+            let (_, along, _) = axis_components(center - piece.x, y - piece.y, slope);
+            if span >= low_gate * width && (center - cx).abs() <= gap as f64
+                && (y - axis_y).abs() <= gap as f64 && y < max_y && (lower..=max_dist).contains(&along)
+            {
+                let l = left.min(bx);
+                let r = (right + 1).max(bx + bw);
+                chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
+                (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
+                diag.top_face_model = "diamond";
+                // The upper edges can survive a cut across the landing point.
+                // Without a marker, require a visible surface across each nearby row.
+                needs_marker = !dot_roi_bounds(frame, center, y, gap as f64).is_some_and(|bounds| {
+                    let [x, y, w, h] = bounds.map(|v| v as usize);
+                    (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
+                });
+            }
+        }
+    }
+    let [bx, _, bw, _] = chosen.bbox.map(|v| v as usize);
+    let width = bw as f64;
+
     // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
     // and enforce explicit white-block denial before white-dot aiming.
     let norm_bw = width / scale_x;
@@ -2777,6 +2834,9 @@ fn find_target(
                 chosen.dot = Some(dot);
             }
         }
+    }
+    if needs_marker && chosen.dot.is_none() {
+        return Ok(TargetSelection::Ambiguous);
     }
     Ok(TargetSelection::Found {
         block: chosen,
@@ -4866,15 +4926,25 @@ mod tests {
                 assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
-                for (left, right, top, bottom) in [
-                    (cx.saturating_sub(148), cx + 148, cy - 76, cy + 9),
-                    (cx + 8, cx + 105, cy - 75, cy + 26),
+                let left = cx.saturating_sub(148);
+                for (start, end, top, bottom, slope) in [
+                    (left, cx + 148, cy - 76, cy + 9, 0.),
+                    (cx + 8, cx + 105, cy - 75, cy + 26, 0.),
+                    (left, cx + 1, cy - 86, cy + 150, 0.),
+                    (cx, cx + 148, cy - 86, cy + 150, 0.),
+                    // Follow the front edges so both walls and the sign stay visible.
+                    (left, cx + 148, cy - 86, cy + 83, vision.cfg.f("axis_slope")),
                 ] {
                     let mut cut = original.clone();
-                    for row in cut.bgr.chunks_exact_mut(cut.width * 3).skip(top).take(bottom - top) {
+                    let rows = cut.bgr.chunks_exact_mut(cut.width * 3);
+                    for (y, row) in rows.enumerate().take(bottom).skip(top) {
                         let pixels = row.as_chunks_mut::<3>().0;
                         let background = pixels[13];
-                        pixels[left..right.min(cut.width)].fill(background);
+                        for (x, p) in pixels.iter_mut().enumerate().take(end).skip(start) {
+                            if (x.abs_diff(cx) as f64) * slope < (bottom - y) as f64 {
+                                *p = background;
+                            }
+                        }
                     }
                     for _ in 0..2 {
                         let seen = vision.detect(&cut).unwrap();
