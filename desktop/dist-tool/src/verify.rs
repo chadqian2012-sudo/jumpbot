@@ -176,7 +176,7 @@ fn check_upgrade(
     copy(&custom_digit, &legacy_templates.join("custom/nested.png"))?;
     let mut expected_templates = template_hashes(&app.join("templates"))?;
     expected_templates.extend(template_hashes(&legacy_templates)?);
-    install(exe, &target, "full")?;
+    install(exe, &target, "incremental")?;
 
     // Touch an unchanged file, remove another and corrupt a third. An
     // incremental repair must only replace the last two, even on a downgrade.
@@ -186,7 +186,7 @@ fn check_upgrade(
         .write(true)
         .open(&intact)?
         .set_modified(marker)?;
-    fs::rename(target.join("README.md"), temp.join("old-readme"))?;
+    fs::rename(target.join("jumpbot.exe"), temp.join("previous-worker"))?;
     fs::write(target.join("LICENSE-OpenCV.txt"), b"damaged")?;
     install(exe, &target, "incremental")?;
     if fs::metadata(&intact)?.modified()? != marker {
@@ -224,6 +224,12 @@ fn check_upgrade(
         sha(&app.join("templates/digit_2.png"))?,
     );
     let saved = target.join("config.jumpbot-preserved.json");
+    let identity = target.join("source-version.json");
+    fs::write(&identity, b"{}")?;
+    if Command::new(remove).arg("/VERYSILENT").status()?.success() || !registered(id)? {
+        return Err("the uninstall entry accepted a replaced package identity".into());
+    }
+    copy(&app.join("source-version.json"), &identity)?;
     uninstall(&target, id, remove)?;
     if fs::read(&saved)? != edited || template_hashes(&templates)? != expected_templates {
         return Err("uninstall lost user settings or templates".into());
@@ -286,9 +292,10 @@ pub(super) fn run_checks(
         let zip_name = format!("jumpbot-win64-v{version}-{flavor}.zip");
         let exe_name = format!("jumpbot-setup-{version}-{flavor}.exe");
         let remove = format!("jumpbot-uninstall-{version}-{flavor}.exe");
-        if ![&zip_name, &exe_name, &remove]
-            .iter()
-            .all(|n| verified.contains(*n))
+        // A local read-only check of a 1.x package predates the paired entry.
+        if !verified.contains(&zip_name)
+            || !verified.contains(&exe_name)
+            || ((install || !version.starts_with("1.")) && !verified.contains(&remove))
         {
             return Err("missing release files".into());
         }

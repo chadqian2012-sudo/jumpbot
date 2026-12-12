@@ -18,22 +18,26 @@
 #ifndef AppFlavor
   #define AppFlavor "full"
 #endif
+#define FullId "{{8F3A2C41-7B5E-4D19-9C6A-2E48D1F0B7A3}"
+#define PortableId "{{B5B2F778-6F4B-4B39-A24D-707780C50259}"
+#define PreviewGuid "{AA105DEB-419A-4E5B-A840-4F7E2332A61C}"
+#define UninstallKey(str Id) 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Id + '_is1'
 #if AppFlavor == "offline"
   #define AppTitle "跳一跳控制台"
   #define AppSubdir "jumpbot-offline-preview"
-  #define PreviewGuid "{AA105DEB-419A-4E5B-A840-4F7E2332A61C}"
   #define AppIdentity "{" + PreviewGuid
 #elif AppFlavor == "portable"
   #define AppTitle "跳一跳自动脚本（兼容轻量版）"
   #define AppSubdir "jumpbot-portable"
-  #define AppIdentity "{{B5B2F778-6F4B-4B39-A24D-707780C50259}"
+  #define AppIdentity PortableId
+  #define OtherId FullId
 #else
   #define AppTitle "跳一跳自动脚本"
   #define AppSubdir "jumpbot"
-  #define AppIdentity "{{8F3A2C41-7B5E-4D19-9C6A-2E48D1F0B7A3}"
+  #define AppIdentity FullId
+  #define OtherId PortableId
 #endif
-
-#define InstallKey 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdentity + '_is1'
+#define InstallKey UninstallKey(AppIdentity)
 
 [Setup]
 AppName={#AppTitle}
@@ -48,6 +52,82 @@ SetupIconFile=..\..\desktop\ui\JumpBot-Interval.ico
 
 [Languages]
 Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
+
+#if AppFlavor != "offline"
+[Code]
+const
+  IdentityValue = 'JumpBot Install Files';
+
+function RegisteredAt(Root: Integer; Key, Dir: String): Boolean;
+var
+  Path: String;
+begin
+  Result := RegQueryStringValue(Root, Key, 'Inno Setup: App Path', Path) and
+    (CompareText(AddBackslash(Path), Dir) = 0);
+end;
+
+function SharedDirectory(Root: Integer; Dir: String): Boolean;
+var
+  OtherRoot: Integer;
+  OtherKey: String;
+begin
+  if Root = HKCU64 then OtherRoot := HKLM64 else OtherRoot := HKCU64;
+  OtherKey := ExpandConstant('{#UninstallKey(OtherId)}');
+  Result := RegisteredAt(OtherRoot, ExpandConstant('{#InstallKey}'), Dir) or
+    RegisteredAt(HKCU64, OtherKey, Dir) or RegisteredAt(HKLM64, OtherKey, Dir) or
+    RegisteredAt(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#PreviewGuid}_is1', Dir);
+end;
+
+// Bind this registration to the native uninstall pair and the version file
+// actually written by this install. A ZIP alone has no such receipt.
+function InstallIdentity(Exe, Version: String): String;
+begin
+  Result := '{#AppFlavor}/' + Version + '/' + GetSHA256OfFile(Exe) +
+    GetSHA256OfFile(ChangeFileExt(Exe, '.dat')) +
+    GetSHA256OfFile(AddBackslash(ExtractFileDir(Exe)) + 'source-version.json');
+end;
+
+function OwnInstallation(Root: Integer; Dir, Version: String; var Exe: String): Boolean;
+var
+  Key, Name, Identity, RegisteredDir, RegisteredVersion: String;
+#ifndef UninstallEntry
+  Raw: AnsiString;
+  Meta: String;
+#endif
+begin
+  Result := False;
+  Key := ExpandConstant('{#InstallKey}');
+  if not RegQueryStringValue(Root, Key, 'Inno Setup: App Path', RegisteredDir) or
+     not RegQueryStringValue(Root, Key, 'DisplayVersion', RegisteredVersion) or
+     (Version <> RegisteredVersion) or
+     not RegQueryStringValue(Root, Key, 'UninstallString', Exe) then Exit;
+  RegisteredDir := AddBackslash(RegisteredDir);
+  if ((Dir <> '') and (CompareText(Dir, RegisteredDir) <> 0)) or
+     SharedDirectory(Root, RegisteredDir) then Exit;
+  Exe := RemoveQuotes(Exe);
+  Name := ExtractFileName(Exe);
+  if (CompareText(RegisteredDir + Name, Exe) <> 0) or (CompareText(ExpandFileName(Exe), Exe) <> 0) or
+     (Length(Name) <> 12) or
+     (CompareText(Name, Format('unins%.3d.exe', [StrToIntDef(Copy(Name, 6, 3), -1)])) <> 0) or
+     not FileExists(Exe) or not FileExists(ChangeFileExt(Exe, '.dat')) or
+     not FileExists(RegisteredDir + 'source-version.json') then Exit;
+  if RegQueryStringValue(Root, Key, IdentityValue, Identity) then begin
+    Result := Identity = InstallIdentity(Exe, Version);
+    Exit;
+  end;
+#ifndef UninstallEntry
+  // 1.x predates receipts. Check both its Inno application ID and its manifest.
+  if (Pos('1.', Version) <> 1) or
+     not LoadStringFromFile(ChangeFileExt(Exe, '.dat'), Raw) or
+     (Pos(ExpandConstant('{#AppIdentity}'), Uppercase(String(Copy(Raw, 1, 256)))) = 0) or
+     not LoadStringFromFile(RegisteredDir + 'source-version.json', Raw) then Exit;
+  Meta := String(Raw);
+  StringChangeEx(Meta, ' ', '', True);
+  Result := (Pos('"flavor":"{#AppFlavor}"', Meta) > 0) and
+    (Pos('"version":"' + Version + '"', Meta) > 0);
+#endif
+end;
+#endif
 
 #ifdef UninstallEntry
 [Setup]
@@ -70,34 +150,13 @@ InstallingLabel=由该版本安装时创建的卸载程序接管，请稍候。
 var
   NativeUninstaller: String;
 
-// Use the registered Inno log for this exact edition and version. Never
-// interpret a registry value as a shell command or a list of parameters.
-function FindUninstaller(Root: Integer; Key: String; var Path: String): Boolean;
-var
-  Version, Dir, Name: String;
-begin
-  Result := False;
-  if not RegQueryStringValue(Root, Key, 'DisplayVersion', Version) or
-     (CompareText(Version, '{#AppVersion}') <> 0) or
-     not RegQueryStringValue(Root, Key, 'Inno Setup: App Path', Dir) or
-     not RegQueryStringValue(Root, Key, 'UninstallString', Path) then Exit;
-  Path := RemoveQuotes(Path);
-  Name := ExtractFileName(Path);
-  Result := (CompareText(AddBackslash(Dir) + Name, Path) = 0) and
-    (CompareText(ExpandFileName(Path), Path) = 0) and
-    (Length(Name) = 12) and
-    (CompareText(Name, Format('unins%.3d.exe', [StrToIntDef(Copy(Name, 6, 3), -1)])) = 0) and
-    FileExists(Path) and FileExists(ChangeFileExt(Path, '.dat'));
-end;
-
 function InitializeSetup: Boolean;
 var
-  Key, Machine: String;
+  Machine: String;
   UserFound, MachineFound: Boolean;
 begin
-  Key := ExpandConstant('{#InstallKey}');
-  UserFound := FindUninstaller(HKCU64, Key, NativeUninstaller);
-  MachineFound := FindUninstaller(HKLM64, Key, Machine);
+  UserFound := OwnInstallation(HKCU64, '', '{#AppVersion}', NativeUninstaller);
+  MachineFound := OwnInstallation(HKLM64, '', '{#AppVersion}', Machine);
   Result := UserFound <> MachineFound;
   if Result then begin
     if MachineFound then NativeUninstaller := Machine;
@@ -259,14 +318,44 @@ Type: filesandordirs; Name: "{app}\debug"
 #endif
 
 [Code]
+// A clean reinstall may find just the user's retained settings and captures.
+function DirectoryAvailable(Dir: String): Boolean;
+var
+  Item: TFindRec;
+  Name: String;
+begin
+  Result := True;
+  if not FindFirst(AddBackslash(Dir) + '*', Item) then Exit;
+  try
+    repeat
+      Name := Lowercase(Item.Name);
+      if (Name <> '.') and (Name <> '..') then begin
+#if AppFlavor != "offline"
+        if (Item.Attributes and $410) = $10 then begin
+          if (Name = 'templates') or (Name = 'logs') or (Name = 'debug') then Continue;
+          // A 1.3 uninstall can leave user-created templates under _internal.
+          if (Name = '_internal') and DirectoryAvailable(AddBackslash(Dir) + Name) then Continue;
+        end else if ((Item.Attributes and $410) = 0) and
+          ((Name = 'config.json') or (Name = 'config.jumpbot-preserved.json') or
+           (Name = 'ui-state.json')) then Continue;
+#endif
+        Result := False;
+        Exit;
+      end;
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
+  end;
+end;
+
 #if AppFlavor != "offline"
 var
-  ExistingDir: String;
+  ExistingDir, OldVersion: String;
   Incremental: Boolean;
 
 function InitializeSetup: Boolean;
 var
-  Key, OldVersion, Action, Mode: String;
+  Key, Action, Mode, Note: String;
   OldNumber, NewNumber: Int64;
   Direction, Choice: Integer;
 begin
@@ -293,9 +382,9 @@ begin
     Incremental := Mode = 'incremental';
   end else begin
     if not FileExists(AddBackslash(ExistingDir) + 'jumpbot.exe') then
-      OldVersion := OldVersion + '（原目录缺少主程序，将补齐）';
+      Note := '（原目录缺少主程序，将补齐）';
     Choice := TaskDialogMsgBox('是否' + Action + ' {#AppTitle}？',
-      '已登记版本 ' + OldVersion + #13#10 + '目标版本 {#ReleaseLabel}' + #13#10 +
+      '已登记版本 ' + OldVersion + Note + #13#10 + '目标版本 {#ReleaseLabel}' + #13#10 +
       ExistingDir + #13#10#13#10 + '两种方式都保留已有设置和模板。其他目录中的免安装副本不变。',
       mbConfirmation, MB_YESNOCANCEL, ['增量更新（推荐）' + #10 + '只补齐缺失或内容不同的程序文件。',
        '全量更新' + #10 + '重新写入所有程序文件。', '取消'], 0);
@@ -307,14 +396,27 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Dir: String;
+  Root: Integer;
+  Dir, Exe: String;
 begin
   Dir := AddBackslash(WizardDirValue);
-  if ExistingDir <> '' then begin
-    if CompareText(Dir, AddBackslash(ExistingDir)) <> 0 then
-      Result := '请沿用原安装目录 ' + ExistingDir + '。如需换目录，请先卸载原版。';
-  end else if FileExists(Dir + 'jumpbot.exe') or FileExists(Dir + 'jumpbot-desktop.exe') then
-    Result := '此目录已有其他 JumpBot 副本。请选择空目录，以便保留原有版本。';
+  if IsAdminInstallMode then Root := HKLM64 else Root := HKCU64;
+  if (ExistingDir <> '') and (CompareText(Dir, AddBackslash(ExistingDir)) <> 0) then
+    Result := '请沿用原安装目录 ' + ExistingDir + '。如需换目录，请先卸载原版。'
+  else if DirectoryAvailable(Dir) then begin
+    if SharedDirectory(Root, Dir) then
+      Result := '此目录还有其他版本或账户的安装记录。请先核对 Windows 中的安装位置。';
+  end else if (ExistingDir = '') or not OwnInstallation(Root, Dir, OldVersion, Exe) then
+    Result := '无法确认目录中的文件属于这次安装。为避免覆盖其他副本，请先核对原安装位置。';
+end;
+
+<event('CurStepChanged')>
+procedure SaveInstallIdentity(Step: TSetupStep);
+begin
+  if Step <> ssPostInstall then Exit;
+  if not RegWriteStringValue(HKA, ExpandConstant('{#InstallKey}'), IdentityValue,
+    InstallIdentity(ExpandConstant('{uninstallexe}'), '{#AppVersion}')) then
+    RaiseException('保存安装记录失败。请使用 Windows 的“已安装的应用”管理本程序。');
 end;
 
 function NeedsProgramFile(Expected: String): Boolean;
@@ -686,7 +788,6 @@ end;
 function CheckInstallDirectory: String;
 var
   Dir, Previous: String;
-  Item: TFindRec;
 begin
   Dir := WizardDirValue;
   if RegQueryStringValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#PreviewGuid}_is1',
@@ -696,18 +797,8 @@ begin
     Exit;
   end;
   if GetIniString('Install', 'Channel', '', AddBackslash(Dir) + '.jumpbot-offline-preview.ini') = 'offline-preview' then Exit;
-  if FindFirst(AddBackslash(Dir) + '*', Item) then
-  try
-    repeat
-      if (Item.Name <> '.') and (Item.Name <> '..') then
-      begin
-        Result := '此文件夹已包含其他文件。请选择空文件夹，或沿用控制台原安装目录。';
-        Exit;
-      end;
-    until not FindNext(Item);
-  finally
-    FindClose(Item);
-  end;
+  if not DirectoryAvailable(Dir) then
+    Result := '此文件夹已包含其他文件。请选择空文件夹，或沿用控制台原安装目录。';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
