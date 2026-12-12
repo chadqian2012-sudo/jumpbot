@@ -2800,33 +2800,53 @@ fn find_target(
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
         if wb.is_white_block {
-            // The pawn can truncate one side. Use the lower tip when visible,
-            // otherwise the opposite corner must agree with the jump axis.
+            // A clipped edge or the pawn can shorten the fit. Follow the
+            // other slope to the corner of this face, even in a joined mask.
             let dx = piece.x - chosen.x;
-            let far = if dx > 0. { bx } else { bx + bw - 1 };
-            let reach = (chosen.x - far as f64).abs();
-            let mid = chosen.top_y + reach * slope;
-            let bottom = (mid + reach * slope).round() as usize;
+            let clipped = (bx == 0 || bx + bw == frame.width)
+                && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
+            let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
+            let bound = if left { bx } else { bx + bw - 1 };
             if selected.model == "diamond"
-                && dx.abs() < reach && bw > gap
-                && chosen.y + (gap as f64) < mid
-                && (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
-                && bottom + gap < by + bh
+                && bw > gap && bh > gap
+                && (clipped || dx.abs() < (chosen.x - bound as f64).abs())
             {
                 let apex = chosen.x.round() as usize;
                 let ink = pixel(apex, by + gap);
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
-                let inside = if far == bx { far + gap } else { far - gap };
-                let tip = on_face(apex, bottom - gap) && !on_face(apex, bottom + gap);
-                let mut y = mid;
-                if tip {
-                    let mut end = bottom - gap;
-                    while end < bottom + gap && on_face(apex, end + 1) {
-                        end += 1;
-                    }
-                    y = (chosen.top_y + end as f64) * 0.5;
+                let off_face = |&x: &usize| {
+                    let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
+                    !(y..(y + gap + 1).min(by + bh)).any(|row| on_face(x, row))
+                };
+                let far = if left {
+                    (bx..=apex).rev().find(off_face)
+                } else {
+                    (apex..bx + bw).find(off_face)
                 }
-                if (tip || on_face(inside, mid.round() as usize)) && reachable(chosen.x, y) {
+                .unwrap_or(bound);
+                let reach = (chosen.x - far as f64).abs();
+                let mid = chosen.top_y + reach * slope;
+                let bottom = (mid + reach * slope).round() as usize;
+                if far.abs_diff(apex) > gap && chosen.y < mid && bottom + gap < by + bh {
+                    let mut end = bottom.saturating_sub(gap);
+                    let y = if on_face(apex, end) && !on_face(apex, bottom + gap) {
+                        while end < bottom + gap && on_face(apex, end + 1) {
+                            end += 1;
+                        }
+                        (chosen.top_y + end as f64) * 0.5
+                    } else {
+                        // Without a lower tip the corner must agree with the jump axis.
+                        let inside = if left { far + gap } else { far - gap };
+                        if (mid - (piece.y - dx.abs() * slope)).abs() > gap as f64
+                            || !on_face(inside, mid.round() as usize)
+                        {
+                            return Ok(TargetSelection::Ambiguous);
+                        }
+                        mid
+                    };
+                    if !reachable(chosen.x, y) {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
                     chosen.y = y;
                     chosen.top_width = 2.0 * (y - chosen.top_y) / slope;
                 }
@@ -4374,6 +4394,17 @@ mod tests {
             assert_eq!(vision.last_target_bonus_points(), None);
             let restored = vision.detect(&frame).unwrap().target.unwrap();
             assert_eq!((restored.x, restored.y), (target.x, target.y));
+        }
+
+        // Both vertical tips remain visible when one lateral corner is off screen.
+        for (cx, pawn) in [(68., 392), (484., 160)] {
+            let mut edge = make_synthetic_frame(w, h, [180, 190, 200]);
+            draw_pawn_for_test(&mut edge, pawn, 672);
+            draw_diamond_for_test(&mut edge, cx, 470., 104., slope, [248; 3], [210; 3]);
+            let t = vision.detect(&edge).unwrap().target.unwrap();
+            assert!((t.x - cx).hypot(t.y - 470.) <= 2. && t.dot.is_none());
+            draw_dot_ellipse(&mut edge, cx, 470., 2.5, 13., [180, 190, 200]);
+            assert!(vision.detect(&edge).unwrap().target.is_none());
         }
 
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
