@@ -2759,18 +2759,15 @@ fn find_target(
         || ((flat_wall || one_sided) && misses_axis(&chosen))
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
-    // An edge ending at the pawn can put a short jump into the normal distance
-    // tier. Keep a continuous unmarked face, but never aim above a break in it.
-    let fit_y = chosen.y.round() as usize;
+    // The vertex fit measures rows. Compare the pawn edge in those same units
+    // before rounding a single row can change the apparent horizontal span.
     let pawn_cut = !needs_marker && selected.model == "diamond"
         && dx < flank && chosen.y >= f64::from(piece.bbox[1])
         && chosen.y + (gap as f64) < axis_y
-        && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() <= gap as f64
-        && dx.hypot(axis_y - piece.y) < lower
-        && (fit_y..=(axis_y.round() as usize).min(by + bh - 1))
-            .any(|y| bg_dist(pixel(apex, y), pixel(apex, fit_y)) > 8);
+        && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
+        && dx.hypot(axis_y - piece.y) < min_dist;
+    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
-        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
@@ -2817,7 +2814,10 @@ fn find_target(
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
         let projected_only = pawn_cut && !wb.is_white_block;
-        needs_marker |= projected_only;
+        // A break exposes the background, even when the fit itself is in the gap.
+        needs_marker |= projected_only
+            && (chosen.y.round() as usize..=(axis_y.round() as usize).min(by + bh - 1))
+                .any(|y| !visible(apex, y));
         let lower = if projected_only { near_min } else { lower };
         let reachable = |dx: f64, dy: f64| {
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
