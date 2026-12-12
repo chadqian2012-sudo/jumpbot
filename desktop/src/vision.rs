@@ -1,4 +1,5 @@
 use crate::regions::{Mask, RegionScratch, Regions};
+use crate::special_blocks::bg_dist;
 use crate::{Config, Frame};
 use serde::Serialize;
 
@@ -158,7 +159,6 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
     // underneath and its text can even pass score recognition.
     let pixels = f.bgr.as_chunks::<3>().0;
     let pixel = |x: usize, y: usize| pixels[y * f.width + x];
-    let difference = |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap();
     let left = f.width * 3 / 100;
     let right = f.width - 1 - left;
     let gap = (p.x + t.x) * 0.5;
@@ -167,12 +167,12 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
         .step_by((f.height / 160).max(1))
     {
         let bg = pixel(left, y);
-        if difference(bg, pixel(right, y)) > 12 || difference(bg, previous) > 8 {
+        if bg_dist(bg, pixel(right, y)) > 12 || bg_dist(bg, previous) > 8 {
             return false;
         }
         previous = bg;
         for x in (left..=right).step_by((f.width / 160).max(1)) {
-            if difference(pixel(x, y), bg) <= 12 {
+            if bg_dist(pixel(x, y), bg) <= 12 {
                 continue;
             }
             let (x, y) = (x as f64, y as f64);
@@ -201,7 +201,7 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
                 return false;
             }
             let (x, y) = (x as usize, y as usize);
-            x < f.width && y < f.height && difference(pixel(x, y), pixel(left, y)) >= 20
+            x < f.width && y < f.height && bg_dist(pixel(x, y), pixel(left, y)) >= 20
         })
 }
 
@@ -2144,6 +2144,87 @@ fn visible_bottle_lid(
     None
 }
 
+// A horizontal break wider than the first chord of an intact ellipse
+// exposes the wall or cuts through the landing surface. Keep solid, unclipped flat tops.
+fn has_cut_face(frame: &Frame, mask: &[u8], block: &Block, slope: f64) -> bool {
+    let [left, top, width, height] = block.bbox.map(|v| v as usize);
+    let right = left + width;
+    let depth = (2. * frame.height as f64 / 1050.).round().max(1.) as usize;
+    let max_chord = 2. * (width as f64 * (depth + 1) as f64 / slope).sqrt();
+    let step = scaled_topface_gap(frame.width);
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    for y in top.max(depth)..top + height.min((width as f64 * slope).ceil() as usize) {
+        let row = y * frame.width;
+        let above = row - depth * frame.width;
+        let mut start = left;
+        for x in (left..right).step_by(step) {
+            if mask[above + x] != 0 || mask[row + x] == 0 {
+                start = x + step;
+            } else if (x - start) as f64 > max_chord
+                && (y > top + depth
+                    || left == 0
+                    || right == frame.width
+                    || bg_dist(pixels[row + x], pixels[row + start]) > 8)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A label can vanish while its inset platform still has a complete, uniform rim.
+// Fit that rim only after the ordinary apex fit stopped short and classification failed.
+fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Option<Block> {
+    let [left, top, width, height] = block.bbox.map(|v| v as usize);
+    let slope = cfg.f("axis_slope");
+    let min_width = cfg.f("low_ratio_gate") * width as f64;
+    let axis_y = piece.y - (piece.x - block.x).abs() * slope;
+    let tolerance = scaled_topface_gap(frame.width) as f64;
+    if block.dot.is_some() || block.top_width >= min_width || axis_y - block.y <= tolerance {
+        return None;
+    }
+    let (sx, sy) = (block.x.round() as usize, block.y.round() as usize);
+    let bottom = top + height.min((width as f64 * slope).ceil() as usize);
+    if !(left..left + width).contains(&sx) || !(top..bottom).contains(&sy) {
+        return None;
+    }
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let ink = pixels[sy * frame.width + sx];
+    let on_rim = |p: &[u8; 3]| bg_dist(*p, ink) <= 4;
+    let mut spans = Vec::new();
+    let mut first = top;
+    for y in top..bottom {
+        let band = &pixels[y * frame.width + left..][..width];
+        if let Some(l) = band.iter().position(on_rim) {
+            let r = band.iter().rposition(on_rim)?;
+            spans.push((spans.len(), left + l, left + r));
+        } else if y <= sy {
+            spans.clear();
+            first = y + 1;
+        } else {
+            break;
+        }
+    }
+    let (x, cy, diameter, error) = fit_upper_half_ellipse(&spans, frame.width, width, height, slope)?;
+    let y = first as f64 + cy;
+    let (_, _, cross) = axis_components(x - piece.x, y - piece.y, slope);
+    (diameter > min_width
+        && diameter < width as f64
+        && error <= 1.5
+        && (x - block.x).abs() <= tolerance
+        && cross <= cfg.f("target_consistency_px")
+        && cross < axis_components(block.x - piece.x, block.y - piece.y, slope).2
+        && (cy * 2. - spans.len() as f64).abs() < tolerance)
+        .then(|| Block {
+            x,
+            y,
+            top_y: first as f64,
+            top_width: diameter,
+            ..block.clone()
+        })
+}
+
 enum TargetSelection {
     UnmarkedBottle(Block),
     Found {
@@ -2496,7 +2577,9 @@ fn find_target(
     }
 
     let width = chosen.bbox[2] as f64;
-    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope) {
+    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope)
+        || has_cut_face(frame, block_mask, &chosen, slope)
+    {
         return Ok(TargetSelection::Ambiguous);
     }
     // Detached left cast shadow of a bottle.
@@ -2637,15 +2720,23 @@ fn find_target(
             };
             // The rendered landing disc is 18 px wide at reference scale. The jump
             // diagonal must cross that disc on the upper face of the selected block.
-            let projected_marker = |x: f64, y: f64, bw: i32, bh: i32| {
-                let rx = 0.5 * f64::from(bw);
-                let ry = 0.5 * f64::from(bh);
+            let projected_marker = |x: f64, y: f64, dot_w: i32, dot_h: i32| {
+                let rx = 0.5 * f64::from(dot_w);
+                let ry = 0.5 * f64::from(dot_h);
                 let axis_y = piece.y - (x - piece.x).abs() * slope;
+                let projected_radius = ry.hypot(rx * slope);
+                // Only a clipped face can use its opposite edge to recover the missing half.
+                let edge_depth = match (bx == 0, bx + bw == frame.width) {
+                    (true, false) => (width - 1.0 - chosen.x) * slope + projected_radius,
+                    (false, true) => (chosen.x - bx as f64) * slope + projected_radius,
+                    _ => 0.0,
+                };
+                let face_depth = (0.5 * width * slope).max(edge_depth);
                 (rx - 9.0 * scale_x).abs() <= 1.0
                     && (ry - rx * slope).abs() <= 1.0
-                    && (y - axis_y).abs() <= ry.hypot(rx * slope)
+                    && (y - axis_y).abs() <= projected_radius
                     && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
-                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&y)
+                    && (chosen.top_y..=chosen.top_y + face_depth).contains(&y)
                     && reachable(x, y)
             };
 
@@ -3283,6 +3374,11 @@ impl Vision {
                                     diag.contour_pts = refined.contour;
                                 }
                             }
+                        } else if let Some(face) = inset_disc(frame, p, &chosen, &self.cfg)
+                            .filter(|face| face.y < f64::from(max_y))
+                        {
+                            chosen = face;
+                            diag.top_face_model = "ellipse";
                         }
                     }
                     d.target = Some(chosen);
@@ -4713,6 +4809,68 @@ mod tests {
         assert!(detect(&mut vision, &capture).target.is_none());
         draw_dot_ellipse(&mut capture, 295.0, 383.0, 6.0, 3.5, [245; 3]);
         assert!(detect(&mut vision, &capture).target.is_none());
+    }
+
+    #[test]
+    fn covered_faces_cannot_fall_back_to_the_facade() {
+        use crate::special_blocks::SpecialKind::{VinylRecord, WeChatPay};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        for (name, cx, cy, kind) in [
+            ("special-blocks/payment-target.png", 383usize, 511usize, WeChatPay),
+            ("payment-roof/clipped-right.png", 461, 466, WeChatPay),
+            ("special-blocks/record-target.png", 148, 490, VinylRecord),
+        ] {
+            let source = Frame::read(&root.join(name)).unwrap();
+            let mut plain = source.clone();
+            // Remove the sign/record label without changing the landing surface outline.
+            for row in plain.bgr.chunks_exact_mut(plain.width * 3).skip(cy - 32).take(145) {
+                for pixel in row.as_chunks_mut::<3>().0 {
+                    let [b, g, r] = pixel.map(i32::from);
+                    if kind == VinylRecord && r > g + 35 && r > b + 35 {
+                        *pixel = [118; 3];
+                    } else if kind == WeChatPay && g > r + 30 && g > b + 20 {
+                        *pixel = [170; 3];
+                    }
+                }
+            }
+            if name.contains("clipped") {
+                let mut mirrored = plain.clone();
+                for row in mirrored.bgr.chunks_exact_mut(mirrored.width * 3) {
+                    row.as_chunks_mut::<3>().0.reverse();
+                }
+                let target = vision.detect(&mirrored).unwrap().target.expect(name);
+                let center = ((mirrored.width - 1 - cx) as f64, cy as f64);
+                assert!(points_close((target.x, target.y), center, 2.), "{target:?}");
+                assert!(vision.last_target_diag().unwrap().special_kind.is_none());
+            }
+            for (original, expected) in [(&source, Some(kind)), (&plain, None)] {
+                let intact = vision.detect(original).unwrap().target.expect(name);
+                let center = (cx as f64, cy as f64);
+                assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
+                assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
+                assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
+                for (left, right, top, bottom) in [
+                    (cx.saturating_sub(148), cx + 148, cy - 76, cy + 9),
+                    (cx + 8, cx + 105, cy - 75, cy + 26),
+                ] {
+                    let mut cut = original.clone();
+                    for row in cut.bgr.chunks_exact_mut(cut.width * 3).skip(top).take(bottom - top) {
+                        let pixels = row.as_chunks_mut::<3>().0;
+                        let background = pixels[13];
+                        pixels[left..right.min(cut.width)].fill(background);
+                    }
+                    for _ in 0..2 {
+                        let seen = vision.detect(&cut).unwrap();
+                        assert!(seen.piece.is_some() && seen.target.is_none(), "{name}: {:?}", seen.target);
+                        assert!(vision.last_target_diag().unwrap().special_kind.is_none());
+                        assert!(vision.last_target_bonus_points().is_none());
+                    }
+                    let restored = vision.detect(original).unwrap().target.expect(name);
+                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                }
+            }
+        }
     }
 
     #[test]

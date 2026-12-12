@@ -353,7 +353,7 @@ fn bgr_to_hsv(p: [u8; 3]) -> (i32, i32, i32, i32) {
 }
 
 #[inline]
-fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
+pub(crate) fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
     p[0].abs_diff(bg[0])
         .max(p[1].abs_diff(bg[1]))
         .max(p[2].abs_diff(bg[2])) as i32
