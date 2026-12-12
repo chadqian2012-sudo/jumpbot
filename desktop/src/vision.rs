@@ -2182,6 +2182,59 @@ fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope:
     false
 }
 
+fn marker_size(rx: f64, ry: f64, scale_x: f64, slope: f64) -> bool {
+    (rx - 9.0 * scale_x).abs() <= 1.0 && (ry - rx * slope).abs() <= 1.0
+}
+
+// A provisional box can exclude the marker. Recheck only the fitted disc,
+// with or without its label. Keep the fit unless one complete marker agrees.
+fn align_record_marker(
+    frame: &Frame,
+    piece: &Piece,
+    face: &mut Block,
+    cfg: &Config,
+    scratch: &mut TargetScratch<'_>,
+    diag: &mut TargetDiagnostics,
+) {
+    let scale = frame.width as f64 / 553.0;
+    let area = scale * frame.height as f64 / 1050.0;
+    let slope = cfg.f("axis_slope");
+    let tolerance = cfg.f("target_consistency_px");
+    let radius = (cfg.f("center_dot_max_offset_px").min(18.0) * scale).min(face.top_width * 0.5);
+    let marker = |x: f64, y: f64, w: i32, h: i32| {
+        let rx = f64::from(w) * 0.5;
+        let ry = f64::from(h) * 0.5;
+        if !marker_size(rx, ry, scale, slope)
+            || (x - face.x).hypot(y - face.y) > tolerance
+            || (x - face.x).abs() + rx >= radius || (y - face.y).abs() + ry >= radius
+            || axis_components(x - piece.x, y - piece.y, slope).2 > tolerance
+            || y >= piece.y - cfg.f("target_min_up_ratio") * frame.height as f64
+        {
+            return false;
+        }
+        // The printed motif may be light. Require the game's unblended ink
+        // inside the ellipse, not just a high-contrast patch on the label.
+        let cx = x.round() as usize;
+        let cy = y.round() as usize;
+        let pixels = frame.bgr.as_chunks::<3>().0;
+        cx > 0 && cx + 1 < frame.width && cy > 0 && cy + 1 < frame.height
+            && (cy - 1..=cy + 1).all(|row| {
+                pixels[row * frame.width + cx - 1..][..3] == [[245; 3]; 3]
+            })
+    };
+    // Use only the unique projected ellipse path, never the generic best match.
+    let mut candidates = Vec::new();
+    if let Some(dot) = find_target_dot(
+        frame, face, piece, radius,
+        cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
+        face.y, cfg, scratch.region, scratch.dot_mask, None,
+        &|_, _, _| false, &marker, &mut candidates,
+    ) {
+        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+        diag.dot_candidates = candidates;
+    }
+}
+
 // A label can vanish while its inset platform still has a complete, uniform rim.
 // Fit that rim only after the ordinary apex fit stopped short and classification failed.
 fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Option<Block> {
@@ -2805,8 +2858,7 @@ fn find_target(
                     _ => 0.0,
                 };
                 let face_depth = (0.5 * width * slope).max(edge_depth);
-                (rx - 9.0 * scale_x).abs() <= 1.0
-                    && (ry - rx * slope).abs() <= 1.0
+                marker_size(rx, ry, scale_x, slope)
                     && (y - axis_y).abs() <= projected_radius
                     && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
                     && (chosen.top_y..=chosen.top_y + face_depth).contains(&y)
@@ -3458,6 +3510,9 @@ impl Vision {
                                 chosen.top_y = refined.top_y;
                                 chosen.top_width = refined.top_width;
                                 diag.top_face_model = "special";
+                                if refined.kind == crate::special_blocks::SpecialKind::VinylRecord {
+                                    align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                                }
                                 if !refined.contour.is_empty() {
                                     diag.contour_pts = refined.contour;
                                 }
@@ -3466,6 +3521,7 @@ impl Vision {
                             .filter(|face| face.y < f64::from(max_y))
                         {
                             chosen = face;
+                            align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
                             diag.top_face_model = "ellipse";
                         }
                     }
@@ -4938,6 +4994,22 @@ mod tests {
                 assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
+                if kind == VinylRecord {
+                    // Outside the provisional box's marker gate, a white print
+                    // must not count as the game's ink on either kind of disc.
+                    let mut marked = original.clone();
+                    let (x, y) = (cx as f64, cy as f64 + 1.);
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
+                    assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
+                    let aim = vision.detect(&marked).unwrap().target.expect(name);
+                    assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
+                    assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
+                    assert_eq!(vision.last_target_bonus_points(), None);
+                    let restored = vision.detect(original).unwrap().target.expect(name);
+                    assert!(restored.dot.is_none());
+                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                }
                 let left = cx.saturating_sub(148);
                 for (start, end, top, bottom, slope) in [
                     (left, cx + 148, cy - 76, cy + 9, 0.),
