@@ -1343,23 +1343,27 @@ pub(super) fn supports_bottle_lid(
     })
 }
 
-// A clipped bottle can expose its shoulder as an apparent platform. The blue
-// label and rounded white base locate the missing lid but cannot supply an aim.
-pub(super) fn exposed_bottle_body(frame: &Frame, bg: &[u8], bbox: [i32; 4], slope: f64) -> bool {
-    let [x, y, w, h] = bbox.map(f64::from);
-    let cx = x + (w - 1.) * 0.5;
-    let bottom = y + h - 1.;
+// The label and rounded base locate a possible lid, never an aim.
+pub(super) fn bottle_lid_from_body(
+    frame: &Frame, bg: &[u8], block: &Block, joined: Option<(f64, f64)>, slope: f64,
+) -> Option<(f64, f64)> {
+    let [x, y, w, h] = block.bbox.map(f64::from);
+    let (cx, w, bottom) = match joined {
+        Some((width, base)) => (block.x, width, base),
+        None => (x + (w - 1.) * 0.5, w, y + h - 1.),
+    };
     let profile = &CATALOG.medicine_bottle;
     let width = profile.lid_to_body_width * w;
     let lid_y = bottom - profile.lid_to_base_in_body_widths * w;
-    y > lid_y + 0.5 * width * slope
+    // For an isolated component only check the exposed shoulder of a clipped bottle.
+    let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
+    ((joined.is_some() || y > lid_y + 0.5 * width * slope)
         && has_blue_bottle_label(frame, bg, cx, lid_y, width)
         && [-0.18, 0., 0.18].into_iter().all(|offset| {
-            let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
             let p = bgr_at(frame, (cx + w * offset).round() as usize, base_y);
             let light = *p.iter().min().unwrap();
             light >= 216 && p.iter().all(|&v| v - light <= 3)
-        })
+        })).then_some((lid_y, width))
 }
 
 fn recover_capped_target(

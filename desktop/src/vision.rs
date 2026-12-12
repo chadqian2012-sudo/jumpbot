@@ -2098,6 +2098,7 @@ struct TargetCandidate {
     model: &'static str,
     shadow_stripped: bool,
     bottle_shadow: bool,
+    joined_body: Option<(f64, f64)>,
 }
 
 // A shadow can locate the bottle but supplies no pixels on its landing surface.
@@ -2500,7 +2501,23 @@ fn find_target(
         } else {
             None
         };
+        // If the bottle touches the pawn's platform, measure the far flank and
+        // the base beneath the lid in this component, excluding other platforms.
+        let flank = (x - bx as f64).min((bx + bw - 1) as f64 - x);
+        let joined_body = if (bx as f64..(bx + bw) as f64).contains(&piece.x)
+            && (top_y..(by + bh) as f64).contains(&foot_bottom_y)
+            && flank > 0.
+            && (x - piece.x).abs() > flank
+            && top_width < low_gate * eff_width
+        {
+            guard.mask.chunks_exact(parts.width)
+                .rposition(|row| row[x.round() as usize] != 0)
+                .map(|dy| (2. * flank + 1., top_y + dy as f64))
+        } else {
+            None
+        };
         candidates.push(TargetCandidate {
+            joined_body,
             block: Block {
                 x,
                 y,
@@ -2657,14 +2674,22 @@ fn find_target(
         return aim_bottle_cap(&chosen, false);
     }
 
-    let width = chosen.bbox[2] as f64;
-    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope)
-        || has_cut_face(frame, block_mask, row_bg, &chosen, slope)
-    {
+    if let Some((cy, lid_width)) = crate::special_blocks::bottle_lid_from_body(
+        frame, row_bg, &chosen, selected.joined_body, slope,
+    ) {
+        if cy < chosen.top_y {
+            return Ok(TargetSelection::Ambiguous);
+        }
+        chosen.top_width = lid_width;
+        chosen.y = cy;
+        return aim_bottle_cap(&chosen, chosen_strict);
+    }
+    if has_cut_face(frame, block_mask, row_bg, &chosen, slope) {
         return Ok(TargetSelection::Ambiguous);
     }
     // Detached left cast shadow of a bottle.
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
+    let width = bw as f64;
     if !selected.strict && bx >= 3 && by >= 3 {
         let x = bx + bw / 2;
         let above: [u8; 3] = pixel(x, by - 3);
