@@ -2560,11 +2560,12 @@ fn find_target(
                     .then_with(|| a.along.total_cmp(&b.along))
             })
     };
+    let near_min = min_dist * 0.5;
     let (mut lower, mut ratio) = (min_dist, cross_limit);
     let selected = choose(0, lower, ratio)
         .or_else(|| choose(1, lower, ratio))
         .or_else(|| {
-            lower = min_dist * 0.5;
+            lower = near_min;
             ratio = 0.60;
             choose(2, lower, ratio)
         });
@@ -2747,7 +2748,8 @@ fn find_target(
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
     let top = &block_mask[by * frame.width..][..frame.width];
     let missing_tip = top[apex] == 0;
-    let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+    let dx = (chosen.x - piece.x).abs();
+    let axis_y = piece.y - dx * slope;
     // A short fit can also come from a curved rim. A flat panel spans
     // its width on the first row, allowing the usual small mask gaps.
     let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
@@ -2757,8 +2759,15 @@ fn find_target(
         || ((flat_wall || one_sided) && misses_axis(&chosen))
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
+    // The vertex fit measures rows. Compare the pawn edge in those same units
+    // before rounding a single row can change the apparent horizontal span.
+    let pawn_cut = !needs_marker && selected.model == "diamond"
+        && dx < flank && chosen.y >= f64::from(piece.bbox[1])
+        && chosen.y + (gap as f64) < axis_y
+        && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
+        && dx.hypot(axis_y - piece.y) < min_dist;
+    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
-        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
@@ -2804,6 +2813,12 @@ fn find_target(
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
+        let projected_only = pawn_cut && !wb.is_white_block;
+        // A break exposes the background, even when the fit itself is in the gap.
+        needs_marker |= projected_only
+            && (chosen.y.round() as usize..=(axis_y.round() as usize).min(by + bh - 1))
+                .any(|y| !visible(apex, y));
+        let lower = if projected_only { near_min } else { lower };
         let reachable = |dx: f64, dy: f64| {
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
@@ -2929,7 +2944,7 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                Some(&valid),
+                if projected_only { None } else { Some(&valid) },
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
