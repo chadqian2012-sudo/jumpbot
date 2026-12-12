@@ -654,20 +654,15 @@ impl Masks {
         let selected = {
             let selecting = self.selects_gpu_this_frame();
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
-            // Only the CPU remaps raw top/bottom rows. GPU kernels read the BGR frame as-is.
-            if tb_outline != [0, 0] {
-                None
-            } else {
-                if selecting {
-                    if let Some(pair) = self.select(f, rows) {
-                        (*piece_out, *block_out) = pair;
-                        return Ok(());
-                    }
+            if selecting {
+                if let Some(pair) = self.select(f, rows) {
+                    (*piece_out, *block_out) = pair;
+                    return Ok(());
                 }
-                self.gpu
-                    .chosen
-                    .map(|i| (i, (self.mode == Mode::Auto).then(Instant::now)))
             }
+            self.gpu
+                .chosen
+                .map(|i| (i, (self.mode == Mode::Auto).then(Instant::now)))
         };
         background_into_tb(f, tb_outline, &mut self.left, &mut self.right, &mut self.bg);
         #[cfg(any(feature = "cuda", feature = "opencl"))]
