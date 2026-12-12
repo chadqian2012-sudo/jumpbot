@@ -532,7 +532,7 @@ impl Masks {
     }
 
     #[cfg(any(feature = "cuda", feature = "opencl"))]
-    fn select(&mut self, f: &Frame, rows: [usize; 2]) {
+    fn select(&mut self, f: &Frame, rows: [usize; 2]) -> Option<Pair> {
         if self.gpu.devices.is_none() {
             let mut devices = Vec::new();
             if self.gpu.cuda && matches!(self.mode, Mode::Auto | Mode::Cuda) {
@@ -550,10 +550,10 @@ impl Masks {
         self.gpu.samples.clear();
         let devices = self.gpu.devices.as_mut().unwrap();
         if devices.is_empty() {
-            return;
+            return None;
         }
-        let bg = background(f);
-        let expected = cpu(f, &bg, &self.table, rows, false);
+        background_into(f, &mut self.left, &mut self.right, &mut self.bg);
+        let expected = cpu(f, &self.bg, &self.table, rows, false);
         let mut limit_ms = f64::INFINITY;
         if self.mode == Mode::Auto {
             let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
@@ -585,25 +585,34 @@ impl Masks {
                 self.gpu.cpu_ms
             );
         }
+        // Only auto and competing adapters need end-to-end timing.
+        let compare = self.mode == Mode::Auto || devices.len() > 1;
+        let mut validated = None;
         devices.retain_mut(|device| {
-            let result = device.compute(f, &bg, rows).and_then(|got| {
+            let result = device.compute(f, &self.bg, rows).and_then(|got| {
                 if got != expected {
                     return Err("mask mismatch against CPU".into());
                 }
-                benchmark(|| device.compute(f, &background(f), rows))
-            });
-            match result {
-                Ok(ms) => {
+                if compare {
+                    let ms = benchmark(|| device.compute(f, &background(f), rows))?;
                     device.ms = ms;
                     eprintln!("{}: {ms:.3} ms", device.name);
-                    true
+                } else {
+                    validated = Some(got);
                 }
-                Err(e) => {
-                    eprintln!("{}: {e}", device.name);
-                    false
-                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                eprintln!("{}: {e}", device.name);
+                return false;
             }
+            true
         });
+        if let Some(pair) = validated {
+            self.gpu.chosen = Some(0);
+            self.last = devices[0].kind();
+            return Some(pair);
+        }
         self.gpu.chosen = fastest_device(devices, limit_ms);
         if self.mode == Mode::Auto {
             let selected = self
@@ -613,6 +622,7 @@ impl Masks {
                 .unwrap_or(if self.simd { "SIMD" } else { "CPU" });
             eprintln!("Auto selected {selected}");
         }
+        None
     }
 
     pub fn compute(&mut self, f: &Frame) -> Result<Pair, String> {
@@ -641,22 +651,28 @@ impl Masks {
             (if index < 0 { h + index } else { index }).clamp(0, h) as usize
         });
         #[cfg(any(feature = "cuda", feature = "opencl"))]
-        let start = {
-            if self.selects_gpu_this_frame() {
-                self.select(f, rows);
-            }
+        let selected = {
+            let selecting = self.selects_gpu_this_frame();
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
-            Instant::now()
+            if selecting {
+                if let Some(pair) = self.select(f, rows) {
+                    (*piece_out, *block_out) = pair;
+                    return Ok(());
+                }
+            }
+            self.gpu
+                .chosen
+                .map(|i| (i, (self.mode == Mode::Auto).then(Instant::now)))
         };
         background_into_tb(f, tb_outline, &mut self.left, &mut self.right, &mut self.bg);
         #[cfg(any(feature = "cuda", feature = "opencl"))]
-        if let Some(i) = self.gpu.chosen {
+        if let Some((i, start)) = selected {
             let devices = self.gpu.devices.as_mut().unwrap();
             let d = &mut devices[i];
             match d.compute(f, &self.bg, rows) {
                 Ok(pair) => {
                     self.last = d.kind();
-                    if self.mode == Mode::Auto {
+                    if let Some(start) = start {
                         if self.gpu.samples.len() == 20 {
                             self.gpu.samples.remove(0);
                         }
@@ -670,8 +686,7 @@ impl Masks {
                             }
                         }
                     }
-                    *piece_out = pair.0;
-                    *block_out = pair.1;
+                    (*piece_out, *block_out) = pair;
                     return Ok(());
                 }
                 Err(e) => {
@@ -750,6 +765,54 @@ pub fn opencl_probe(selector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an NVIDIA GPU and a working CUDA driver"]
+    fn independent_cuda_contexts_restore_the_thread_and_resize_masks() {
+        use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        use std::{ffi::c_void, ptr};
+
+        // Check the driver's thread-local state independently of the backend label.
+        let driver =
+            unsafe { Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .unwrap();
+        let get_current = unsafe {
+            driver.get::<unsafe extern "system" fn(*mut *mut c_void) -> i32>(b"cuCtxGetCurrent\0")
+        }
+        .unwrap();
+        let assert_detached = || {
+            let mut current = ptr::null_mut();
+            assert_eq!(unsafe { get_current(&mut current) }, 0);
+            assert!(current.is_null(), "private CUDA context left current");
+        };
+        std::thread::scope(|scope| {
+            for seed in [13usize, 71] {
+                scope.spawn(move || {
+                    let cfg = Config::default();
+                    let mut masks = Masks::new(&cfg, "cuda");
+                    let mut scalar = Masks::new(&cfg, "cpu");
+                    for (width, height) in [(15, 17), (1, 256), (257, 1), (553, 1050), (17, 15)] {
+                        let frame = Frame {
+                            width,
+                            height,
+                            bgr: (0..width * height * 3)
+                                .map(|i| (i * seed + i / 7) as u8)
+                                .collect(),
+                        };
+                        let actual = masks.compute(&frame).unwrap();
+                        assert_eq!(masks.backend(), "cuda");
+                        let expected = scalar.compute(&frame).unwrap();
+                        assert!(actual == expected, "{width}x{height}");
+                        assert_eq!(masks.background_row_bgr(), scalar.background_row_bgr());
+                        assert_detached();
+                    }
+                    drop(masks);
+                    assert_detached();
+                });
+            }
+        });
+    }
 
     #[cfg(any(feature = "cuda", feature = "opencl"))]
     #[test]
