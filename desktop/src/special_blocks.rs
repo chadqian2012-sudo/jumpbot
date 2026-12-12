@@ -1434,12 +1434,18 @@ fn recover_capped_target(
 // -----------------------------------------------------------------------------
 // 6. WeChatPay (+5: green WeChat Pay logo + white inner mark)
 // -----------------------------------------------------------------------------
-fn detect_wechat_pay(
+pub(crate) enum PaymentRoof {
+    Confirmed(f64, f64),
+    Ordinary(f64),
+    Obscured,
+}
+
+pub(crate) fn detect_wechat_pay(
     frame: &Frame,
     piece: &Piece,
     chosen: &Block,
     cfg: &Config,
-) -> Option<SpecialRefinement> {
+) -> Option<PaymentRoof> {
     let profile = &CATALOG.wechat_pay;
     let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
     if bw_i < 16 || bh_i < 12 {
@@ -1505,7 +1511,14 @@ fn detect_wechat_pay(
         // A clipped roof can underestimate its width. A tall facade sign
         // predicts where to look for a separately visible roof marker.
         let nearby_roof = gh > gw && (roof_x - chosen.x).hypot(roof_y - chosen.y) <= 0.60 * gw as f64;
-        if !enclosed && !nearby_roof {
+        // Clipping or contact with the piece can shorten the apex fit. The
+        // sign must agree with the independent jump axis before tracing the roof.
+        let slope = cfg.f("axis_slope");
+        let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+        let gap = crate::vision::scaled_topface_gap(frame.width) as f64;
+        let short = gh > gw && chosen.dot.is_none() && chosen.y + gap < axis_y
+            && (roof_x - chosen.x).hypot(roof_y - axis_y) <= gap;
+        if !enclosed && !nearby_roof && !short {
             continue;
         }
         // Check for a white inner mark inside the green logo bounding box.
@@ -1530,31 +1543,60 @@ fn detect_wechat_pay(
                 }
             }
         }
-        if white_in_logo >= min_white && white_in_logo <= (st.area * 2) / 3 {
-            let (x, y) = if enclosed {
-                (chosen.x, chosen.y)
-            } else {
-                let marker = chosen.dot.or_else(|| {
-                    crate::vision::find_dot_near(frame, roof_x, roof_y, 0.45 * gw as f64, cfg)
-                        .ok().flatten()
-                });
-                let Some((x, y, _)) = marker else { continue };
-                if (x - roof_x).hypot(y - roof_y) > 0.25 * gw as f64
-                    || !valid_target_geometry(frame, piece, x, y, cfg)
-                {
-                    continue;
-                }
-                (x, y)
-            };
-            return Some(SpecialRefinement {
-                kind: SpecialKind::WeChatPay,
-                x,
-                y,
-                top_y: chosen.top_y,
-                top_width: chosen.top_width,
-                confidence: 0.93,
-                contour: Vec::new(),
+        if white_in_logo < min_white || white_in_logo > (st.area * 2) / 3 {
+            continue;
+        }
+        if enclosed {
+            return Some(PaymentRoof::Confirmed(chosen.x, chosen.y));
+        }
+        if nearby_roof {
+            let marker = chosen.dot.or_else(|| {
+                crate::vision::find_dot_near(frame, roof_x, roof_y, 0.45 * gw as f64, cfg)
+                    .ok().flatten()
             });
+            if let Some((x, y, _)) = marker {
+                if (x - roof_x).hypot(y - roof_y) <= 0.25 * gw as f64
+                    && valid_target_geometry(frame, piece, x, y, cfg)
+                {
+                    return Some(PaymentRoof::Confirmed(x, y));
+                }
+                continue;
+            }
+        }
+        if short {
+            // Trace the uninterrupted surface on both sides of the jump axis.
+            // Project each column's two edges back to the apex. A cut or a
+            // covered center breaks the opposing slopes of the roof.
+            let cx = chosen.x.round() as usize;
+            let cy = axis_y.round() as usize;
+            let radius = gw / 4;
+            if cx < x0 + radius || cx + radius >= x1 || !(y0..y1).contains(&cy) {
+                return Some(PaymentRoof::Obscured);
+            }
+            let color = bgr_at(frame, cx, cy);
+            let mut rear_min = y1 as f64;
+            let mut rear_max = 0.0_f64;
+            let mut front_min = y1 as f64;
+            let mut front_max = 0.0_f64;
+            for x in cx - radius..=cx + radius {
+                let outside = |&y: &usize| bg_dist(bgr_at(frame, x, y), color) > 4;
+                let (Some(back), Some(front)) = ((y0..cy).rev().find(outside), (cy..y1).find(outside))
+                else { return Some(PaymentRoof::Obscured) };
+                let rise = (x as f64 - chosen.x).abs() * slope;
+                rear_min = rear_min.min(back as f64 - rise);
+                rear_max = rear_max.max(back as f64 - rise);
+                front_min = front_min.min(front as f64 + rise);
+                front_max = front_max.max(front as f64 + rise);
+            }
+            // The top of the rear lip and the inner front edge bound the deck.
+            let y = (chosen.top_y + (front_min + front_max) * 0.5) * 0.5;
+            if rear_max - rear_min <= 2.0 && front_max - front_min <= 2.0
+                && rear_max - chosen.top_y <= 2.0 * gap && (y - axis_y).abs() <= gap
+                && valid_target_geometry(frame, piece, chosen.x, y, cfg)
+            {
+                return Some(PaymentRoof::Ordinary(y));
+            }
+            return Some(PaymentRoof::Obscured);
         }
     }
 
@@ -1772,11 +1814,6 @@ pub fn refine_and_classify_target(
         bbox: bounds,
         ..chosen.clone()
     };
-
-    // 1. WeChatPay (+5): green logo + white inner mark
-    if let Some(res) = detect_wechat_pay(frame, piece, chosen, cfg) {
-        return Some(res);
-    }
 
     // Build padded upper-face ROI for structural/bonus recognizers.
     let [bx, by, bw, bh] = chosen.bbox;
@@ -2210,8 +2247,18 @@ mod tests {
                 }
             }
             vision.reset_prior();
-            assert!(vision.detect(&frame).unwrap().target.is_some(), "{name}");
+            let plain = vision.detect(&frame).unwrap().target.expect(name);
+            assert!((plain.x - target.x).hypot(plain.y - target.y) < 2.0, "{name}: {plain:?}");
             assert_eq!(vision.last_target_diag().unwrap().special_kind, None, "{name}");
+            assert_eq!(vision.last_target_bonus_points(), None, "{name}");
+
+            // Keep the sign and both outer edges but interrupt the landing surface.
+            let sky = bgr_at(&frame, 0, y);
+            for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(y - 8).take(17) {
+                row.as_chunks_mut::<3>().0[x - 12..=x + 12].fill(sky);
+            }
+            let covered = vision.detect(&frame).unwrap();
+            assert!(covered.piece.is_some() && covered.target.is_none(), "{name}");
             assert_eq!(vision.last_target_bonus_points(), None, "{name}");
         }
     }
@@ -2255,7 +2302,7 @@ mod tests {
         }
 
         // 2. WeChatPay (+5): WeChat green logo + white inner mark
-        let (mut wx_frame, wx_bg) = make_frame(553, 1050, [225, 220, 215]);
+        let (mut wx_frame, _) = make_frame(553, 1050, [225, 220, 215]);
         fill_rect(&mut wx_frame, 290, 380, 100, 90, [245, 245, 245]); // white block body
         fill_ellipse(&mut wx_frame, 340.0, 412.0, 26.0, 16.0, [45, 195, 35]); // WeChat green
         fill_ellipse(&mut wx_frame, 340.0, 412.0, 10.0, 6.0, [250, 250, 250]); // white inner mark
@@ -2268,10 +2315,10 @@ mod tests {
             top_width: 100.0,
             dot: None,
         };
-        let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &default_piece(), &wx_block, &cfg)
-            .expect("WeChatPay should be classified");
-        assert_eq!(wx_ref.kind, SpecialKind::WeChatPay);
-        assert_eq!(wx_ref.kind.bonus_points(), Some(5));
+        assert!(matches!(
+            detect_wechat_pay(&wx_frame, &default_piece(), &wx_block, &cfg),
+            Some(PaymentRoof::Confirmed(340.0, 412.0))
+        ));
 
 
         // 3. Ordinary plain block must NOT be misclassified as any special/bonus block
