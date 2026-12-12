@@ -2679,8 +2679,8 @@ fn find_target(
         || (one_sided && (misses_axis(&chosen)
             || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
+    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
-        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
@@ -2709,16 +2709,11 @@ fn find_target(
                 chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
                 (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
                 diag.top_face_model = "diamond";
-                // The upper edges can survive a cut across the landing point.
-                // Without a marker, require a visible surface across each nearby row.
-                needs_marker = !dot_roi_bounds(frame, center, y, gap as f64).is_some_and(|bounds| {
-                    let [x, y, w, h] = bounds.map(|v| v as usize);
-                    (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
-                });
+                needs_marker = false;
             }
         }
     }
-    let [bx, _, bw, _] = chosen.bbox.map(|v| v as usize);
+    let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
 
     // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
@@ -2731,7 +2726,44 @@ fn find_target(
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
-        if !wb.is_white_block {
+        let reachable = |dx: f64, dy: f64| {
+            let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+            dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+        };
+        if wb.is_white_block {
+            // A nearby pawn can end the two-sided fit early. Confirm the opposite
+            // corner and the lower tip in the original white surface.
+            let dx = piece.x - chosen.x;
+            let far = if dx > 0. { bx } else { bx + bw - 1 };
+            let reach = (chosen.x - far as f64).abs();
+            let mid = chosen.top_y + reach * slope;
+            let bottom = (mid + reach * slope).round() as usize;
+            if selected.model == "diamond"
+                && dx.abs() < reach && bw > gap
+                && chosen.y + (gap as f64) < mid
+                && (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
+                && bottom + gap < by + bh
+            {
+                let apex = chosen.x.round() as usize;
+                let ink = pixel(apex, by + gap);
+                let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
+                let inside = if far == bx { far + gap } else { far - gap };
+                if on_face(inside, mid.round() as usize)
+                    && on_face(apex, bottom - gap)
+                    && !on_face(apex, bottom + gap)
+                {
+                    let mut end = bottom - gap;
+                    while end < bottom + gap && on_face(apex, end + 1) {
+                        end += 1;
+                    }
+                    let y = (chosen.top_y + end as f64) * 0.5;
+                    if reachable(chosen.x, y) {
+                        chosen.y = y;
+                        chosen.top_width = (end as f64 - chosen.top_y) / slope;
+                    }
+                }
+            }
+        } else {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -2762,10 +2794,6 @@ fn find_target(
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
             });
-            let reachable = |dx: f64, dy: f64| {
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
-            };
             let valid = |dx: f64, dy: f64, at_axis: bool| {
                 let span = if at_axis {
                     let Some((l, r, span, _)) = observed else { return false };
@@ -2835,8 +2863,16 @@ fn find_target(
             }
         }
     }
-    if needs_marker && chosen.dot.is_none() {
-        return Ok(TargetSelection::Ambiguous);
+    // The exterior contour fills enclosed holes. Check the actual landing
+    // surface before accepting any unmarked center, even on a complete rim.
+    if chosen.dot.is_none() {
+        let supported = dot_roi_bounds(frame, chosen.x, chosen.y, gap as f64).is_some_and(|bounds| {
+            let [x, y, w, h] = bounds.map(|v| v as usize);
+            (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
+        });
+        if needs_marker || !supported {
+            return Ok(TargetSelection::Ambiguous);
+        }
     }
     Ok(TargetSelection::Found {
         block: chosen,
@@ -4235,6 +4271,14 @@ mod tests {
         let diag = vision.last_target_diag().expect("diag present");
         assert!(diag.white_block.is_some_and(|wb| wb.is_white_block));
         assert!((target.x - 360.0).abs() <= 2.0 && (target.y - 520.0).abs() <= 2.5);
+
+        // An intact perimeter must not hide a missing landing surface.
+        let mut covered = frame.clone();
+        draw_dot_ellipse(&mut covered, 360.0, 520.0, 18.0, 13.0, [180, 190, 200]);
+        let hidden = vision.detect(&covered).unwrap();
+        assert!(hidden.piece.is_some() && hidden.target.is_none());
+        let restored = vision.detect(&frame).unwrap().target.unwrap();
+        assert_eq!((restored.x, restored.y), (target.x, target.y));
 
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
         //    must NOT falsely classify as white block (median_bg_dist < 12).
