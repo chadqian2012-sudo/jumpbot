@@ -2808,7 +2808,13 @@ fn find_target(
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
             if selected.model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
-                let ink = pixel(apex, by + gap);
+                let cx = apex.clamp(bx + 1, bx + bw - 2);
+                let samples = [cx - 1, cx, cx + 1].map(|x| pixel(x, by + gap));
+                let ink = std::array::from_fn(|c| {
+                    let mut values = samples.map(|p| p[c]);
+                    values.sort_unstable();
+                    values[1]
+                });
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
                 let off_face = |&x: &usize| {
                     let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
@@ -2842,7 +2848,8 @@ fn find_target(
                 let bottom = (mid + reach * slope).round() as usize;
                 let shortened = chosen.y < mid
                     && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
-                let extended = !clipped && edge.is_some() && chosen.y > mid
+                // A side wall can reach the frame while both top corners remain visible.
+                let extended = edge.is_some() && chosen.y > mid
                     && chosen.top_width > 2. * reach + gap as f64
                     && corner(!left).is_some_and(|near| {
                         (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
