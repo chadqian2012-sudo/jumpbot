@@ -2733,9 +2733,9 @@ fn find_target(
     // both edges in the source pixels before accepting an unmarked face.
     let apex = chosen.x.round() as usize;
     let gap = scaled_topface_gap(frame.width);
-    let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
-    let overhang = 0.5 * chosen.top_width - (flank + 0.5);
+    let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x) + 0.5;
+    let overhang = 0.5 * chosen.top_width - flank;
     let top = &block_mask[by * frame.width..][..frame.width];
     let missing_tip = top[apex] == 0;
     let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
@@ -2747,6 +2747,10 @@ fn find_target(
     let mut needs_marker = selected.degenerate
         || ((flat_wall || one_sided) && misses_axis(&chosen))
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
+        // Recheck a one-edge extrapolation wider than the component if even
+        // the nearer flank projects the center below the jump axis.
+        || (selected.model == "diamond" && chosen.top_width > width + gap as f64
+            && chosen.top_y + flank * slope > axis_y + gap as f64)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     if needs_marker {
         let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
