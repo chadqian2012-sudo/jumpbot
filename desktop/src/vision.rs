@@ -907,6 +907,9 @@ pub(crate) fn face_center(
     face_center_on_mask(&mask, w, by, bw, bh, slope)
 }
 
+// Half coverage between the game's neutral marker (245) and white (255).
+const INK_WHITE_MIDPOINT: u8 = 250;
+
 struct DotQuery {
     cx: f64,
     cy: f64,
@@ -1513,9 +1516,15 @@ fn eval_bright_dot_candidates(
             }
         };
 
-        // B2: flat-ellipse aspect ratio [1.10, 2.90] & fill_rate >= 0.48
-        if !(1.10..=2.90).contains(&aspect) || fill_rate < 0.48 {
+        // A rectangular sticker fills all four corners of its bounding box.
+        if !(1.10..=2.90).contains(&aspect) || !(0.48..1.0).contains(&fill_rate) {
             push_diag(false, 0.0, 0.0, Some("shape"));
+            continue;
+        }
+        // A white print can have the right contour and a few ink pixels.
+        // Judge the whole component, allowing highlights at the scaled edge.
+        if dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT)) {
+            push_diag(false, 0.0, 0.0, Some("white_print"));
             continue;
         }
         let primary = accept(dx, dy, false);
@@ -1677,7 +1686,8 @@ fn find_dot_on_mask(
         let dy = sy_acc as f64 / f64::from(area) + f64::from(y0);
         // A projected disc must be complete, near the face estimate, and filled
         // like an ellipse. Allow one raster pixel at the antialiased boundary.
-        if x == 0
+        if area == bw * bh
+            || x == 0
             || y == 0
             || x + bw == bounds[2]
             || y + bh == bounds[3]
@@ -1689,7 +1699,6 @@ fn find_dot_on_mask(
         let slope = cfg.f("axis_slope");
         if (ry - rx * slope).abs() > 1. {
             // Resizing can erode both ends of the exact-245 core vertically.
-            // On a white cap the half-coverage contour is 250 (245 ink, 255 face).
             let pad = 4;
             let (left, right, top, bottom) = (x - pad, x + bw + pad, y - pad, y + bh + pad);
             if ry >= rx * slope
@@ -1711,7 +1720,7 @@ fn find_dot_on_mask(
                 continue;
             }
             let diameter = (left..right)
-                .filter(|&xx| pixel(xx, my.round() as i32).into_iter().all(|v| v <= 250))
+                .filter(|&xx| pixel(xx, my.round() as i32).into_iter().all(|v| v <= INK_WHITE_MIDPOINT))
                 .count() as f64;
             let outer_ry = diameter * 0.5 * slope;
             if diameter <= f64::from(bw) || outer_ry >= ry + f64::from(pad) - 0.5 {
@@ -1726,7 +1735,7 @@ fn find_dot_on_mask(
                     let distance = ((f64::from(xx) - mx) * slope).hypot(f64::from(yy) - my);
                     lo >= 245
                         && hi - lo <= 1
-                        && ((hi <= 250) == (distance <= outer_ry)
+                        && ((hi <= INK_WHITE_MIDPOINT) == (distance <= outer_ry)
                             || (distance - outer_ry).abs() <= 0.5)
                 })
             });
@@ -2568,11 +2577,12 @@ fn find_target(
                     .then_with(|| a.along.total_cmp(&b.along))
             })
     };
+    let near_min = min_dist * 0.5;
     let (mut lower, mut ratio) = (min_dist, cross_limit);
     let selected = choose(0, lower, ratio)
         .or_else(|| choose(1, lower, ratio))
         .or_else(|| {
-            lower = min_dist * 0.5;
+            lower = near_min;
             ratio = 0.60;
             choose(2, lower, ratio)
         });
@@ -2763,7 +2773,8 @@ fn find_target(
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
     let top = &block_mask[by * frame.width..][..frame.width];
     let missing_tip = top[apex] == 0;
-    let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+    let dx = (chosen.x - piece.x).abs();
+    let axis_y = piece.y - dx * slope;
     // A short fit can also come from a curved rim. A flat panel spans
     // its width on the first row, allowing the usual small mask gaps.
     let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
@@ -2773,8 +2784,15 @@ fn find_target(
         || ((flat_wall || one_sided) && misses_axis(&chosen))
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
+    // The vertex fit measures rows. Compare the pawn edge in those same units
+    // before rounding a single row can change the apparent horizontal span.
+    let pawn_cut = !needs_marker && selected.model == "diamond"
+        && dx < flank && chosen.y >= f64::from(piece.bbox[1])
+        && chosen.y + (gap as f64) < axis_y
+        && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
+        && dx.hypot(axis_y - piece.y) < min_dist;
+    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
-        let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
@@ -2820,6 +2838,12 @@ fn find_target(
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
+        let projected_only = pawn_cut && !wb.is_white_block;
+        // A break exposes the background, even when the fit itself is in the gap.
+        needs_marker |= projected_only
+            && (chosen.y.round() as usize..=(axis_y.round() as usize).min(by + bh - 1))
+                .any(|y| !visible(apex, y));
+        let lower = if projected_only { near_min } else { lower };
         let reachable = |dx: f64, dy: f64| {
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
@@ -2980,7 +3004,7 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                Some(&valid),
+                if projected_only { None } else { Some(&valid) },
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
@@ -4612,6 +4636,15 @@ mod tests {
             [90, 110, 180],
             [65, 80, 140],
         );
+        // A sticker can match either the bright mask or the exact marker ink.
+        for shade in [240, 245] {
+            let mut sticker = f_small.clone();
+            for row in sticker.bgr.chunks_exact_mut(sticker.width * 3).skip(517).take(7) {
+                row[355 * 3..365 * 3].fill(shade);
+            }
+            assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
+            vision.reset_prior();
+        }
         draw_dot_ellipse(&mut f_small, 361.5, 521.0, 7.0, 4.0, [243, 243, 243]);
         let d_small = vision.detect(&f_small).unwrap();
         let t_small = d_small.target.unwrap();
@@ -5143,26 +5176,27 @@ mod tests {
                 assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
                 assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
                 if kind == VinylRecord {
-                    // Outside the provisional box's marker gate, a white print
-                    // must not count as the game's ink on either kind of disc.
-                    let mut marked = original.clone();
-                    let (x, y) = (cx as f64, cy as f64 + 1.);
-                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
-                    assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
-                    for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(cy).take(3) {
-                        row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                    // Exercise both the provisional search and the fitted disc.
+                    for marker_y in [cy - 6, cy + 1] {
+                        let mut marked = original.clone();
+                        let (x, y) = (cx as f64, marker_y as f64);
+                        draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
+                        assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                        for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(marker_y - 1).take(3) {
+                            row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                        }
+                        let print = vision.detect(&marked).unwrap().target.expect(name);
+                        assert!(print.dot.is_none());
+                        assert_eq!((print.x, print.y), (intact.x, intact.y));
+                        draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
+                        let aim = vision.detect(&marked).unwrap().target.expect(name);
+                        assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
+                        assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
+                        assert_eq!(vision.last_target_bonus_points(), None);
+                        let restored = vision.detect(original).unwrap().target.expect(name);
+                        assert!(restored.dot.is_none());
+                        assert_eq!((restored.x, restored.y), (intact.x, intact.y));
                     }
-                    let print = vision.detect(&marked).unwrap().target.expect(name);
-                    assert!(print.dot.is_none());
-                    assert_eq!((print.x, print.y), (intact.x, intact.y));
-                    draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
-                    let aim = vision.detect(&marked).unwrap().target.expect(name);
-                    assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
-                    assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
-                    assert_eq!(vision.last_target_bonus_points(), None);
-                    let restored = vision.detect(original).unwrap().target.expect(name);
-                    assert!(restored.dot.is_none());
-                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
                 }
                 let left = cx.saturating_sub(148);
                 for (start, end, top, bottom, slope) in [
