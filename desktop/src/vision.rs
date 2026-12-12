@@ -1,5 +1,5 @@
 use crate::regions::{Mask, RegionScratch, Regions};
-use crate::special_blocks::bg_dist;
+use crate::special_blocks::{bg_dist, PaymentRoof};
 use crate::{Config, Frame};
 use serde::Serialize;
 
@@ -2671,13 +2671,17 @@ fn find_target(
     let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
-    let missing_tip = block_mask[by * frame.width + apex] == 0;
+    let top = &block_mask[by * frame.width..][..frame.width];
+    let missing_tip = top[apex] == 0;
     let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
-    // A one-sided fit above the jump axis needs a second visible edge.
+    // A short fit can also come from a curved rim. A flat panel spans
+    // its width on the first row, allowing the usual small mask gaps.
+    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+        && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
-        || (one_sided && (misses_axis(&chosen)
-            || (overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)))
+        || ((flat_wall || one_sided) && misses_axis(&chosen))
+        || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     if needs_marker {
         let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
@@ -2709,16 +2713,11 @@ fn find_target(
                 chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
                 (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
                 diag.top_face_model = "diamond";
-                // The upper edges can survive a cut across the landing point.
-                // Without a marker, require a visible surface across each nearby row.
-                needs_marker = !dot_roi_bounds(frame, center, y, gap as f64).is_some_and(|bounds| {
-                    let [x, y, w, h] = bounds.map(|v| v as usize);
-                    (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
-                });
+                needs_marker = false;
             }
         }
     }
-    let [bx, _, bw, _] = chosen.bbox.map(|v| v as usize);
+    let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
 
     // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
@@ -2731,7 +2730,43 @@ fn find_target(
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
-        if !wb.is_white_block {
+        let reachable = |dx: f64, dy: f64| {
+            let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+            dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+        };
+        if wb.is_white_block {
+            // The pawn can truncate one side. Use the lower tip when visible,
+            // otherwise the opposite corner must agree with the jump axis.
+            let dx = piece.x - chosen.x;
+            let far = if dx > 0. { bx } else { bx + bw - 1 };
+            let reach = (chosen.x - far as f64).abs();
+            let mid = chosen.top_y + reach * slope;
+            let bottom = (mid + reach * slope).round() as usize;
+            if selected.model == "diamond"
+                && dx.abs() < reach && bw > gap
+                && chosen.y + (gap as f64) < mid
+                && (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
+                && bottom + gap < by + bh
+            {
+                let apex = chosen.x.round() as usize;
+                let ink = pixel(apex, by + gap);
+                let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
+                let inside = if far == bx { far + gap } else { far - gap };
+                let tip = on_face(apex, bottom - gap) && !on_face(apex, bottom + gap);
+                let mut y = mid;
+                if tip {
+                    let mut end = bottom - gap;
+                    while end < bottom + gap && on_face(apex, end + 1) {
+                        end += 1;
+                    }
+                    y = (chosen.top_y + end as f64) * 0.5;
+                }
+                if (tip || on_face(inside, mid.round() as usize)) && reachable(chosen.x, y) {
+                    chosen.y = y;
+                    chosen.top_width = 2.0 * (y - chosen.top_y) / slope;
+                }
+            }
+        } else {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -2762,10 +2797,6 @@ fn find_target(
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
             });
-            let reachable = |dx: f64, dy: f64| {
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
-            };
             let valid = |dx: f64, dy: f64, at_axis: bool| {
                 let span = if at_axis {
                     let Some((l, r, span, _)) = observed else { return false };
@@ -3425,7 +3456,19 @@ impl Vision {
                         }
                     }
                     if !recovered {
-                        if let Some(refined) = crate::special_blocks::refine_and_classify_target(
+                        if let Some(roof) = crate::special_blocks::detect_wechat_pay(frame, p, &chosen, &self.cfg) {
+                            match roof {
+                                PaymentRoof::Confirmed(x, y) => {
+                                    diag.special_kind = Some(crate::special_blocks::SpecialKind::WeChatPay);
+                                    if chosen.dot.is_none() {
+                                        (chosen.x, chosen.y) = (x, y);
+                                        diag.top_face_model = "special";
+                                    }
+                                }
+                                PaymentRoof::Ordinary(y) => chosen.y = y,
+                                PaymentRoof::Obscured => d.ambiguous_target = true,
+                            }
+                        } else if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
                             p,
@@ -3457,7 +3500,25 @@ impl Vision {
                             diag.top_face_model = "ellipse";
                         }
                     }
-                    d.target = Some(chosen);
+                    d.target = (!d.ambiguous_target).then_some(chosen);
+                }
+            }
+            // Contours fill holes and refinement can move the aim. Check the
+            // raw surface around the final unmarked point, including bonus tiles.
+            if let Some(b) = d.target.as_ref().filter(|b| b.dot.is_none()) {
+                let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
+                let r = scaled_topface_gap(frame.width) / 3;
+                let pixels = frame.bgr.as_chunks::<3>().0;
+                let mut surface = 0;
+                for y in cy.saturating_sub(r)..(cy + r + 1).min(frame.height) {
+                    let bg = row_bg_bgr_at(frame, row_bg, y);
+                    surface += (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
+                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count();
+                }
+                if 2 * surface <= (2 * r + 1).pow(2) {
+                    d.target = None;
+                    d.ambiguous_target = true;
+                    diag.special_kind = None;
                 }
             }
             self.last_target_diag = Some(diag);
@@ -4236,6 +4297,17 @@ mod tests {
         assert!(diag.white_block.is_some_and(|wb| wb.is_white_block));
         assert!((target.x - 360.0).abs() <= 2.0 && (target.y - 520.0).abs() <= 2.5);
 
+        // An intact perimeter must not hide a missing landing surface.
+        for rx in [18.0, 2.5] {
+            let mut covered = frame.clone();
+            draw_dot_ellipse(&mut covered, 360.0, 520.0, rx, 13.0, [180, 190, 200]);
+            let hidden = vision.detect(&covered).unwrap();
+            assert!(hidden.piece.is_some() && hidden.target.is_none());
+            assert_eq!(vision.last_target_bonus_points(), None);
+            let restored = vision.detect(&frame).unwrap().target.unwrap();
+            assert_eq!((restored.x, restored.y), (target.x, target.y));
+        }
+
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
         //    must NOT falsely classify as white block (median_bg_dist < 12).
         let row_bg = [242u8, 244, 246].repeat(h);
@@ -4957,6 +5029,16 @@ mod tests {
                 }
             }
         }
+
+        // A detached front panel below the jump axis has a solid rim but no roof.
+        let mut panel = make_synthetic_frame(553, 1050, [215; 3]);
+        draw_pawn_for_test(&mut panel, 160, 640);
+        for row in panel.bgr.chunks_exact_mut(panel.width * 3).skip(554).take(74) {
+            row[334 * 3..390 * 3].as_chunks_mut::<3>().0.fill([140, 160, 75]);
+        }
+        vision.reset_prior();
+        let seen = vision.detect(&panel).unwrap();
+        assert!(seen.piece.is_some() && seen.ambiguous_target && seen.target.is_none());
     }
 
     #[test]
