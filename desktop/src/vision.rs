@@ -1,5 +1,5 @@
 use crate::regions::{Mask, RegionScratch, Regions};
-use crate::special_blocks::bg_dist;
+use crate::special_blocks::{bg_dist, PaymentRoof};
 use crate::{Config, Frame};
 use serde::Serialize;
 
@@ -3461,7 +3461,19 @@ impl Vision {
                         }
                     }
                     if !recovered {
-                        if let Some(refined) = crate::special_blocks::refine_and_classify_target(
+                        if let Some(roof) = crate::special_blocks::detect_wechat_pay(frame, p, &chosen, &self.cfg) {
+                            match roof {
+                                PaymentRoof::Confirmed(x, y) => {
+                                    diag.special_kind = Some(crate::special_blocks::SpecialKind::WeChatPay);
+                                    if chosen.dot.is_none() {
+                                        (chosen.x, chosen.y) = (x, y);
+                                        diag.top_face_model = "special";
+                                    }
+                                }
+                                PaymentRoof::Ordinary(y) => chosen.y = y,
+                                PaymentRoof::Obscured => d.ambiguous_target = true,
+                            }
+                        } else if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
                             p,
@@ -3493,7 +3505,7 @@ impl Vision {
                             diag.top_face_model = "ellipse";
                         }
                     }
-                    d.target = Some(chosen);
+                    d.target = (!d.ambiguous_target).then_some(chosen);
                 }
             }
             self.last_target_diag = Some(diag);
