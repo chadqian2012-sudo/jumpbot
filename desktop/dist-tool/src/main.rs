@@ -391,9 +391,14 @@ fn write_payload_manifest(
         let flags = if relative == "config.json"
             || relative.starts_with("templates/") && relative.ends_with(".png")
         {
-            "onlyifdoesntexist uninsneveruninstall"
+            "Flags: onlyifdoesntexist uninsneveruninstall".to_owned()
+        } else if flavor == "offline" {
+            "Flags: ignoreversion".to_owned()
         } else {
-            "ignoreversion"
+            format!(
+                "Check: NeedsProgramFile('{}'); Flags: ignoreversion",
+                sha(&stage.join(&path))?
+            )
         };
         let (parent, components) = if flavor == "offline" {
             match relative.as_str() {
@@ -410,7 +415,7 @@ fn write_payload_manifest(
         } else {
             (parent, "")
         };
-        entries.push_str(&format!("Source: \"{{#PayloadDir}}\\{filename}\"; DestDir: \"{{app}}{parent}\"; Flags: {flags}{components}\r\n"));
+        entries.push_str(&format!("Source: \"{{#PayloadDir}}\\{filename}\"; DestDir: \"{{app}}{parent}\"; {flags}{components}\r\n"));
     }
     if let Some(zip) = zip {
         zip.finish()?.sync_all()?;
@@ -445,7 +450,8 @@ fn write_package(
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
     numeric.resize(4, 0);
-    run(Command::new(iscc)
+    let mut compiler = Command::new(iscc);
+    compiler
         .arg("/Q")
         .arg(format!("/DPayloadDir={}", stage.display()))
         .arg(format!("/DPayloadFiles={}", manifest.display()))
@@ -459,8 +465,15 @@ fn write_package(
                 .collect::<Vec<_>>()
                 .join(".")
         ))
-        .arg(format!("/DAppFlavor={flavor}"))
-        .arg(root.join("tools/installer/jumpbot.iss")))?;
+        .arg(format!("/DAppFlavor={flavor}"));
+    let script = root.join("tools/installer/jumpbot.iss");
+    if flavor != "offline" {
+        run(Command::new(iscc)
+            .args(compiler.get_args())
+            .arg("/DUninstallEntry=1")
+            .arg(&script))?;
+    }
+    run(compiler.arg(script))?;
     Ok(())
 }
 fn package(o: Args) -> Result<()> {

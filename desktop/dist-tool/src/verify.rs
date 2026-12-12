@@ -69,7 +69,7 @@ fn require_unused_ids(hosted: bool, exists: impl Fn(&str) -> Result<bool>) -> Re
     Ok(())
 }
 
-fn install(exe: &Path, target: &Path) -> Result<()> {
+fn install(exe: &Path, target: &Path, mode: &str) -> Result<()> {
     run(Command::new(exe)
         .args([
             "/VERYSILENT",
@@ -79,6 +79,7 @@ fn install(exe: &Path, target: &Path) -> Result<()> {
             "/NOICONS",
             "/MERGETASKS=!desktopicon",
         ])
+        .arg(format!("/UPDATE={mode}"))
         .arg(format!("/DIR={}", target.display())))
 }
 
@@ -97,12 +98,8 @@ fn uninstaller_present(target: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn uninstall(target: &Path, id: &str) -> Result<()> {
-    run(Command::new(target.join("unins000.exe")).args([
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-    ]))?;
+fn uninstall(target: &Path, id: &str, entry: &Path) -> Result<()> {
+    run(Command::new(entry).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]))?;
     // Inno's first phase exits before the second phase deletes the uninstaller.
     // Reinstalling during that interval could reuse a file still awaiting deletion.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -135,7 +132,7 @@ fn template_hashes(dir: &Path) -> Result<BTreeMap<PathBuf, String>> {
 fn check_upgrade(
     root: &Path,
     app: &Path,
-    exe: &Path,
+    (exe, remove): (&Path, &Path),
     temp: &Path,
     flavor: &str,
     id: &str,
@@ -161,11 +158,14 @@ fn check_upgrade(
     if sha(&old)? != digest {
         return Err(format!("v1.3 checksum mismatch: {old_name}").into());
     }
-    install(&old, &target)?;
+    install(&old, &target, "full")?;
     let config = target.join("config.json");
     let legacy_digit = target.join("_internal/templates/digit_0.png");
     if !registered(id)? || !config.is_file() || !legacy_digit.is_file() {
         return Err("v1.3 install did not create the expected registration and user files".into());
+    }
+    if Command::new(remove).arg("/VERYSILENT").status()?.success() || !registered(id)? {
+        return Err("the uninstall entry accepted a different installed version".into());
     }
     let user = b"{\"k\": 2.83, \"gamma\": 0}\n";
     let custom_digit = app.join("templates/digit_1.png");
@@ -176,7 +176,22 @@ fn check_upgrade(
     copy(&custom_digit, &legacy_templates.join("custom/nested.png"))?;
     let mut expected_templates = template_hashes(&app.join("templates"))?;
     expected_templates.extend(template_hashes(&legacy_templates)?);
-    install(exe, &target)?;
+    install(exe, &target, "full")?;
+
+    // Touch an unchanged file, remove another and corrupt a third. An
+    // incremental repair must only replace the last two, even on a downgrade.
+    let intact = target.join("THIRD_PARTY_NOTICES.md");
+    let marker = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&intact)?
+        .set_modified(marker)?;
+    fs::rename(target.join("README.md"), temp.join("old-readme"))?;
+    fs::write(target.join("LICENSE-OpenCV.txt"), b"damaged")?;
+    install(exe, &target, "incremental")?;
+    if fs::metadata(&intact)?.modified()? != marker {
+        return Err("incremental repair rewrote identical content".into());
+    }
     if fs::read(&config)? != user || template_hashes(&templates)? != expected_templates {
         return Err("upgrade replaced v1.3 settings or templates".into());
     }
@@ -188,6 +203,14 @@ fn check_upgrade(
             return Err(format!("upgrade mismatch: {}", p.display()).into());
         }
     }
+    install(exe, &target, "full")?;
+    if fs::metadata(&intact)?.modified()? == marker
+        || fs::read(&config)? != user
+        || template_hashes(&templates)? != expected_templates
+    {
+        return Err("full repair skipped program files or replaced user data".into());
+    }
+    println!("{flavor}: incremental repair, full replacement and settings retention passed");
     run_cli(root, &target)?;
     // Preserve edits made after upgrading as well as the original v1.3 values.
     let edited = b"{\"k\": 2.92, \"gamma\": 0}\n";
@@ -201,18 +224,18 @@ fn check_upgrade(
         sha(&app.join("templates/digit_2.png"))?,
     );
     let saved = target.join("config.jumpbot-preserved.json");
-    uninstall(&target, id)?;
+    uninstall(&target, id, remove)?;
     if fs::read(&saved)? != edited || template_hashes(&templates)? != expected_templates {
         return Err("uninstall lost user settings or templates".into());
     }
-    install(exe, &target)?;
+    install(exe, &target, "full")?;
     if fs::read(&config)? != edited
         || template_hashes(&templates)? != expected_templates
         || saved.exists()
     {
         return Err("reinstall did not restore user settings and templates".into());
     }
-    uninstall(&target, id)
+    uninstall(&target, id, &target.join("unins000.exe"))
 }
 
 pub(super) fn run_checks(
@@ -262,7 +285,11 @@ pub(super) fn run_checks(
     for (flavor, id, digest) in LEGACY {
         let zip_name = format!("jumpbot-win64-v{version}-{flavor}.zip");
         let exe_name = format!("jumpbot-setup-{version}-{flavor}.exe");
-        if !verified.contains(&zip_name) || !verified.contains(&exe_name) {
+        let remove = format!("jumpbot-uninstall-{version}-{flavor}.exe");
+        if ![&zip_name, &exe_name, &remove]
+            .iter()
+            .all(|n| verified.contains(*n))
+        {
             return Err("missing release files".into());
         }
         let temp = tempfile::tempdir()?;
@@ -294,7 +321,7 @@ pub(super) fn run_checks(
             check_upgrade(
                 &root,
                 &app,
-                &packages.join(exe_name),
+                (&packages.join(exe_name), &packages.join(remove)),
                 temp.path(),
                 flavor,
                 id,

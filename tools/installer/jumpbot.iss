@@ -5,10 +5,15 @@
   #define OutputDir "..\..\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.9.0-official"
+  #define AppVersion "2.0.0-official"
 #endif
 #ifndef AppVersionInfo
-  #define AppVersionInfo "1.9.0.0"
+  #define AppVersionInfo "2.0.0.0"
+#endif
+#if AppVersion == "2.0.0-official"
+  #define ReleaseLabel AppVersion + " · 重大更新"
+#else
+  #define ReleaseLabel AppVersion
 #endif
 #ifndef AppFlavor
   #define AppFlavor "full"
@@ -28,17 +33,100 @@
   #define AppIdentity "{{8F3A2C41-7B5E-4D19-9C6A-2E48D1F0B7A3}"
 #endif
 
+#define InstallKey 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdentity + '_is1'
+
 [Setup]
-AppId={#AppIdentity}
 AppName={#AppTitle}
 AppVersion={#AppVersion}
-AppVerName={#AppTitle} {#AppVersion}
 AppPublisher=chadqian2012-sudo
+VersionInfoVersion={#AppVersionInfo}
+PrivilegesRequired=lowest
+OutputDir={#OutputDir}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\..\desktop\ui\JumpBot-Interval.ico
+
+[Languages]
+Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
+
+#ifdef UninstallEntry
+[Setup]
+AppVerName=卸载 {#AppTitle} {#AppVersion}
+VersionInfoDescription={#AppTitle} 卸载入口
+OutputBaseFilename=jumpbot-uninstall-{#AppVersion}-{#AppFlavor}
+CreateAppDir=no
+Uninstallable=no
+DisableWelcomePage=yes
+DisableReadyPage=yes
+DisableFinishedPage=yes
+
+[Messages]
+SetupAppTitle=卸载
+SetupWindowTitle=卸载 %1
+WizardInstalling=正在打开卸载向导
+InstallingLabel=由该版本安装时创建的卸载程序接管，请稍候。
+
+[Code]
+var
+  NativeUninstaller: String;
+
+// Use the registered Inno log for this exact edition and version. Never
+// interpret a registry value as a shell command or a list of parameters.
+function FindUninstaller(Root: Integer; Key: String; var Path: String): Boolean;
+var
+  Version, Dir, Name: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(Root, Key, 'DisplayVersion', Version) or
+     (CompareText(Version, '{#AppVersion}') <> 0) or
+     not RegQueryStringValue(Root, Key, 'Inno Setup: App Path', Dir) or
+     not RegQueryStringValue(Root, Key, 'UninstallString', Path) then Exit;
+  Path := RemoveQuotes(Path);
+  Name := ExtractFileName(Path);
+  Result := (CompareText(AddBackslash(Dir) + Name, Path) = 0) and
+    (CompareText(ExpandFileName(Path), Path) = 0) and
+    (Length(Name) = 12) and
+    (CompareText(Name, Format('unins%.3d.exe', [StrToIntDef(Copy(Name, 6, 3), -1)])) = 0) and
+    FileExists(Path) and FileExists(ChangeFileExt(Path, '.dat'));
+end;
+
+function InitializeSetup: Boolean;
+var
+  Key, Machine: String;
+  UserFound, MachineFound: Boolean;
+begin
+  Key := ExpandConstant('{#InstallKey}');
+  UserFound := FindUninstaller(HKCU64, Key, NativeUninstaller);
+  MachineFound := FindUninstaller(HKLM64, Key, Machine);
+  Result := UserFound <> MachineFound;
+  if Result then begin
+    if MachineFound then NativeUninstaller := Machine;
+  end else if not WizardSilent then
+    MsgBox('无法唯一匹配 {#AppTitle} {#AppVersion} 的安装记录。' + #13#10 +
+      '请在 Windows 的“已安装的应用”中选择要卸载的版本。免安装目录不会被删除。',
+      mbInformation, MB_OK);
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Args: String;
+  ExitCode: Integer;
+begin
+  if Step <> ssInstall then Exit;
+  if WizardSilent then Args := '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
+  if not ShellExec('', NativeUninstaller, Args, ExtractFileDir(NativeUninstaller),
+     SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    RaiseException('卸载未完成。请查看 Windows 的“已安装的应用”。');
+end;
+
+#else
+[Setup]
+AppId={#AppIdentity}
+AppVerName={#AppTitle} {#ReleaseLabel}
 #if AppFlavor != "offline"
 AppPublisherURL=https://github.com/chadqian2012-sudo/jumpbot
 AppSupportURL=https://github.com/chadqian2012-sudo/jumpbot
 #endif
-VersionInfoVersion={#AppVersionInfo}
 VersionInfoDescription={#AppTitle} 安装程序
 DefaultDirName={localappdata}\Programs\{#AppSubdir}
 #if AppFlavor == "offline"
@@ -46,7 +134,6 @@ DefaultGroupName=JumpBot
 #else
 DefaultGroupName={#AppTitle}
 #endif
-PrivilegesRequired=lowest
 #if AppFlavor == "offline"
 DisableProgramGroupPage=no
 DisableDirPage=no
@@ -55,7 +142,6 @@ DisableWelcomePage=no
 DisableProgramGroupPage=yes
 PrivilegesRequiredOverridesAllowed=dialog
 #endif
-OutputDir={#OutputDir}
 OutputBaseFilename=jumpbot-setup-{#AppVersion}-{#AppFlavor}
 Compression=lzma2/max
 SolidCompression=yes
@@ -64,16 +150,10 @@ WizardStyle=modern
 WizardImageFile=wizard-brand.png
 #endif
 WizardSmallImageFile=..\..\desktop\ui\JumpBot-Interval.bmp
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName={#AppTitle}
-SetupIconFile=..\..\desktop\ui\JumpBot-Interval.ico
 UninstallDisplayIcon={app}\jumpbot-desktop.exe
 SetupLogging=yes
 AllowNoIcons=yes
-
-[Languages]
-Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
 
 #if AppFlavor == "offline"
 [LangOptions]
@@ -172,11 +252,82 @@ Filename: "{app}\jumpbot-desktop.exe"; Description: "打开桌面控制台"; Fla
 [UninstallRun]
 Filename: "{app}\run.exe"; Parameters: "--preserve-uninstall-config"; Flags: runhidden; RunOnceId: "PreserveJumpBotConfig"
 
+#if AppFlavor == "offline"
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\debug"
+#endif
 
 [Code]
+#if AppFlavor != "offline"
+var
+  ExistingDir: String;
+  Incremental: Boolean;
+
+function InitializeSetup: Boolean;
+var
+  Key, OldVersion, Action, Mode: String;
+  OldNumber, NewNumber: Int64;
+  Direction, Choice: Integer;
+begin
+  Result := True;
+  Key := ExpandConstant('{#InstallKey}');
+  if not RegQueryStringValue(HKA, Key, 'Inno Setup: App Path', ExistingDir) then Exit;
+  if not RegQueryStringValue(HKA, Key, 'DisplayVersion', OldVersion) then
+    OldVersion := '未知版本';
+  Action := '更换版本';
+  if CompareText(OldVersion, '{#AppVersion}') = 0 then Action := '修复'
+  else if StrToVersion(Copy(OldVersion, 1, Pos('-', OldVersion + '-') - 1), OldNumber)
+      and StrToVersion('{#AppVersionInfo}', NewNumber) then begin
+    Direction := ComparePackedVersion(NewNumber, OldNumber);
+    if Direction > 0 then Action := '升级'
+    else if Direction < 0 then Action := '降级'
+    else if Pos('-official', '{#AppVersion}') > 0 then Action := '升级'
+    else if Pos('-official', OldVersion) > 0 then Action := '降级';
+  end;
+  if WizardSilent then begin
+    Mode := Lowercase(ExpandConstant('{param:UPDATE|}'));
+    if (Mode = '') and (Action <> '降级') then Mode := 'incremental';
+    Result := (Mode = 'full') or (Mode = 'incremental');
+    if not Result then Log('Specify /UPDATE=incremental or /UPDATE=full to confirm a silent downgrade.');
+    Incremental := Mode = 'incremental';
+  end else begin
+    if not FileExists(AddBackslash(ExistingDir) + 'jumpbot.exe') then
+      OldVersion := OldVersion + '（原目录缺少主程序，将补齐）';
+    Choice := TaskDialogMsgBox('是否' + Action + ' {#AppTitle}？',
+      '已登记版本 ' + OldVersion + #13#10 + '目标版本 {#ReleaseLabel}' + #13#10 +
+      ExistingDir + #13#10#13#10 + '两种方式都保留已有设置和模板。其他目录中的免安装副本不变。',
+      mbConfirmation, MB_YESNOCANCEL, ['增量更新（推荐）' + #10 + '只补齐缺失或内容不同的程序文件。',
+       '全量更新' + #10 + '重新写入所有程序文件。', '取消'], 0);
+    Result := (Choice = IDYES) or (Choice = IDNO);
+    Incremental := Choice = IDYES;
+  end;
+  if Result then Log(Action + ' ' + OldVersion + ' -> {#AppVersion}');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir: String;
+begin
+  Dir := AddBackslash(WizardDirValue);
+  if ExistingDir <> '' then begin
+    if CompareText(Dir, AddBackslash(ExistingDir)) <> 0 then
+      Result := '请沿用原安装目录 ' + ExistingDir + '。如需换目录，请先卸载原版。';
+  end else if FileExists(Dir + 'jumpbot.exe') or FileExists(Dir + 'jumpbot-desktop.exe') then
+    Result := '此目录已有其他 JumpBot 副本。请选择空目录，以便保留原有版本。';
+end;
+
+function NeedsProgramFile(Expected: String): Boolean;
+var
+  Path: String;
+begin
+  Result := True;
+  if not Incremental then Exit;
+  Path := ExpandConstant(CurrentFileName);
+  if FileExists(Path) then Result := CompareText(GetSHA256OfFile(Path), Expected) <> 0;
+end;
+#endif
+
 type
   TShortcutAction = (adoptLink, removePreviewLink, removeRegisteredLink);
 const
@@ -298,7 +449,7 @@ var
 begin
   if Step <> ssInstall then Exit;
   OwnedLinks := TStringList.Create;
-  Key := ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdentity}_is1');
+  Key := ExpandConstant('{#InstallKey}');
   if not RegQueryStringValue(HKA, Key, 'Inno Setup: App Path', AppDir) or
     (CompareText(AppDir, ExpandConstant('{app}')) <> 0) then Exit;
   OwnedLinks.Text := GetPreviousData(ShortcutValue, '');
@@ -568,4 +719,5 @@ begin
   else
     Log('OpenCV source: bundled | {#CvDll}');
 end;
+#endif
 #endif
