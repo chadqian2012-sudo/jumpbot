@@ -410,6 +410,12 @@ enum SimShape {
 }
 
 #[derive(Clone, Copy)]
+enum SimReward {
+    AtLanding(i32),
+    OnReread(i32),
+}
+
+#[derive(Clone, Copy)]
 struct SimScenario {
     category: &'static str,
     dir_right: bool,
@@ -417,7 +423,7 @@ struct SimScenario {
     cross_offset: f64,
     has_ripple: bool,
     shape: SimShape,
-    expected_bonus: Option<i32>,
+    expected_bonus: Option<SimReward>,
 }
 
 fn find_repo_file(rel: &str) -> Option<PathBuf> {
@@ -862,6 +868,41 @@ fn sim_true_plant(
     (k_true, b_true, ideal_hold)
 }
 
+fn judge_sim_landing(
+    records: &mut Records,
+    score: &mut i32,
+    mut landed: bool,
+    hit: bool,
+    cap: i32,
+    actual_bonus: Option<SimReward>,
+    detected_bonus: Option<i32>,
+) -> (crate::records::Outcome, i32) {
+    let takeoff = *score;
+    let mut result = if landed { "landed" } else { "dead" };
+    let mut reading = landed.then(|| {
+        let base = if hit {
+            (records.streak + 1).saturating_mul(2).min(cap)
+        } else {
+            1
+        };
+        let (immediate, delayed) = match actual_bonus {
+            Some(SimReward::AtLanding(points)) => (points, 0),
+            Some(SimReward::OnReread(points)) => (0, points),
+            None => (0, 0),
+        };
+        let first = takeoff + base + immediate;
+        *score = first + delayed;
+        first
+    });
+    // The corpus supplies one later HUD frame. Only a requested poll can see it.
+    let frame_interval = Duration::from_millis(150);
+    let (mid, _) = crate::play::run_bonus_dwell(
+        detected_bonus, cap, &mut result, &mut landed, &mut reading, Some(takeoff),
+        frame_interval, frame_interval, |_| crate::play::DwellPoll::Score(Some(*score)),
+    );
+    records.judge_live(result, reading, Some(takeoff), mid, cap, detected_bonus)
+}
+
 pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBenchReport> {
     let req_backend = if backend.is_empty() || backend == "pending" {
         cfg.s("masks_backend")
@@ -1002,6 +1043,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 continue;
             };
             let diag = vision.last_target_diag().cloned();
+            let detected_bonus = vision.last_target_bonus_points();
             let (d_eff, along_true, cross_vec) =
                 effective_jump_distance((p0.x, p0.y), (t0.x, t0.y), slope);
             if along_true <= 20.0 {
@@ -1088,20 +1130,8 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 }
             }
 
-            if landed_ok {
-                let step = if hit_ok {
-                    (records.streak + 1).saturating_mul(2).min(score_cap)
-                } else {
-                    1
-                };
-                score_sim += step;
-            }
-            let (outcome, applied_bonus) = records.judge_with_dwell(
-                if landed_ok { "landed" } else { "dead" },
-                landed_ok.then_some(score_sim),
-                None,
-                score_cap,
-                None,
+            let (outcome, applied_bonus) = judge_sim_landing(
+                &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, None, detected_bonus,
             );
             record_jump(
                 &mut records,
@@ -1266,7 +1296,9 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 cross_offset: 0.0,
                 has_ripple: false,
                 shape,
-                expected_bonus: bonus,
+                expected_bonus: bonus.map(|points| {
+                    if rep == 0 { SimReward::AtLanding(points) } else { SimReward::OnReread(points) }
+                }),
             });
         }
     }
@@ -1528,25 +1560,8 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
         }
 
-        let mut mid_base = None;
-        if landed_ok {
-            let base_pts = if hit_ok {
-                (records.streak + 1).saturating_mul(2).min(score_cap)
-            } else {
-                1
-            };
-            if let Some(b_pts) = sc.expected_bonus {
-                mid_base = Some(score_sim + base_pts);
-                score_sim += base_pts + b_pts;
-            } else {
-                score_sim += base_pts;
-            }
-        }
-        let (outcome, applied_bonus) = records.judge_with_dwell(
-            if landed_ok { "landed" } else { "dead" },
-            landed_ok.then_some(score_sim),
-            mid_base,
-            score_cap,
+        let (outcome, applied_bonus) = judge_sim_landing(
+            &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, sc.expected_bonus,
             detected_bonus,
         );
         record_jump(
@@ -1644,6 +1659,29 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_bonus_requires_an_observed_hud_update() {
+        for (actual, detected, visible, paid, total) in [
+            (Some(SimReward::OnReread(10)), None, 102, 0, 112),
+            (Some(SimReward::OnReread(10)), Some(10), 112, 10, 112),
+            (Some(SimReward::AtLanding(15)), Some(15), 117, 15, 117),
+            (None, Some(10), 102, 0, 102),
+        ] {
+            let mut records = Records::new(PathBuf::new());
+            let mut score = 100;
+            records.resync(Some(score));
+            let (first, bonus) = judge_sim_landing(
+                &mut records, &mut score, true, true, 32, actual, detected,
+            );
+            assert_eq!((first.score, bonus, score), (Some(visible), paid, total));
+            let takeoff = score;
+            let (next, bonus) = judge_sim_landing(
+                &mut records, &mut score, true, false, 32, None, None,
+            );
+            assert_eq!((next.score, next.hit, bonus), (Some(takeoff + 1), Some(false), 0));
+        }
+    }
 
     #[test]
     fn image_benchmarks_discard_only_the_explicit_warmup() {

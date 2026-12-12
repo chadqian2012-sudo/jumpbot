@@ -79,6 +79,8 @@ pub(super) struct MedicineBottle {
     pub min_cap_to_body_width: f64,
     pub max_cap_to_body_width: f64,
     pub min_blue_label_fraction: f64,
+    pub lid_to_body_width: f64,
+    pub lid_to_base_in_body_widths: f64,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +97,7 @@ pub(super) struct WeChatPay {
     pub green_hue: RangeInclusive<i32>,
     pub logo_width_to_height: RangeInclusive<f64>,
     pub min_inner_brightness: i32,
+    pub roof_from_facade_sign: [f64; 2],
     pub min_green_area_at_reference: f64,
     pub min_white_area_at_reference: f64,
 }

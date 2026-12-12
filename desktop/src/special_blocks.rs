@@ -1323,6 +1323,45 @@ fn has_blue_bottle_label(frame: &Frame, bg: &[u8], cx: f64, cy: f64, width: f64)
     blue as f64 >= 25.0 * CATALOG.medicine_bottle.min_blue_label_fraction
 }
 
+pub(super) fn supports_bottle_lid(
+    frame: &Frame, bg: &[u8], (cx, cy): (f64, f64), width: f64,
+) -> bool {
+    if !has_blue_bottle_label(frame, bg, cx, cy, width) {
+        return false;
+    }
+    // Follow the pale neck from the front rim down towards the label.
+    let top = (cy + 0.31 * width).round() as usize;
+    let bottom = (cy + 0.54 * width).round() as usize;
+    bottom < frame.height && (top..=bottom).all(|y| {
+        let backdrop = row_bg_at(frame, bg, y);
+        [-0.18, 0., 0.18].into_iter().filter(|offset| {
+            let x = (cx + offset * width).round() as usize;
+            let p = bgr_at(frame, x, y);
+            let light = *p.iter().min().unwrap();
+            light >= 216 && p.iter().all(|&v| v - light <= 8) && bg_dist(p, backdrop) >= 12
+        }).count() >= 2
+    })
+}
+
+// A clipped bottle can expose its shoulder as an apparent platform. The blue
+// label and rounded white base locate the missing lid but cannot supply an aim.
+pub(super) fn exposed_bottle_body(frame: &Frame, bg: &[u8], bbox: [i32; 4], slope: f64) -> bool {
+    let [x, y, w, h] = bbox.map(f64::from);
+    let cx = x + (w - 1.) * 0.5;
+    let bottom = y + h - 1.;
+    let profile = &CATALOG.medicine_bottle;
+    let width = profile.lid_to_body_width * w;
+    let lid_y = bottom - profile.lid_to_base_in_body_widths * w;
+    y > lid_y + 0.5 * width * slope
+        && has_blue_bottle_label(frame, bg, cx, lid_y, width)
+        && [-0.18, 0., 0.18].into_iter().all(|offset| {
+            let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
+            let p = bgr_at(frame, (cx + w * offset).round() as usize, base_y);
+            let light = *p.iter().min().unwrap();
+            light >= 216 && p.iter().all(|&v| v - light <= 3)
+        })
+}
+
 fn recover_capped_target(
     frame: &Frame,
     bg: &[u8],
@@ -1397,6 +1436,7 @@ fn recover_capped_target(
 // -----------------------------------------------------------------------------
 fn detect_wechat_pay(
     frame: &Frame,
+    piece: &Piece,
     chosen: &Block,
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
@@ -1454,10 +1494,18 @@ fn detect_wechat_pay(
         let hh = gh as f64 * 0.5;
         let dx = (x0 + gx) as f64 + hw - chosen.x;
         let dy = (y0 + gy) as f64 + hh - chosen.y;
-        if !profile.logo_width_to_height.contains(&(gw as f64 / gh as f64))
-            || dx.abs() + hw > 0.5 * chosen.top_width
-            || dy.abs() + hh > 0.5 * chosen.top_width
-        {
+        if !profile.logo_width_to_height.contains(&(gw as f64 / gh as f64)) {
+            continue;
+        }
+        let enclosed = dx.abs() + hw <= 0.5 * chosen.top_width
+            && dy.abs() + hh <= 0.5 * chosen.top_width;
+        let [offset_x, offset_y] = profile.roof_from_facade_sign;
+        let roof_x = (x0 + gx) as f64 + hw + offset_x * gw as f64;
+        let roof_y = (y0 + gy) as f64 + hh + offset_y * gh as f64;
+        // A clipped roof can underestimate its width. A tall facade sign
+        // predicts where to look for a separately visible roof marker.
+        let nearby_roof = gh > gw && (roof_x - chosen.x).hypot(roof_y - chosen.y) <= 0.60 * gw as f64;
+        if !enclosed && !nearby_roof {
             continue;
         }
         // Check for a white inner mark inside the green logo bounding box.
@@ -1483,10 +1531,25 @@ fn detect_wechat_pay(
             }
         }
         if white_in_logo >= min_white && white_in_logo <= (st.area * 2) / 3 {
+            let (x, y) = if enclosed {
+                (chosen.x, chosen.y)
+            } else {
+                let marker = chosen.dot.or_else(|| {
+                    crate::vision::find_dot_near(frame, roof_x, roof_y, 0.45 * gw as f64, cfg)
+                        .ok().flatten()
+                });
+                let Some((x, y, _)) = marker else { continue };
+                if (x - roof_x).hypot(y - roof_y) > 0.25 * gw as f64
+                    || !valid_target_geometry(frame, piece, x, y, cfg)
+                {
+                    continue;
+                }
+                (x, y)
+            };
             return Some(SpecialRefinement {
                 kind: SpecialKind::WeChatPay,
-                x: chosen.x,
-                y: chosen.y,
+                x,
+                y,
                 top_y: chosen.top_y,
                 top_width: chosen.top_width,
                 confidence: 0.93,
@@ -1711,7 +1774,7 @@ pub fn refine_and_classify_target(
     };
 
     // 1. WeChatPay (+5): green logo + white inner mark
-    if let Some(res) = detect_wechat_pay(frame, chosen, cfg) {
+    if let Some(res) = detect_wechat_pay(frame, piece, chosen, cfg) {
         return Some(res);
     }
 
@@ -2123,6 +2186,34 @@ mod tests {
         assert_eq!(det.kind.and_then(SpecialKind::bonus_points), None);
         assert!((det.block.x - tx).abs() <= 3.0);
         assert!((det.block.y - ty).abs() <= 3.0);
+    }
+
+    #[test]
+    fn partial_payment_roofs_require_a_separate_visible_landing_mark() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/payment-roof");
+        let mut vision = crate::vision::Vision::new(&Config::default(), "cpu").unwrap();
+        for (name, x, y) in [("clipped-right.png", 461, 466), ("behind-piece.png", 244, 540)] {
+            let mut frame = Frame::read(&fixtures.join(name)).unwrap();
+            vision.reset_prior();
+            let target = vision.detect(&frame).unwrap().target.unwrap();
+            assert!((target.x - x as f64).hypot(target.y - y as f64) < 2.0, "{name}");
+            assert_eq!(vision.last_target_diag().unwrap().special_kind, Some(SpecialKind::WeChatPay));
+            assert_eq!(vision.last_target_bonus_points(), Some(5));
+
+            let roof = bgr_at(&frame, x, y - 9);
+            for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(y - 8).take(17) {
+                for pixel in row[(x - 12) * 3..(x + 13) * 3].chunks_exact_mut(3) {
+                    if pixel.iter().any(|value| *value > 227) {
+                        pixel.copy_from_slice(&roof);
+                    }
+                }
+            }
+            vision.reset_prior();
+            assert!(vision.detect(&frame).unwrap().target.is_some(), "{name}");
+            assert_eq!(vision.last_target_diag().unwrap().special_kind, None, "{name}");
+            assert_eq!(vision.last_target_bonus_points(), None, "{name}");
+        }
     }
 
     #[test]

@@ -318,6 +318,19 @@ impl Game<'_> {
         };
         Ok(LandingReadout::board(score, previous))
     }
+    fn pause_for_observation(&mut self, g: u64, reason: &str) -> bool {
+        if !self.ctl.pause_if_current(g, reason) {
+            return false;
+        }
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "已暂停：{}。确认游戏画面后按 {} 恢复。",
+            reason.replace(['\r', '\n'], " "),
+            self.c.s("pause_hotkey")
+        );
+        self.report("pausing", json!({}));
+        true
+    }
     fn reread_landing(
         &mut self,
         w: &Window,
@@ -337,12 +350,11 @@ impl Game<'_> {
         &mut self,
         w: &Window,
         g: u64,
-        scores: &Records,
+        previous: Option<i32>,
+        floor: Option<i32>,
         before: &Frame,
         reference_deadline: Option<Instant>,
     ) -> Result<Option<Landing>> {
-        let previous = scores.prev;
-        let floor = scores.score_floor();
         let reference = before.motion_sample(self.c)?;
         let mut departed = false;
         let mut prev_sample = Vec::with_capacity(reference.len());
@@ -466,6 +478,8 @@ impl Game<'_> {
             );
         }
         let t = Instant::now();
+        // Later HUD reads may advance the score without replacing the retained frame.
+        outcome.frame_score = outcome.score;
         if outcome.result == "landed" && previous.is_some() {
             let mut reread = Frame::default();
             for delay in [self.c.f("score_reread_first_ms"), 250., 250.] {
@@ -483,13 +497,9 @@ impl Game<'_> {
                 match self.reread_landing(w, &mut reread, floor) {
                     None => break,
                     Some(LandingReadout::Dead) => {
-                        outcome.result = "dead";
-                        outcome.settled = false;
-                        outcome.score = None;
-                        if let Some(old) = outcome.frame.replace(reread) {
+                        if let Some(old) = outcome.replace_with_dead_frame(reread) {
                             self.recycle_frame(old);
                         }
-                        outcome.detect = None;
                         break;
                     }
                     Some(LandingReadout::Board(Some(n))) => outcome.score = Some(n),
@@ -545,6 +555,7 @@ struct Landing {
     error: Option<String>,
     score: Option<i32>,
     frame: Option<Frame>,
+    frame_score: Option<i32>,
     detect: Option<Detection>,
     score_ms: f64,
 }
@@ -579,20 +590,13 @@ impl Landing {
         }
     }
 
-    fn next_blind_hold(
-        &self,
-        previous: Option<(f64, i64)>,
-        aimed: bool,
-        hold: f64,
-    ) -> Option<(f64, i64)> {
-        if self.result != "landed" || self.detect.as_ref().is_some_and(|d| d.ambiguous_target) {
-            return None;
-        }
-        if aimed {
-            Some((hold, 0))
-        } else {
-            previous.map(|(hold, used)| (hold, used + 1))
-        }
+    fn replace_with_dead_frame(&mut self, frame: Frame) -> Option<Frame> {
+        self.result = "dead";
+        self.settled = false;
+        self.score = None;
+        self.frame_score = None;
+        self.detect = None;
+        self.frame.replace(frame)
     }
 
     fn after_input(observation: Result<Self>) -> Self {
@@ -610,6 +614,7 @@ impl Default for Landing {
             error: None,
             score: None,
             frame: None,
+            frame_score: None,
             detect: None,
             score_ms: 0.,
         }
@@ -619,7 +624,7 @@ impl Default for Landing {
 fn settled_aim_seed(
     vision: &mut Vision,
     landed: &mut Landing,
-) -> Result<Option<crate::vision::Aim>> {
+) -> Result<Option<ConfirmRecord>> {
     if landed.result != "landed" || !landed.settled {
         return Ok(None);
     }
@@ -632,7 +637,11 @@ fn settled_aim_seed(
     if detect.target.is_none() && !detect.ambiguous_target {
         vision.complete_target(after, detect)?;
     }
-    Ok(detect.aim())
+    Ok(detect.aim().map(|aim| ConfirmRecord {
+        aim,
+        score: landed.frame_score,
+        captured_at: Instant::now(),
+    }))
 }
 
 fn occlusion_message(id: u32) -> String {
@@ -854,7 +863,7 @@ enum End {
     WindowGone,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ConfirmRecord {
     aim: Aim,
     score: Option<i32>,
@@ -915,14 +924,14 @@ fn evaluate_confirm_gate(
     ConfirmDecision::Confirmed(ripple)
 }
 
-enum DwellPoll {
+pub(crate) enum DwellPoll {
     Score(Option<i32>),
     Dead(Frame),
     Stop,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bonus_dwell(
+pub(crate) fn run_bonus_dwell(
     expected_bonus: Option<i32>,
     center_cap: i32,
     landed_result: &mut &'static str,
@@ -1101,7 +1110,6 @@ fn build_diag_report(
 fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let cfg = game.c;
     let o = game.o;
-    let ctl_key = cfg.s("pause_hotkey");
     game.round_start = None;
     let dir = o
         .log_dir
@@ -1111,7 +1119,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     game.status = records.fields();
     merge(
         &mut game.status,
-        json!({"pid":std::process::id(),"started":chrono::Local::now().timestamp(),"pause_hotkey":ctl_key,"max_jumps":cfg.0["max_jumps"],"daemon":o.daemon,"config":config_path,"k":cfg.f("k"),"background_kernel":"rust"}),
+        json!({"pid":std::process::id(),"started":chrono::Local::now().timestamp(),"pause_hotkey":cfg.s("pause_hotkey"),"max_jumps":cfg.0["max_jumps"],"daemon":o.daemon,"config":config_path,"k":cfg.f("k"),"background_kernel":"rust"}),
     );
     game.report("starting", json!({}));
     let mut window = game.gate(true, (wait > 0.).then(|| sec(wait)))?;
@@ -1141,8 +1149,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut attempts = 0;
     let mut rejects = 0;
     let mut missing_under_overlay = None;
-    // Only a measured jump that landed can supply a fallback duration.
-    let mut blind: Option<(f64, i64)> = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
     let mut last_error = None;
     let mut acquisition = Instant::now();
@@ -1289,7 +1295,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             .and_then(|_| w.overlap(w.client_rect));
         if let Some(overlay) = overlay {
             // An overlap alone cannot block a readable frame. Retry an unreadable
-            // board without input, including the blind-jump fallback.
+            // board without input.
             if matches!(overlay, Overlay::Other(_))
                 && detection.as_ref().is_some_and(|d| d.piece.is_none())
             {
@@ -1313,7 +1319,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ripple_wait_start = None;
             attempts = 0;
             rejects = 0;
-            blind = None;
             baseline = true;
             game.vision.reset_prior();
             game.report(
@@ -1359,7 +1364,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         pressed_button = None;
         if baseline {
-            blind = None;
             let score = dark_score.or_else(|| game.screen.score(&f, cfg));
             if score_window.replace(session) == Some(session) {
                 records.resync_same_game(score);
@@ -1373,172 +1377,17 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         k = timing.k;
         let k_before = k;
         let pair = d.aim().zip(d.target.as_ref());
-        let mut last_ripple_score = 0.0;
-        let mut jump_meta: Option<(JumpDir, [f64; crate::residual_mlp::IN_DIM])> = None;
-        let mut expected_bonus = None;
-        let mut before_diag = None;
-        let (dist, axis, hold, bias) = if let Some((aim, t)) = pair {
-            let piece = d.piece.as_ref().unwrap();
-            let curr_score = dark_score.or_else(|| game.screen.score(&f, cfg));
-            let prev_frame = game
-                .confirm_frame_scratch
-                .valid()
-                .then_some(&game.confirm_frame_scratch);
-            let now = Instant::now();
-            match evaluate_confirm_gate(
-                previous_confirm,
-                now,
-                aim,
-                curr_score,
-                state == ScreenState::Board,
-                prev_frame,
-                &f,
-                piece,
-                t,
-                game.vision.masks.background_row_bgr(),
-                cfg.f("axis_slope"),
-                ripple_wait_start,
-            ) {
-                ConfirmDecision::NeedMoreTime(rem) => {
-                    game.ctl.sleep(g, rem.max(ms(5.)));
-                    window = Some((w, g));
-                    continue;
-                }
-                ConfirmDecision::NeedSecondFrame => {
-                    previous_confirm = Some(ConfirmRecord {
-                        aim,
-                        score: curr_score,
-                        captured_at: now,
-                    });
-                    copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                    ripple_wait_start = None;
-                    game.ctl
-                        .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                    window = Some((w, g));
-                    continue;
-                }
-                ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable => {
-                    attempts += 1;
-                    if attempts >= cfg.i("detect_retry_limit") {
-                        if game.mode != CaptureMode::Screen
-                            || w.overlap(w.client_rect).is_none()
-                        {
-                            return Err("连续识别到的位置不稳定，已停止".into());
-                        }
-                        attempts = 0;
-                    }
-                    previous_confirm = Some(ConfirmRecord {
-                        aim,
-                        score: curr_score,
-                        captured_at: now,
-                    });
-                    copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                    ripple_wait_start = None;
-                    game.ctl
-                        .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                    window = Some((w, g));
-                    continue;
-                }
-                ConfirmDecision::WaitRipple(_) => {
-                    if ripple_wait_start.is_none() {
-                        ripple_wait_start = Some(now);
-                    }
-                    previous_confirm = Some(ConfirmRecord {
-                        aim,
-                        score: curr_score,
-                        captured_at: now,
-                    });
-                    copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                    game.ctl.sleep(g, ms(65.).max(game.frame_period));
-                    window = Some((w, g));
-                    continue;
-                }
-                ConfirmDecision::Confirmed(ripple_score) => {
-                    last_ripple_score = ripple_score;
-                    ripple_wait_start = None;
-                }
-            }
-            attempts = 0;
-            let (axis, along_dist, cross) =
-                axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
-            if along_dist <= 0.
-                || along_dist < cfg.f("min_jump_dist_ratio") * f.width as f64 * 0.4
-                || along_dist > cfg.f("max_jump_dist_ratio") * f.width as f64
-                || cross / along_dist.abs().max(1.) > cfg.f("axis_max_cross_ratio") + 0.20
-            {
-                rejects += 1;
-                if rejects >= cfg.i("detect_retry_limit") {
-                    if game.mode != CaptureMode::Screen || w.overlap(w.client_rect).is_none() {
-                        return Err(format!(
-                            "沿轴距离或方向持续异常，已停止。本次距离 {along_dist:.1}px"
-                        ));
-                    }
-                    rejects = 0;
-                }
-                previous_confirm = None;
-                ripple_wait_start = None;
-                game.ctl.sleep(g, ms(250.));
-                window = Some((w, g));
-                continue;
-            }
-            rejects = 0;
-            let (d_eff, _along, cross_vec) =
-                effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
-            let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
-            let (timed_dist, phys_hold) =
-                if calibrator.params(dir).promoted && !o.calibrate && !o.bias_sweep {
-                    (d_eff, calibrator.predict(dir, d_eff))
-                } else {
-                    timing.distance_and_hold(t, d_eff, ema)
-                };
-            let phys_hold_clamped = phys_hold.clamp(
-                cfg.f("press_duration_min_ms"),
-                cfg.f("press_duration_max_ms"),
-            );
-            expected_bonus = game.vision.last_target_bonus_points();
-            before_diag = game.vision.last_target_diag().cloned();
-            let scale_x = (f.width as f64 / 553.0).max(1e-6);
-            let scale_y = (f.height as f64 / 1050.0).max(1e-6);
-            let feat_input = ResidualFeatureInput {
-                d_eff,
-                dir_right: dir == JumpDir::Right,
-                top_width: t.top_width,
-                bbox_w: f64::from(t.bbox[2]),
-                bbox_h: f64::from(t.bbox[3]),
-                scale_x,
-                scale_y,
-                cross_vec,
-                white_bg_dist: before_diag
-                    .as_ref()
-                    .and_then(|dg| dg.white_block.as_ref())
-                    .map_or(0.0, |wb| wb.median_bg_dist),
-                is_ellipse: before_diag
-                    .as_ref()
-                    .is_some_and(|dg| dg.top_face_model == "ellipse"),
-                shadow_stripped: before_diag.as_ref().is_some_and(|dg| dg.shadow_stripped),
-            };
-            let features = build_features(&feat_input);
-            let res_ms = if !o.calibrate && !o.bias_sweep {
-                residual_agent.predict_residual_ms(&features, phys_hold_clamped)
-            } else {
-                0.0
-            };
-            let hold = (phys_hold_clamped + res_ms).clamp(
-                cfg.f("press_duration_min_ms"),
-                cfg.f("press_duration_max_ms"),
-            );
-            jump_meta = Some((dir, features));
-            (Some(timed_dist), axis, hold, timing.bias_pct)
-        } else {
+        let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
-            if d.ambiguous_target {
-                blind = None;
-            }
-            game.vision.reset_prior();
+            game.vision.retry_piece();
             attempts += 1;
             if attempts < cfg.i("detect_retry_limit") {
                 game.ctl.sleep(g, ms(300.));
+                window = Some((w, g));
+                continue;
+            }
+            if game.ctl.guard(g, true).is_err() {
                 window = Some((w, g));
                 continue;
             }
@@ -1552,20 +1401,159 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if d.piece.is_none() && cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
             }
-            let Some((hold, _)) = blind.filter(|(_, n)| *n < cfg.i("blind_jump_limit")) else {
-                return Err("识别重试次数已用尽".into());
-            };
-            attempts = 0;
-            (
-                None,
-                (0., 0.),
-                hold.clamp(
-                    cfg.f("press_duration_min_ms"),
-                    cfg.f("press_duration_max_ms"),
-                ),
-                0.,
-            )
+            game.pause_for_observation(g, "无法可靠识别下一块平台");
+            window = Some((w, g));
+            continue;
         };
+        let piece = d.piece.as_ref().unwrap();
+        let curr_score = dark_score.or_else(|| game.screen.score(&f, cfg));
+        let prev_frame = game
+            .confirm_frame_scratch
+            .valid()
+            .then_some(&game.confirm_frame_scratch);
+        let now = Instant::now();
+        let last_ripple_score = match evaluate_confirm_gate(
+            previous_confirm,
+            now,
+            aim,
+            curr_score,
+            state == ScreenState::Board,
+            prev_frame,
+            &f,
+            piece,
+            t,
+            game.vision.masks.background_row_bgr(),
+            cfg.f("axis_slope"),
+            ripple_wait_start,
+        ) {
+            ConfirmDecision::NeedMoreTime(rem) => {
+                game.ctl.sleep(g, rem.max(ms(5.)));
+                window = Some((w, g));
+                continue;
+            }
+            ConfirmDecision::NeedSecondFrame => {
+                previous_confirm = Some(ConfirmRecord {
+                    aim,
+                    score: curr_score,
+                    captured_at: now,
+                });
+                copy_frame_into(&f, &mut game.confirm_frame_scratch);
+                ripple_wait_start = None;
+                game.ctl
+                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
+                window = Some((w, g));
+                continue;
+            }
+            ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable => {
+                attempts += 1;
+                if attempts >= cfg.i("detect_retry_limit") {
+                    if game.mode != CaptureMode::Screen
+                        || w.overlap(w.client_rect).is_none()
+                    {
+                        return Err("连续识别到的位置不稳定，已停止".into());
+                    }
+                    attempts = 0;
+                }
+                previous_confirm = Some(ConfirmRecord {
+                    aim,
+                    score: curr_score,
+                    captured_at: now,
+                });
+                copy_frame_into(&f, &mut game.confirm_frame_scratch);
+                ripple_wait_start = None;
+                game.ctl
+                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
+                window = Some((w, g));
+                continue;
+            }
+            ConfirmDecision::WaitRipple(_) => {
+                if ripple_wait_start.is_none() {
+                    ripple_wait_start = Some(now);
+                }
+                previous_confirm = Some(ConfirmRecord {
+                    aim,
+                    score: curr_score,
+                    captured_at: now,
+                });
+                copy_frame_into(&f, &mut game.confirm_frame_scratch);
+                game.ctl.sleep(g, ms(65.).max(game.frame_period));
+                window = Some((w, g));
+                continue;
+            }
+            ConfirmDecision::Confirmed(ripple_score) => {
+                ripple_wait_start = None;
+                ripple_score
+            }
+        };
+        attempts = 0;
+        let (axis, along_dist, cross) =
+            axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
+        if along_dist <= 0.
+            || along_dist < cfg.f("min_jump_dist_ratio") * f.width as f64 * 0.4
+            || along_dist > cfg.f("max_jump_dist_ratio") * f.width as f64
+            || cross / along_dist.abs().max(1.) > cfg.f("axis_max_cross_ratio") + 0.20
+        {
+            rejects += 1;
+            if rejects >= cfg.i("detect_retry_limit") {
+                if game.mode != CaptureMode::Screen || w.overlap(w.client_rect).is_none() {
+                    return Err(format!(
+                        "沿轴距离或方向持续异常，已停止。本次距离 {along_dist:.1}px"
+                    ));
+                }
+                rejects = 0;
+            }
+            previous_confirm = None;
+            ripple_wait_start = None;
+            game.ctl.sleep(g, ms(250.));
+            window = Some((w, g));
+            continue;
+        }
+        rejects = 0;
+        let (d_eff, _along, cross_vec) =
+            effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
+        let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
+        let (dist, phys_hold) =
+            if calibrator.params(dir).promoted && !o.calibrate && !o.bias_sweep {
+                (d_eff, calibrator.predict(dir, d_eff))
+            } else {
+                timing.distance_and_hold(t, d_eff, ema)
+            };
+        let phys_hold_clamped = phys_hold.clamp(
+            cfg.f("press_duration_min_ms"),
+            cfg.f("press_duration_max_ms"),
+        );
+        let expected_bonus = game.vision.last_target_bonus_points();
+        let before_diag = game.vision.last_target_diag().cloned();
+        let scale_x = (f.width as f64 / 553.0).max(1e-6);
+        let scale_y = (f.height as f64 / 1050.0).max(1e-6);
+        let feat_input = ResidualFeatureInput {
+            d_eff,
+            dir_right: dir == JumpDir::Right,
+            top_width: t.top_width,
+            bbox_w: f64::from(t.bbox[2]),
+            bbox_h: f64::from(t.bbox[3]),
+            scale_x,
+            scale_y,
+            cross_vec,
+            white_bg_dist: before_diag
+                .as_ref()
+                .and_then(|dg| dg.white_block.as_ref())
+                .map_or(0.0, |wb| wb.median_bg_dist),
+            is_ellipse: before_diag
+                .as_ref()
+                .is_some_and(|dg| dg.top_face_model == "ellipse"),
+            shadow_stripped: before_diag.as_ref().is_some_and(|dg| dg.shadow_stripped),
+        };
+        let features = build_features(&feat_input);
+        let res_ms = if !o.calibrate && !o.bias_sweep {
+            residual_agent.predict_residual_ms(&features, phys_hold_clamped)
+        } else {
+            0.0
+        };
+        let hold = (phys_hold_clamped + res_ms).clamp(
+            cfg.f("press_duration_min_ms"),
+            cfg.f("press_duration_max_ms"),
+        );
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
         if remaining_runtime(game.ctl.clock()).is_zero() {
             break End::Finished("达到最长运行时间");
@@ -1603,7 +1591,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }),
         );
         let land_start = Instant::now();
-        let mut observation = game.settle(&w, g, &records, &f, None);
+        let score_floor = records.score_floor();
+        let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
+        let floor = pre_score.or(score_floor);
+        let mut observation = game.settle(&w, g, pre_score, floor, &f, None);
         let mut hidden = None;
         let mut previous_cover = None;
         let mut reference_deadline = None;
@@ -1645,7 +1636,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if let Some(frame) = landing.frame.take() {
                 game.recycle_frame(frame);
             }
-            observation = game.settle(&w, g, &records, &f, reference_deadline);
+            observation = game.settle(&w, g, pre_score, floor, &f, reference_deadline);
         }
         let changed = matches!(observation, Ok(None));
         let mut landed = Landing::after_input(
@@ -1656,20 +1647,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             landed.score = None;
         }
         let landing_ms = (land_start.elapsed().as_secs_f64() * 1000. - landed.score_ms).max(0.);
-        let t = pair.map(|(_, t)| t);
         let closed_loop = if landed.result == "landed" {
-            d.piece
-                .as_ref()
-                .zip(t)
-                .zip(landed.frame.as_ref())
+            landed.frame.as_ref()
                 .zip(landed.detect.as_ref())
-                .and_then(|(((p0, t0), after), d1)| {
+                .and_then(|(after, d1)| {
                     let p1 = d1.piece.as_ref()?;
                     Some(measure_closed_loop(
                         &f,
                         after,
-                        p0,
-                        t0,
+                        piece,
+                        t,
                         p1,
                         d1,
                         game.vision.masks.background_row_bgr(),
@@ -1679,12 +1666,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             None
         };
-        let score_floor = records.score_floor();
-        let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
         let center_cap = cfg.i("score_bonus_cap") as i32;
-        let dwell_started = expected_bonus
-            .filter(|_| landed.result == "landed")
-            .map(|points| (points, Instant::now()));
+        let mut dwell_started = None;
         let mut dwell_reread = Frame::default();
         let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
             expected_bonus,
@@ -1699,11 +1682,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 if game.ctl.guard(g, true).is_err() {
                     return DwellPoll::Stop;
                 }
+                dwell_started.get_or_insert_with(Instant::now);
                 game.ctl.sleep(g, step);
                 if game.ctl.guard(g, true).is_err() {
                     return DwellPoll::Stop;
                 }
-                match game.reread_landing(&w, &mut dwell_reread, pre_score.or(score_floor)) {
+                match game.reread_landing(&w, &mut dwell_reread, floor) {
                     Some(LandingReadout::Dead) => {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }
@@ -1713,12 +1697,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
             },
         );
-        let bonus_wait = dwell_started.map(|(points, start)| (points, start.elapsed().as_millis()));
+        let bonus_wait = dwell_started.map(|start| start.elapsed());
+        if let Some(waited) = bonus_wait {
+            landed.score_ms += waited.as_secs_f64() * 1000.;
+        }
         let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
-            if let Some(old) = landed.frame.replace(dead_frame) {
+            if let Some(old) = landed.replace_with_dead_frame(dead_frame) {
                 game.recycle_frame(old);
             }
-            landed.detect = None;
             None
         } else {
             closed_loop
@@ -1728,8 +1714,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 .frame
                 .as_ref()
                 .zip(landed.detect.as_ref())
-                .zip(t)
-                .and_then(|((after, d), t)| landing::error(&f, after, d, t, cfg, axis))
+                .and_then(|(after, d)| landing::error(&f, after, d, t, cfg, axis))
         } else {
             None
         };
@@ -1759,7 +1744,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             None
         };
         if !o.calibrate && !o.bias_sweep {
-            if let (Some(cl), Some((dir, features))) = (&closed_loop, jump_meta) {
+            if let Some(cl) = &closed_loop {
                 residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, features);
             }
         }
@@ -1769,11 +1754,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 &annotated(&f, &d),
             )
         }
-        let previous_blind = blind.take();
         if landed.result == "landed" {
             alive += 1;
             death_streak = 0;
-            if let (Some((e, width, _)), Some(dist)) = (err, dist) {
+            if let Some((e, width, _)) = err {
                 if o.calibrate {
                     calibration.push((hold, dist + e, dist, k))
                 }
@@ -1851,11 +1835,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         last_error = err.map(|e| e.0);
         let time = game.ctl.status(game.round_start, "playing");
-        let detail = landed
-            .error
-            .as_deref()
-            .unwrap_or(if dist.is_none() { "盲跳" } else { "" });
-        let bonus_detail = bonus_wait.map(|(points, waited)| {
+        let detail = landed.error.as_deref().unwrap_or("");
+        let bonus_detail = expected_bonus.zip(bonus_wait).map(|(points, waited)| {
+            let waited = waited.as_millis();
             let space = if detail.is_empty() { "" } else { " " };
             format!("{detail}{space}特殊方块预期+{points} 等待{waited}ms")
         });
@@ -1863,11 +1845,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             outcome,
             k_before,
             k,
-            dist,
+            Some(dist),
             hold,
             err,
-            t.is_some_and(|t| t.dot.is_some()),
-            bias,
+            t.dot.is_some(),
+            timing.bias_pct,
             game.vision.backend(),
             time["pause_total_s"].as_f64().unwrap(),
             time["active_elapsed_s"].as_f64().unwrap(),
@@ -1878,7 +1860,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 acquisition.elapsed().as_secs_f64() * 1000.,
             ],
             cfg.f("center_hit_tolerance_px"),
-            t,
+            Some(t),
             dot_error,
             bonus_detail.as_deref().unwrap_or(detail),
             Some(actual_hold_ms),
@@ -1923,20 +1905,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 return Err(reason);
             }
         }
-        let effective_stalled = if expected_bonus.is_some() {
-            0
-        } else {
-            records.stalled
-        };
-        if let Some(reason) = landed.pause_reason(effective_stalled) {
-            if (!changed || w.same_instance_exists()) && game.ctl.pause_if_current(g, reason) {
-                let _ = writeln!(
-                    std::io::stdout().lock(),
-                    "已暂停：{}。确认游戏画面后按 {} 恢复。",
-                    reason.replace(['\r', '\n'], " "),
-                    ctl_key
-                );
-                game.report("pausing", json!({}));
+        if let Some(reason) = landed.pause_reason(records.stalled) {
+            if (!changed || w.same_instance_exists()) && game.pause_for_observation(g, reason) {
                 window = Some((w, g));
                 continue;
             }
@@ -1970,16 +1940,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             && game.ctl.guard(g, true).is_ok()
         {
             game.vision.set_streak(records.streak);
-            if let Some(seed_aim) = settled_aim_seed(game.vision, &mut landed)? {
-                previous_confirm = Some(ConfirmRecord {
-                    aim: seed_aim,
-                    score: landed.score,
-                    captured_at: Instant::now(),
-                });
+            if let Some(seed) = settled_aim_seed(game.vision, &mut landed)? {
+                previous_confirm = Some(seed);
                 seeded_confirm = true;
             }
-            // A piece-only landing can become ambiguous during target completion above.
-            blind = landed.next_blind_hold(previous_blind, dist.is_some(), hold);
         }
         if let Some(used) = landed.frame.take() {
             if seeded_confirm {
@@ -2137,7 +2101,7 @@ mod tests {
             (&landed, Some("连续三跳分数没有变化")),
             (&failed, Some("capture failed")),
         ] {
-            let o = r.judge(landing.result, landing.score, 32);
+            let (o, _) = r.judge_live(landing.result, landing.score, Some(10), None, 32, Some(10));
             r.emit(
                 o,
                 2.6,
@@ -2306,9 +2270,13 @@ mod tests {
             settled: true,
             frame: Some(frame.clone()),
             detect: Some(piece_only),
+            frame_score: Some(102),
+            score: Some(112),
             ..Landing::default()
         };
         let seed = settled_aim_seed(&mut vision, &mut landed).unwrap();
+        assert_eq!(seed.map(|s| s.score), Some(Some(102)));
+        let seed = seed.map(|s| s.aim);
         assert_eq!(seed, Some(expected_aim));
         assert!(expected_aim.confirmed(seed, &cfg));
         let shifted = crate::vision::Aim {
@@ -2326,7 +2294,7 @@ mod tests {
             ..Landing::default()
         };
         assert_eq!(
-            settled_aim_seed(&mut vision, &mut already_done).unwrap(),
+            settled_aim_seed(&mut vision, &mut already_done).unwrap().map(|s| s.aim),
             Some(expected_aim)
         );
 
@@ -2353,7 +2321,7 @@ mod tests {
             assert_eq!(settled_aim_seed(&mut vision, &mut bad).unwrap(), None);
         }
 
-        // 5. An ambiguous landing must neither seed the aim nor carry a hold into missing frames.
+        // 5. An ambiguous landing cannot seed the next aim.
         let mut shadow_det = full.clone();
         shadow_det.target = None;
         shadow_det.ambiguous_target = true;
@@ -2369,12 +2337,6 @@ mod tests {
             None
         );
         assert!(shadow_landed.detect.as_ref().unwrap().ambiguous_target);
-        let previous = Some((450., 1));
-        assert_eq!(shadow_landed.next_blind_hold(previous, true, 600.), None);
-        assert_eq!(shadow_landed.next_blind_hold(previous, false, 450.), None);
-        assert_eq!(landed.next_blind_hold(previous, true, 600.), Some((600., 0)));
-        assert_eq!(landed.next_blind_hold(previous, false, 450.), Some((450., 2)));
-
         // A Board landing first sees only the piece. The covered bottle marker
         // makes target completion discover the ambiguity for the first time.
         let mut covered = Frame::read(
@@ -2391,7 +2353,12 @@ mod tests {
         assert!(!landed.detect.as_ref().unwrap().ambiguous_target);
         assert_eq!(settled_aim_seed(&mut vision, &mut landed).unwrap(), None);
         assert!(landed.detect.as_ref().unwrap().ambiguous_target);
-        assert_eq!(landed.next_blind_hold(previous, true, 600.), None);
+
+        // A death reread replaces the retained image and discards its score and aim.
+        landed.replace_with_dead_frame(frame.clone());
+        assert_eq!((landed.frame_score, landed.score), (None, None));
+        assert!(landed.detect.is_none());
+        assert_eq!(settled_aim_seed(&mut vision, &mut landed).unwrap(), None);
 
         // 6. Missing piece must not seed previous_aim.
         let mut no_piece = full;

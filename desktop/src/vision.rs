@@ -852,14 +852,13 @@ fn face_center_on_mask(
         .map(|r| (r.x, r.y, r.top_width))
 }
 
-#[allow(dead_code)]
 fn face_center_with_spans(
     parts: &crate::regions::BlockRegionsRef<'_>,
     id: usize,
     stats: [i32; 5],
     slope: f64,
     mask: &mut Vec<u8>,
-) -> Option<(f64, f64, f64)> {
+) -> Option<FaceCenterResult> {
     let [_, by, bw, bh, _] = stats.map(|v| v as usize);
     let w = parts.width;
     let needed = w * bh;
@@ -884,7 +883,7 @@ fn face_center_with_spans(
         by,
         mask: &mut mask[..needed],
     };
-    face_center_on_mask(guard.mask, w, by, bw, bh, slope)
+    face_center_on_mask_ext(guard.mask, w, by, bw, bh, slope, None)
 }
 
 pub(crate) fn face_center(
@@ -1079,6 +1078,7 @@ pub(crate) fn classify_white_block(
 }
 
 enum ShadowStripOutcome {
+    ShadowOnly,
     Unchanged,
     Stripped {
         bx: usize,
@@ -1208,6 +1208,16 @@ fn strip_ground_shadow(
         }
     }
 
+    if split_x == bx + bw && core_shadow_cols + 2 >= bw {
+        // A detached left cast shadow ends on a descending diagonal; a flat
+        // rectangular patch of the same shade alone cannot establish that.
+        let lower_edge = |x: usize| (0..bh).rfind(|&r| mask[r * w + x] != 0);
+        if let (Some(left), Some(right)) = (lower_edge(bx + bw / 4), lower_edge(bx + 3 * bw / 4)) {
+            if right.saturating_sub(left) > bw / 6 {
+                return ShadowStripOutcome::ShadowOnly;
+            }
+        }
+    }
     if split_x <= bx || split_x >= bx + bw || core_shadow_cols == 0 {
         return ShadowStripOutcome::Unchanged;
     }
@@ -1413,7 +1423,7 @@ fn visit_dot_ring(
     }
 }
 
-fn filled_dot_ellipse(
+fn filled_ellipse(
     labels: &[i32], w: usize, id: i32, [x, y, bw, bh]: [i32; 4], cx: f64, cy: f64,
 ) -> bool {
     let (rx, ry) = (f64::from(bw) * 0.5, f64::from(bh) * 0.5);
@@ -1574,7 +1584,7 @@ fn eval_bright_dot_candidates(
         }
 
         let projected_only = !regular || dv < bright_delta;
-        if projected_only && !filled_dot_ellipse(
+        if projected_only && !filled_ellipse(
             labels, w, id as i32, [x, y, bw, bh], sx as f64 / area_f, sy as f64 / area_f,
         ) {
             push_diag(false, dv, min_dc, Some("shape"));
@@ -1724,7 +1734,7 @@ fn find_dot_on_mask(
                 continue;
             }
         }
-        if filled_dot_ellipse(
+        if filled_ellipse(
             labels, w, id as i32, [x, y, bw, bh], sx_acc as f64 / f64::from(area), sy_acc as f64 / f64::from(area),
         ) {
             if nearest.is_some() {
@@ -2089,12 +2099,61 @@ struct TargetCandidate {
     bottle_shadow: bool,
 }
 
+// A shadow can locate the bottle but supplies no pixels on its landing surface.
+fn visible_bottle_lid(
+    frame: &Frame, bg: &[u8], b: &Block, slope: f64, dot: Option<(f64, f64, i32)>,
+    scratch: &mut TargetScratch<'_>,
+) -> Option<(f64, f64)> {
+    let expected_y = b.top_y + 0.5 * b.top_width * slope;
+    let [left, top, w, h] = dot_roi_bounds(frame, b.x, expected_y, 0.8 * b.top_width)?;
+    let ink = dot.map(|(x, y, area)| {
+        let radius = (f64::from(area) / (std::f64::consts::PI * slope)).sqrt() + 3.;
+        (x, y, radius)
+    });
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let mask = &mut *scratch.dot_mask;
+    mask.clear();
+    for y in top..top + h {
+        for x in left..left + w {
+            let p = pixels[y as usize * frame.width + x as usize];
+            // The game's neutral grey centre disc can interrupt a white face.
+            let light = *p.iter().min().unwrap();
+            let painted = light >= 245 && p.iter().all(|&v| v - light <= 2)
+                && ink.is_some_and(|(dx, dy, radius)| {
+                    (f64::from(x) - dx).hypot((f64::from(y) - dy) / slope) <= radius
+                });
+            mask.push(u8::from(light >= 253 || painted));
+        }
+    }
+    let regions = Mask::from_pixels(mask, w as usize, h as usize).regions_with(scratch.region);
+    for (id, &[x, y, bw, bh, _]) in regions.stats.iter().enumerate().skip(1) {
+        let width = f64::from(bw);
+        let cx = f64::from(x) + (width - 1.) * 0.5;
+        let cy = f64::from(y) + f64::from(bh - 1) * 0.5;
+        let center = (f64::from(left) + cx, f64::from(top) + cy);
+        if x > 0 && y > 0 && x + bw < w && y + bh < h
+            && (width - b.top_width).abs() <= 0.16 * width + 1.
+            && (f64::from(bh) - slope * width).abs() <= 2.
+            && points_close(center, (b.x, expected_y), 0.10 * width)
+            && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], cx, cy)
+            && crate::special_blocks::supports_bottle_lid(frame, bg, center, width)
+        {
+            return Some(center);
+        }
+    }
+    None
+}
+
 enum TargetSelection {
+    UnmarkedBottle(Block),
     Found {
         block: Block,
         strict: bool,
     },
-    Missing { detached: Option<[Option<[i32; 4]>; 2]> },
+    Missing {
+        detached: Option<[Option<[i32; 4]>; 2]>,
+        pedestal: Option<Block>,
+    },
     Ambiguous,
 }
 
@@ -2192,6 +2251,7 @@ fn find_target(
                 piece_mask,
                 piece.bbox,
             ) {
+                ShadowStripOutcome::ShadowOnly => continue,
                 ShadowStripOutcome::Unchanged => {}
                 ShadowStripOutcome::Stripped {
                     bx: nbx,
@@ -2341,7 +2401,55 @@ fn find_target(
         let detached = origin.map(|bbox| crate::special_blocks::detached_regions(
             frame, row_bg, piece, bbox, &parts.stats[1..], cfg,
         ));
-        return Ok(TargetSelection::Missing { detached });
+        // The connected outline of a narrow column can have too little filled area
+        // even when its full elliptical face and the stem below it are visible.
+        if detached.is_some() {
+            return Ok(TargetSelection::Missing { detached, pedestal: None });
+        }
+        let reachable = |x, y| {
+            let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
+            y < max_y && (min_dist..=max_dist).contains(&along) && cross <= cross_limit * along
+        };
+        let mut faces = parts.stats.iter().enumerate().skip(1).filter_map(|(id, &stats)| {
+            let [bx, by, bw, bh, area] = stats;
+            let width = f64::from(bw);
+            let axis_y = piece.y - (f64::from(bx) + width * 0.5 - piece.x).abs() * slope;
+            if f64::from(area) >= 0.4 * min_area || bh <= bw
+                || width < (0.05 * w).max(cfg.f("center_dot_min_block_width") * scale_x)
+                || f64::from(bh) < 0.05 * h || width * f64::from(bh) < 0.4 * min_area
+                || !(f64::from(by)..=f64::from(by) + width * slope).contains(&axis_y)
+            {
+                return None;
+            }
+            let face = face_center_with_spans(&parts, id, stats, slope, scratch.face_mask)?;
+            (face.model == "ellipse" && face.top_width >= low_gate * width
+                && face.top_width <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                && reachable(face.x, face.y)).then_some(Block {
+                x: face.x, y: face.y, top_width: face.top_width, top_y: f64::from(by),
+                bbox: [bx, by, bw, bh], area, dot: None,
+            })
+        });
+        let mut pedestal = None;
+        if let Some(mut face) = faces.next().filter(|_| faces.next().is_none()) {
+            let radius = (0.5 * face.top_width).min(cfg.f("center_dot_max_offset_px") * scale_x);
+            if radius > 0.0 && !classify_white_block(frame, &face, row_bg, cfg).is_white_block {
+                // A glare or an off-center decoration must not promote a sparse column.
+                // Confirm the ink disc and its local contrast at the fitted face center.
+                if let Some((bx, by, _)) = find_dot_near(frame, face.x, face.y, radius, cfg)? {
+                    let query = DotQuery { cx: face.x, cy: face.y, radius, painted: true };
+                    if let Some(dot) = find_dot_if(
+                        frame, query, cfg, scratch.region, scratch.dot_mask,
+                        |x, y| (x - bx).hypot(y - by) <= 2.0 * scale_x
+                            && (x - face.x).hypot(y - face.y) <= 3.0 * scale_x
+                            && reachable(x, y),
+                    )? {
+                        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+                        pedestal = Some(face);
+                    }
+                }
+            }
+        }
+        return Ok(TargetSelection::Missing { detached, pedestal });
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
@@ -2351,27 +2459,6 @@ fn find_target(
     let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
     let mut aim_bottle_cap = |b: &Block, strict: bool| -> Result<TargetSelection, String> {
         let radius = (b.top_width * 0.5).min(cfg.f("center_dot_max_offset_px"));
-        let cap_y = b.top_y + 0.5 * b.top_width * slope;
-        let white = [-0.3, 0.3].into_iter().all(|side| {
-            let rx = (b.x + side * b.top_width).round();
-            let ry = cap_y.round();
-            if rx < 0.0 || ry < 0.0 {
-                return false;
-            }
-            let x = rx as usize;
-            let y = ry as usize;
-            if x >= frame.width || y >= frame.height {
-                return false;
-            }
-            let rgb: [u8; 3] = pixel(x, y);
-            let value = f64::from(*rgb.iter().max().unwrap());
-            let spread = value - f64::from(*rgb.iter().min().unwrap());
-            value >= cfg.f("block_white_val_min")
-                && 255.0 * spread <= cfg.f("block_white_sat_max") * value
-        });
-        if !white {
-            return Ok(TargetSelection::Ambiguous);
-        }
         let on_face = |x, y| {
             let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
             (b.top_y..=b.top_y + b.top_width * slope).contains(&y)
@@ -2379,42 +2466,39 @@ fn find_target(
                 && (lower..=max_dist).contains(&along)
                 && cross <= ratio * along
         };
-        let aim = if radius <= 0.0 {
-            on_face(b.x, cap_y).then_some((b.x, cap_y, None))
-        } else {
-            find_dot_if(
-                frame,
-                DotQuery {
-                    cx: b.x,
-                    cy: b.y,
-                    radius,
-                    painted: true,
-                },
-                cfg,
-                scratch.region,
-                scratch.dot_mask,
-                on_face,
-            )?
-            .map(|dot| (dot.0, dot.1, Some(dot)))
+        let face_dot = find_dot_if(
+            frame,
+            DotQuery {
+                cx: b.x,
+                cy: b.y,
+                radius: if radius > 0. { radius } else { b.top_width * 0.5 },
+                painted: true,
+            },
+            cfg, scratch.region, scratch.dot_mask, on_face,
+        )?;
+        let Some((cx, cy)) = visible_bottle_lid(frame, row_bg, b, slope, face_dot, scratch)
+            .filter(|&(x, y)| on_face(x, y))
+        else {
+            return Ok(TargetSelection::Ambiguous);
         };
-        if let Some((x, y, dot)) = aim {
-            return Ok(TargetSelection::Found {
-                block: Block {
-                    x,
-                    y,
-                    dot,
-                    ..b.clone()
-                },
-                strict,
-            });
+        let dot = face_dot.filter(|_| radius > 0.);
+        let (x, y) = dot.map_or((cx, cy), |(x, y, _)| (x, y));
+        let block = Block { x, y, dot, ..b.clone() };
+        if face_dot.is_some() {
+            diag.special_kind = Some(crate::special_blocks::SpecialKind::MedicineBottle);
+            Ok(TargetSelection::Found { block, strict })
+        } else {
+            Ok(TargetSelection::UnmarkedBottle(block))
         }
-        Ok(TargetSelection::Ambiguous)
     };
     if selected.bottle_shadow {
         return aim_bottle_cap(&chosen, false);
     }
 
     let width = chosen.bbox[2] as f64;
+    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope) {
+        return Ok(TargetSelection::Ambiguous);
+    }
     // Detached left cast shadow of a bottle.
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     if !selected.strict && bx >= 3 && by >= 3 {
@@ -2847,6 +2931,7 @@ pub struct Vision {
     pub masks: crate::masks::Masks,
     templates: Vec<crate::template::PieceTemplate>,
     prior: Option<Piece>,
+    unmarked_bottle: Option<Aim>,
     streak: i32,
     last_target_diag: Option<TargetDiagnostics>,
     region_scratch: RegionScratch,
@@ -2878,6 +2963,7 @@ impl Vision {
             masks,
             templates: piece_templates()?,
             prior: None,
+            unmarked_bottle: None,
             streak: 0,
             last_target_diag: None,
             region_scratch: RegionScratch::default(),
@@ -2917,6 +3003,11 @@ impl Vision {
     }
 
     pub fn reset_prior(&mut self) {
+        self.unmarked_bottle = None;
+        self.retry_piece();
+    }
+
+    pub(crate) fn retry_piece(&mut self) {
         self.prior = None;
     }
 
@@ -3023,6 +3114,7 @@ impl Vision {
         d: &mut Detection,
     ) -> Result<(), String> {
         self.last_target_diag = None;
+        let prior_lid = self.unmarked_bottle.take();
         if let Some(p) = &d.piece {
             let row_bg = if self.masks.background_row_bgr().len() == frame.height * 3 {
                 self.masks.background_row_bgr()
@@ -3065,11 +3157,49 @@ impl Vision {
                 (max_y - top_y).max(8),
             ];
             match selection {
+                _ if prior_lid.is_some_and(|old| {
+                    let same_board = points_close(old.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
+                    let lid = match &selection {
+                        TargetSelection::UnmarkedBottle(block) => Some(block),
+                        TargetSelection::Found { block, .. }
+                            if diag.special_kind == Some(crate::special_blocks::SpecialKind::MedicineBottle) => Some(block),
+                        _ => None,
+                    };
+                    same_board && !lid.is_some_and(|b| {
+                        points_close(old.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
+                    })
+                }) => {
+                    // On the same board another object cannot replace the obscured cap.
+                    self.unmarked_bottle = prior_lid;
+                    d.ambiguous_target = true;
+                    d.target = None;
+                }
+                TargetSelection::UnmarkedBottle(block) => {
+                    let aim = Aim { piece: (p.x, p.y), target: (block.x, block.y) };
+                    // A single erased marker can be pixel-identical to an unmarked lid.
+                    // Require the pawn and intact bottle to move together between captures.
+                    let corroborated = prior_lid.is_some_and(|old| {
+                        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
+                        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
+                        aim.confirmed(Some(old), &self.cfg)
+                            && aim.vector_stable(old, 1.)
+                            && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
+                            && !points_close(aim.piece, old.piece, 0.5)
+                            && !points_close(aim.target, old.target, 0.5)
+                    });
+                    self.unmarked_bottle = if corroborated { prior_lid } else { Some(aim) };
+                    d.ambiguous_target = !corroborated;
+                    d.target = corroborated.then_some(block);
+                    if corroborated {
+                        diag.special_kind = Some(crate::special_blocks::SpecialKind::MedicineBottle);
+                        diag.top_face_model = "ellipse";
+                    }
+                }
                 TargetSelection::Ambiguous => {
                     d.ambiguous_target = true;
                     d.target = None;
                 }
-                TargetSelection::Missing { detached } => {
+                TargetSelection::Missing { detached, pedestal } => {
                     let regions = detached.unwrap_or([Some(search_roi), None]);
                     let special = regions.into_iter().flatten().filter_map(|roi| {
                         let hit = crate::special_blocks::recover_special_target(
@@ -3085,7 +3215,10 @@ impl Vision {
                         diag.contour_pts = spec.contour;
                         d.target = Some(spec.block);
                     } else {
-                        d.target = None;
+                        d.target = pedestal;
+                        if d.target.is_some() {
+                            diag.top_face_model = "ellipse";
+                        }
                     }
                     d.ambiguous_target = detached.is_some() && d.target.is_none();
                 }
@@ -3636,6 +3769,58 @@ mod tests {
     }
 
     #[test]
+    fn unmarked_bottle_needs_two_views_of_the_whole_lid_and_body() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/bottle-shadow");
+        let arriving = Frame::read(&dir.join("unmarked-arriving.png")).unwrap();
+        let settled = Frame::read(&dir.join("unmarked-settled.png")).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        for _ in 0..2 {
+            let d = vision.detect(&arriving).unwrap();
+            assert!(d.ambiguous_target && d.target.is_none());
+        }
+        for _ in 0..2 {
+            let d = vision.detect(&settled).unwrap();
+            let lid = d.target.expect("unmarked lid observed as the camera settles");
+            assert!(lid.dot.is_none() && (lid.x - 154.76).hypot(lid.y - 490.43) < 1.);
+        }
+        for (name, [x0, y0, x1, y1]) in [
+            ("entire top", [127, 475, 183, 506]),
+            ("cut rim", [162, 476, 189, 514]),
+            ("gap between lid and labelled body", [128, 509, 181, 516]),
+            ("only the labelled body survives", [122, 475, 189, 536]),
+        ] {
+            let mut covered = settled.clone();
+            for y in y0..y1 {
+                let row = &mut covered.bgr.as_chunks_mut::<3>().0[y * settled.width..][..settled.width];
+                let background = row[43];
+                row[x0..x1].fill(background);
+            }
+            vision.reset_prior();
+            vision.detect(&arriving).unwrap();
+            for _ in 0..2 {
+                let d = vision.detect(&covered).unwrap();
+                assert!(d.piece.is_some() && d.target.is_none(), "{name}: {:?}", d.target);
+            }
+        }
+        let mut other = settled.clone();
+        for y in 470..600 {
+            let row = &mut other.bgr.as_chunks_mut::<3>().0[y * settled.width..][..settled.width];
+            let background = row[43];
+            row[60..200].fill(background);
+        }
+        draw_diamond_for_test(&mut other, 272., 555., 45., 0.5774, [64, 133, 211], [45, 95, 160]);
+        vision.reset_prior();
+        assert!(vision.detect(&other).unwrap().target.is_some());
+        vision.reset_prior();
+        vision.detect(&arriving).unwrap();
+        for _ in 0..2 {
+            assert!(vision.detect(&other).unwrap().target.is_none());
+        }
+        vision.reset_prior();
+        assert!(vision.detect(&settled).unwrap().target.is_none());
+    }
+
+    #[test]
     fn bottle_shadow_requires_a_supported_top() {
         let images = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures/bottle-shadow");
@@ -3734,7 +3919,8 @@ mod tests {
         let mut scratch = Vec::new();
         for (i, (x, y, half_height)) in diamonds.into_iter().enumerate() {
             let id = i + 1;
-            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch);
+            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch)
+                .map(|face| (face.x, face.y, face.top_width));
             let reference = face_center(&regions, id, regions.stats[id], 0.5774);
             let width = 2. * half_height * (1. / 0.5774);
             assert_eq!(actual, Some((x, y, width)), "component {id}");
@@ -4490,6 +4676,43 @@ mod tests {
         assert_eq!((target.x, target.y, target.dot), (yellow.x, yellow.y, yellow.dot));
         assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
         assert_eq!(vision.last_target_bonus_points(), None);
+    }
+
+    #[test]
+    fn scaled_pedestal_requires_a_centered_marker() {
+        use opencv::{core::{Mat, Size}, imgproc, prelude::*};
+
+        let cfg = Config::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/special-blocks/marked-pedestal.png");
+        let original = Frame::read(&path).unwrap();
+        // Match the archived capture: rounding the dimensions first samples different pixels.
+        let mut small = Mat::default();
+        imgproc::resize(&crate::template::bgr(&original).unwrap(), &mut small,
+            Size::default(), 0.75, 0.75, imgproc::INTER_AREA).unwrap();
+        let mut capture = Frame {
+            width: small.cols() as usize, height: small.rows() as usize,
+            bgr: small.data_bytes().unwrap().to_vec(),
+        };
+        let mut vision = Vision::new(&cfg, "cpu").unwrap();
+        let detect = |v: &mut Vision, f: &Frame| {
+            v.reset_prior();
+            v.detect(&f.clone().for_recognition(&cfg).unwrap()).unwrap()
+        };
+        let target = detect(&mut vision, &capture).target.expect("marked green pedestal");
+        assert!(points_close((target.x, target.y), (383.5, 510.6), 1.0));
+        assert!(target.dot.is_some());
+        assert_eq!(vision.last_target_diag().unwrap().special_kind, None);
+        assert_eq!(vision.last_target_bonus_points(), None);
+
+        // Erase only the mark with the adjacent face color, then add a displaced spot.
+        let face_color = capture.bgr.as_chunks::<3>().0[383 * capture.width + 277];
+        for row in capture.bgr.chunks_exact_mut(capture.width * 3).skip(378).take(11) {
+            row[279 * 3..297 * 3].as_chunks_mut::<3>().0.fill(face_color);
+        }
+        assert!(detect(&mut vision, &capture).target.is_none());
+        draw_dot_ellipse(&mut capture, 295.0, 383.0, 6.0, 3.5, [245; 3]);
+        assert!(detect(&mut vision, &capture).target.is_none());
     }
 
     #[test]

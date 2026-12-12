@@ -26,7 +26,6 @@
   "pause_hotkey": "Alt+P",
   "startup_wait_s": 0.0,
   "start_delay_s": 3.0,
-  "blind_jump_limit": 3,
   "modal_dark_threshold": 110.0,
   "modal_dismiss_point": [
     0.145,
