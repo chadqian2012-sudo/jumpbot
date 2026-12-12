@@ -2709,7 +2709,12 @@ fn find_target(
                 chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
                 (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
                 diag.top_face_model = "diamond";
-                needs_marker = false;
+                // The upper edges can survive a cut across the landing point.
+                // Without a marker, require a visible surface across each nearby row.
+                needs_marker = !dot_roi_bounds(frame, center, y, gap as f64).is_some_and(|bounds| {
+                    let [x, y, w, h] = bounds.map(|v| v as usize);
+                    (y..y + h).all(|row| (x..x + w).filter(|&col| visible(col, row)).count() > gap)
+                });
             }
         }
     }
