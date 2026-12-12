@@ -1,0 +1,114 @@
+name: Prepare verified v1.8.3 draft attachments
+on:
+  push:
+    branches: [release/v1.8.3-draft-build]
+permissions:
+  contents: read
+env:
+  RELEASE_SHA: e2e2b24b20dfcf7f82e5a43fd6eea8e26068f455
+jobs:
+  build:
+    if: github.repository == 'chadqian2012-sudo/jumpbot'
+    runs-on: windows-latest
+    env:
+      JUMPBOT_NO_INPUT: '1'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+      - name: Confirm the exact release source
+        run: |
+          if ((git rev-parse HEAD) -ne $env:RELEASE_SHA) { throw 'Unexpected checkout' }
+          if (git status --porcelain) { throw 'Release source is dirty' }
+      - name: Locate LLVM and the pinned OpenCV SDK
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'opencv-4.14.0-windows.exe'
+          Invoke-WebRequest 'https://github.com/opencv/opencv/releases/download/4.14.0/opencv-4.14.0-windows.exe' -OutFile $sdk
+          if ((Get-FileHash $sdk).Hash -ne '5f266a8b73bed535962d7e861a6457e32a0dd5f463ad0a7cf8707a135469be63') { throw 'OpenCV SDK checksum mismatch' }
+          & 7z x $sdk "-o$env:RUNNER_TEMP\cv" -y -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:RUNNER_TEMP 'cv\opencv\build'
+          $lib = Get-ChildItem "$root\x64\vc*\lib\opencv_world*.lib" | Where-Object BaseName -Match '^opencv_world\d+$' | Select-Object -First 1
+          if (!$lib) { throw 'OpenCV release import library missing' }
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22.1.8'
+          $archive = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.8-win64.exe'
+          Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') { throw 'LLVM checksum mismatch' }
+          & 7z x $archive "-o$llvm" -y -bso0 'bin/clang.exe' 'bin/libclang.dll' 'lib/clang/22/include/*'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $clang = Join-Path $llvm 'bin/clang.exe'
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Split-Path $clang) >> $env:GITHUB_PATH
+          @("JUMPBOT_OPENCV_DIR=$root", "OPENCV_INCLUDE_PATHS=$root\include", "OPENCV_LINK_LIBS=$($lib.BaseName)", "OPENCV_LINK_PATHS=$($lib.DirectoryName)", "LIBCLANG_PATH=$(Split-Path $clang)") >> $env:GITHUB_ENV
+      - name: Build and verify the five Windows downloads
+        env:
+          JUMPBOT_TEST_GUI: '1'
+        shell: pwsh
+        run: |
+          foreach ($kind in 'regular', 'offline') {
+            $options = @('--version', '1.8.3', '--output', "build/$kind")
+            if ($kind -eq 'offline') { $options += '--offline-installer' }
+            cargo run --manifest-path desktop/Cargo.toml --locked -p jumpbot-dist -- @options
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo run --manifest-path desktop/Cargo.toml --locked -p jumpbot-dist -- @options --verify --install
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $out = New-Item -ItemType Directory build/delivery
+          Copy-Item build/regular/*.zip,build/regular/*.exe,build/regular/TEST_SUMMARY.md,build/offline/*.exe $out
+          $files = @(Get-ChildItem -File $out | Sort-Object Name)
+          if ($files.Count -ne 6) { throw 'Unexpected release files' }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Output "$hash  $($file.Name)"
+          }
+          $lines | Write-Output
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.txt'), ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-v1.8.3
+          path: build/delivery/
+          if-no-files-found: error
+          retention-days: 2
+  stage:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-v1.8.3
+      - name: Stage the verified downloads in the existing draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          draft="$base/releases/479066176"
+          test "$(gh api "$base/git/ref/tags/v1.8.3" --jq .object.sha)" = "$RELEASE_SHA"
+          gh api "$draft" | jq -e --arg commit "$RELEASE_SHA" '.draft and (.prerelease | not) and .tag_name == "v1.8.3" and .target_commitish == $commit' >/dev/null
+          sha256sum -c SHA256SUMS.txt
+          files=(jumpbot-setup-1.8.3-{full,portable,offline}.exe jumpbot-win64-v1.8.3-{full,portable}.zip TEST_SUMMARY.md SHA256SUMS.txt)
+          for file in "${files[@]}"; do
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            asset=$(gh api "$draft/assets" | jq -c --arg name "$file" '.[] | select(.name == $name)')
+            if [[ -n "$asset" ]]; then
+              if jq -e --arg digest "sha256:$sha" '.state=="uploaded" and .digest==$digest' <<<"$asset" >/dev/null; then
+                continue
+              fi
+              jq -e '.state=="starter" or (.name=="SHA256SUMS.txt" and .digest=="sha256:7a9ba122034dd2ae2ac8bf80a655612b530874d00a97684df91027dd8d1f5502") or (.name=="TEST_SUMMARY.md" and .digest=="sha256:2d6365323f986e1de459cab9c6428d993af38b606ad5e751532611c23f458c9f")' <<<"$asset" >/dev/null
+              test "$(gh api "$draft" --jq .draft)" = true
+              gh api --method DELETE "$base/releases/assets/$(jq -r .id <<<"$asset")"
+            fi
+            gh release upload v1.8.3 "$file"
+            gh api "$draft/assets" | jq -e --arg file "$file" --arg digest "sha256:$sha" 'any(.[]; .name==$file and .state=="uploaded" and .digest==$digest)' >/dev/null
+            echo "Verified $sha  $file"
+          done
