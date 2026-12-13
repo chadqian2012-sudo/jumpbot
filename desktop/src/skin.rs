@@ -1027,6 +1027,12 @@ fn erode_bytes(mask: &[u8], w: usize, h: usize, scratch: &mut Vec<u64>) -> Vec<u
     out
 }
 
+fn gold_material(sample: &material::Material) -> bool {
+    // In OpenCV Lab, neutral a/b are 128. Require a yellow head outside its own colour spread.
+    sample.colour[2] - 128. > sample.tolerance
+        && (sample.colour[1] - 128.).abs() <= sample.tolerance
+}
+
 struct Scene<'a> {
     lab: material::LabView<'a>,
     lab_l: &'a [u8],
@@ -1040,13 +1046,49 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
-    fn support_under(&self, x: i32, y: i32, diameter: f64) -> Option<Vec<(usize, usize)>> {
+    fn support_under(
+        &self,
+        x: i32,
+        body: Rect,
+        diameter: f64,
+        gold: bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        let offsets = [6, 10, 14, 18, 24];
+        let left = (x - 4).max(0);
+        let right = (x + 5).min(self.width);
+        let y = body.br().y + self.top;
+        if gold {
+            // Check through the second support row, even when the contour
+            // ends short. Resampling can leave two fringe rows or speckles.
+            let end = (body.br().y + offsets[1]).min(self.lab.rows as i32);
+            let mut empty = 0;
+            for row in body.y + body.height / 4..end {
+                let line = &self.lab.pixels[row as usize * self.lab.cols..][..self.lab.cols];
+                let strip = &line[left as usize..right as usize];
+                let far = line.len() - 3;
+                let matches = |p: &[u8; 3], bg: &[u8; 3]| (0..3).all(|i| p[i].abs_diff(bg[i]) <= 2);
+                let agree = matches(&line[2], &line[far]);
+                // An object may cover one margin. Each clear side needs its own majority.
+                let is_background = |edge: usize| {
+                    let index = (row + self.top) as usize * self.lab.cols + edge;
+                    (agree || self.support.is_none_or(|mask| mask[index] == 0))
+                        && strip.iter().filter(|p| matches(p, &line[edge])).count()
+                            > strip.len() / 2
+                };
+                if is_background(2) || (line[2] != line[far] && is_background(far)) {
+                    empty += 1;
+                    if empty >= 3 {
+                        return None;
+                    }
+                } else {
+                    empty = 0;
+                }
+            }
+        }
         let Some(mask) = self.support else {
             return Some(Vec::new());
         };
-        let left = (x - 4).max(0);
-        let right = (x + 5).min(self.width);
-        let rows: Vec<_> = [6, 10, 14, 18, 24]
+        let rows: Vec<_> = offsets
             .into_iter()
             .map(|d| y + d)
             .filter(|&py| py < self.height)
@@ -1110,7 +1152,7 @@ impl Scene<'_> {
         fill_buf: &mut Vec<u8>,
     ) -> bool {
         let origin = Point::new(0, self.top);
-        let b = body.bounds;
+        let mut b = body.bounds;
         let h = head.bounds;
         if body.solidity < 0.86
             || !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin)
@@ -1158,12 +1200,54 @@ impl Scene<'_> {
         {
             return false;
         }
+        let gold = gold_material(sample);
+        let mut foot_x = center_x(b);
+        if gold {
+            // A cardboard seam can join the body. Follow the body's yellow
+            // channel down its centre, ignoring short antialiased fringes.
+            let cx = round(center_x(h));
+            let left = (cx - rows).max(b.x) as usize;
+            let right = (cx + rows + 1).min(b.br().x) as usize;
+            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+                let offset = y as usize * self.lab.cols;
+                let band = &self.lab_b[offset + left..offset + right];
+                band.iter()
+                    .filter(|&&v| f64::from(v) >= colour[2] - 2.)
+                    .count()
+                    > band.len() / 2
+            });
+            let tail = heel.map_or(0, |y| b.br().y - y - 1);
+            let lower = &widths[widths.len() / 2..];
+            let overhang = b.width - lower.iter().max().copied().unwrap_or(b.width);
+            if tail * 2 >= rows {
+                b.height -= tail;
+                if !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin) {
+                    return false;
+                }
+            }
+            if tail.max(overhang) * 2 >= rows {
+                // Use the lower silhouette rather than a single protruding side.
+                widths.clear();
+                widths.extend(
+                    mask_bytes[..b.area() as usize]
+                        .chunks_exact(b.width as usize)
+                        .skip(b.height as usize / 2)
+                        .filter_map(|row| {
+                            let left = row.iter().position(|&v| v != 0)?;
+                            let right = row.iter().rposition(|&v| v != 0)?;
+                            Some((left + right + 1) as i32)
+                        }),
+                );
+                foot_x = f64::from(b.x) + median_with(widths, median_buf) * 0.5;
+            }
+        }
         let foot_y = b.br().y + self.top;
-        let Some(points) = self.support_under(round(center_x(b)), foot_y, diameter(h)) else {
+        let Some(points) = self.support_under(round(foot_x), b, diameter(h), gold) else {
             return false;
         };
         let bounds = h | b;
         let mut silhouette = vec![0; bounds.area() as usize];
+        let mask_bytes = &mask_bytes[..b.area() as usize];
         for (part, pixels) in [(h, sample.mask.as_slice()), (b, mask_bytes)] {
             for (dy, row) in pixels.chunks_exact(part.width as usize).enumerate() {
                 let start = ((part.y - bounds.y) as usize + dy) * bounds.width as usize
@@ -1176,7 +1260,7 @@ impl Scene<'_> {
         out.push((
             h + origin,
             SkinMatch {
-                x: center_x(b),
+                x: foot_x,
                 y: f64::from(foot_y),
                 score: head.roundness.min(body.solidity),
                 bbox: (
@@ -1806,9 +1890,9 @@ fn visit(
             })
         })
         .collect();
-    for backdrop in [false, true] {
-        // Never retry an ambiguous first pass with the backdrop peeled away.
-        if backdrop && (!allow_backdrop || !selection.matches.is_empty()) {
+    for (backdrop, shade) in [(false, false), (true, false), (false, true)] {
+        // Never retry a complete or ambiguous selection.
+        if (backdrop || shade) && (!allow_backdrop || !selection.matches.is_empty()) {
             break;
         }
         let n_head_threads = if use_pool {
@@ -1818,7 +1902,7 @@ fn visit(
         };
         let process_one = |item: &mut HeadWork, w: &mut WorkerScratch| {
             item.matches.clear();
-            if !backdrop {
+            if !backdrop && !shade {
                 item.sample = material::sample_head(
                     scene.lab,
                     &item.head.hull,
@@ -1827,11 +1911,33 @@ fn visit(
                     &mut w.fill_scratch,
                 );
             }
-            let Some(sample) = item.sample.as_ref() else {
+            let Some(sample) = item.sample.as_mut() else {
                 return;
             };
             let mut original_found = false;
-            if !backdrop {
+            if shade {
+                if !gold_material(sample) {
+                    return;
+                }
+                // Downsampling can erase the shaded flank of a metallic pawn.
+                // Resample only luminance on the shaded half of the same head.
+                let h = item.head.bounds;
+                let lower = Rect::new(h.width / 4, h.height / 2, h.width / 2, h.height * 3 / 8);
+                let Some(dark) = material::median_colour_roi_slice(
+                    scene.lab,
+                    lower + h.tl(),
+                    &sample.mask,
+                    h.width as usize,
+                    lower,
+                ) else {
+                    return;
+                };
+                if dark[0] >= sample.colour[0] || material::distance(dark, sample.colour) > 35. {
+                    return;
+                }
+                sample.colour[0] = dark[0];
+                item.cached_mat = None;
+            } else if !backdrop {
                 for body in &shapes {
                     original_found |= scene.measure(
                         sel_height,
@@ -2027,7 +2133,7 @@ mod tests {
         assert!(m.support_points.is_empty());
 
         // A broad outlined platform can fill in precisely the missing rows.
-        let frame = fixture("skin-gold-play");
+        let mut frame = fixture("skin-gold-play");
         let mut outside = vec![0; frame.width * frame.height];
         outside[0] = 255;
         let m = detect_skin(&frame, Some(&outside), 0.5, true).unwrap();
@@ -2038,6 +2144,19 @@ mod tests {
             .flat_map(|dy| (xs - 4..=xs + 4).map(move |x| (x, ys + dy)))
             .collect();
         assert_eq!(m.support_points, expected);
+
+        // A platform pixel inside a real gap must not connect the foot to the hull.
+        for y in ys + 4..ys + 9 {
+            for x in xs - 10..=xs + 10 {
+                if x != xs || y != ys + 6 {
+                    let start = (y * frame.width + 2) * 3;
+                    frame
+                        .bgr
+                        .copy_within(start..start + 3, (y * frame.width + x) * 3);
+                }
+            }
+        }
+        assert!(detect_skin(&frame, Some(&outside), 0.5, true).is_none());
     }
 
     #[test]
