@@ -477,18 +477,18 @@ impl CaptureRows {
 }
 
 impl Frame {
+    pub(crate) fn background_band(&self) -> usize {
+        (0.03 * self.width as f64).round_ties_even().max(3.) as usize
+    }
+
     pub(crate) fn capture_outline(&self) -> Option<[usize; 4]> {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 || !self.valid() {
             return None;
         }
         let pixels = self.bgr.as_chunks::<3>().0;
-        fn v_edge(
-            pixels: &[[u8; 3]],
-            w: usize,
-            h: usize,
-            col_from_edge: impl Fn(usize) -> usize,
-        ) -> usize {
+        let v_edge = |right: bool| {
+            let col_from_edge = |i| if right { w - 1 - i } else { i };
             let mid = h / 2;
             let corner = 3.min((h - 1) / 2);
             let x0 = col_from_edge(0);
@@ -496,13 +496,14 @@ impl Frame {
             if pixels[corner * w + x0] != color || pixels[(h - 1 - corner) * w + x0] != color {
                 return 0;
             }
-            (0..w.min(4))
+            // A full-height border can occupy most of a background sample.
+            (0..w.min(self.background_band() + 1))
                 .find(|&i| {
                     let x = col_from_edge(i);
                     (corner..h - corner).any(|y| pixels[y * w + x] != color)
                 })
                 .unwrap_or(0)
-        }
+        };
         fn h_edge(
             pixels: &[[u8; 3]],
             w: usize,
@@ -526,8 +527,8 @@ impl Frame {
                 })
                 .unwrap_or(0)
         }
-        let left = v_edge(pixels, w, h, |i| i);
-        let right = v_edge(pixels, w, h, |i| w - 1 - i);
+        let left = v_edge(false);
+        let right = v_edge(true);
         let top = h_edge(pixels, w, h, |i| i);
         let bottom = h_edge(pixels, w, h, |i| h - 1 - i);
         if left + right + top + bottom == 0 || left + right >= w || top + bottom >= h {
