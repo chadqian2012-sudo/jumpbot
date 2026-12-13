@@ -1453,6 +1453,7 @@ fn eval_bright_dot_candidates(
     min_dot_area: f64,
     max_dot_area: f64,
     axis_pixel: Option<(i32, i32)>,
+    pawn_x: Option<f64>,
     accept: &impl Fn(f64, f64, bool) -> bool,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
@@ -1521,15 +1522,36 @@ fn eval_bright_dot_candidates(
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
-        // A white print can have the right contour and a few ink pixels.
-        // Judge the whole component, allowing highlights at the scaled edge.
-        if dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT)) {
-            push_diag(false, 0.0, 0.0, Some("white_print"));
-            continue;
+        let on_projection = projected_marker(dx, dy, bw, bh);
+        let overbright = dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT));
+        if overbright {
+            // A translucent ripple brightens the 245 marker and the background
+            // mirrored across the pawn by the same fraction of the way to white.
+            let lit_marker = on_projection && pawn_x.is_some_and(|px| {
+                let mirror = (2.0 * px - dx).round();
+                if !(0.0..frame.width as f64).contains(&mirror) {
+                    return false;
+                }
+                let y = dy.round() as usize;
+                let row = &pixels[y * frame.width..];
+                let core = row[dx.round() as usize];
+                let arc = row[mirror as usize];
+                let bg = row_bg_bgr_at(frame, &[], y);
+                core == [core[0]; 3] && core[0] < 255
+                    && dot_v_sum <= i64::from(area) * i64::from(core[0])
+                    && (0..3).all(|c| {
+                        let span = u16::from(255 - bg[c]);
+                        let remaining = u16::from(255 - arc[c]);
+                        remaining < span && ((255 - 245) * remaining + span / 2) / span == u16::from(255 - core[0])
+                    })
+            });
+            if !lit_marker {
+                push_diag(false, 0.0, 0.0, Some("white_print"));
+                continue;
+            }
         }
         let primary = accept(dx, dy, false);
         let regular = primary || (axis_label == Some(id as i32) && accept(dx, dy, true));
-        let on_projection = projected_marker(dx, dy, bw, bh);
         if !regular && !on_projection {
             push_diag(false, 0.0, 0.0, Some("bounds_or_midline"));
             continue;
@@ -1592,7 +1614,7 @@ fn eval_bright_dot_candidates(
             continue;
         }
 
-        let projected_only = !regular || dv < bright_delta;
+        let projected_only = overbright || !regular || dv < bright_delta;
         if projected_only && !filled_ellipse(
             labels, w, id as i32, [x, y, bw, bh], sx as f64 / area_f, sy as f64 / area_f,
         ) {
@@ -1648,6 +1670,7 @@ fn find_dot_on_mask(
             mask,
             min_dot_area,
             max_dot_area,
+            None,
             None,
             &|x, y, _| accept(x, y),
             &|_, _, _, _| false,
@@ -2035,6 +2058,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
+        Some(piece.x),
         &regular,
         projected_marker,
         Some(diags),
