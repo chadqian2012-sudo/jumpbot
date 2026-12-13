@@ -1117,12 +1117,14 @@ fn strip_ground_shadow(
 
     // A raised left shadow can itself form the top-left corner. Only scan
     // from the right for an isolated face with an inset apex and a thinner right tip.
+    // Resampling can leave just one pixel deciding the extreme column.
+    let inset = scaled_topface_gap(w).min(bw / 4);
     let edge_rows = |x: usize| (0..bh).filter(|&y| mask[y * w + x] != 0).count();
     let foot_x = piece_bbox[0] + piece_bbox[2] / 2;
     let from_right = mask[bx] == 0
         && !(bx..bx + bw).contains(&(foot_x as usize))
         && mask[bx + bw / 2..bx + bw].iter().all(|&v| v == 0)
-        && edge_rows(bx + bw - 1) < edge_rows(bx);
+        && edge_rows(bx + bw - 1 - inset) < edge_rows(bx + inset);
     let mut stripped = 0usize;
     let mut core_shadow_cols = 0usize;
     for offset in 0..bw {
