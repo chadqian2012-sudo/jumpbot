@@ -1097,15 +1097,16 @@ impl Scene<'_> {
                         })
                     {
                         let mut run = 0;
+                        let (mut rise_sum, mut bright_count) = (0u16, 0u16);
                         for (dx, p) in strip.iter().enumerate() {
                             let i = start + left as usize + dx;
                             let above = self.lab.pixels[i - 3 * self.lab.cols];
                             let below = self.lab.pixels[i + 3 * self.lab.cols];
                             // A direct gold-to-platform blend has no lightness
                             // extremum towards the background as the yellow fades.
-                            let brighter = p[0].saturating_sub(above[0].max(below[0]))
-                                > 2 * LAB_NOISE
-                                && p[0].saturating_sub(bg[0]) <= LAB_NOISE;
+                            let rise = p[0].saturating_sub(above[0].max(below[0]));
+                            let brighter =
+                                rise >= LAB_NOISE && p[0].saturating_sub(bg[0]) <= LAB_NOISE;
                             let darker = above[0].min(below[0]).saturating_sub(p[0])
                                 > 2 * LAB_NOISE
                                 && bg[0].saturating_sub(p[0]) <= LAB_NOISE;
@@ -1116,11 +1117,21 @@ impl Scene<'_> {
                                     || (same_lab(p, bg) && !same_lab(&below, bg)))
                             {
                                 run += 1;
-                                if run > strip.len() / 2 {
+                                // Resampling redistributes a bright crest across columns.
+                                // Require the same contrast on average within this run.
+                                if brighter {
+                                    rise_sum += u16::from(rise);
+                                    bright_count += 1;
+                                }
+                                if run > strip.len() / 2
+                                    && (bright_count == 0
+                                        || rise_sum > u16::from(2 * LAB_NOISE) * bright_count)
+                                {
                                     return None;
                                 }
                             } else {
                                 run = 0;
+                                (rise_sum, bright_count) = (0, 0);
                             }
                         }
                     }
