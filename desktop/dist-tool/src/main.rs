@@ -351,11 +351,21 @@ fn build(root: &Path, sdk: &Path, stage: &Path, flavor: &str) -> Result<()> {
         .args(["--selftest", "--no-cuda", "--no-opencl"]))?;
     Ok(())
 }
+fn payload_hashes(stage: &Path) -> Result<BTreeMap<String, String>> {
+    files(stage)?
+        .into_iter()
+        .map(|path| {
+            let relative = path.to_str().ok_or("non-Unicode file")?.replace('\\', "/");
+            Ok((relative, sha(&stage.join(path))?))
+        })
+        .collect()
+}
 fn write_payload_manifest(
     stage: &Path,
     out: &Path,
     version: &str,
     flavor: &str,
+    hashes: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     let mut entries = String::from("\u{feff}");
     let mut zip = if flavor == "offline" {
@@ -366,8 +376,7 @@ fn write_payload_manifest(
         )?))
     };
     let mut cv_dll = None;
-    for path in files(stage)? {
-        let relative = path.to_str().ok_or("non-Unicode file")?.replace('\\', "/");
+    for (relative, digest) in hashes {
         if flavor == "offline"
             && relative
                 .strip_prefix("opencv_world")
@@ -381,7 +390,7 @@ fn write_payload_manifest(
         }
         if let Some(z) = &mut zip {
             z.start_file(format!("jumpbot/{relative}"), SimpleFileOptions::default())?;
-            io::copy(&mut File::open(stage.join(&path))?, z)?;
+            io::copy(&mut File::open(stage.join(relative))?, z)?;
         }
         let filename = relative.replace('/', "\\").replace('{', "{{");
         let parent = filename
@@ -391,9 +400,11 @@ fn write_payload_manifest(
         let flags = if relative == "config.json"
             || relative.starts_with("templates/") && relative.ends_with(".png")
         {
-            "onlyifdoesntexist uninsneveruninstall"
+            "Flags: onlyifdoesntexist uninsneveruninstall".to_owned()
+        } else if flavor == "offline" {
+            "Flags: ignoreversion".to_owned()
         } else {
-            "ignoreversion"
+            format!("Check: NeedsProgramFile('{digest}'); Flags: ignoreversion")
         };
         let (parent, components) = if flavor == "offline" {
             match relative.as_str() {
@@ -410,15 +421,15 @@ fn write_payload_manifest(
         } else {
             (parent, "")
         };
-        entries.push_str(&format!("Source: \"{{#PayloadDir}}\\{filename}\"; DestDir: \"{{app}}{parent}\"; Flags: {flags}{components}\r\n"));
+        entries.push_str(&format!("Source: \"{{#PayloadDir}}\\{filename}\"; DestDir: \"{{app}}{parent}\"; {flags}{components}\r\n"));
     }
     if let Some(zip) = zip {
         zip.finish()?.sync_all()?;
     }
     if flavor == "offline" {
         let dll = cv_dll.ok_or("offline installer is missing its reference OpenCV runtime")?;
-        let path = stage.join(&dll);
-        let digest = sha(&path)?;
+        let path = stage.join(dll);
+        let digest = &hashes[dll];
         let size = fs::metadata(path)?.len();
         entries.push_str(&format!(
             "#define public CvDll \"{dll}\"\r\n#define public CvHash \"{digest}\"\r\n#define public CvSize {size}\r\n"
@@ -435,8 +446,9 @@ fn write_package(
     version: &str,
     flavor: &str,
     iscc: &Path,
+    hashes: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let manifest = write_payload_manifest(stage, out, version, flavor)?;
+    let manifest = write_payload_manifest(stage, out, version, flavor, hashes)?;
     let mut numeric: Vec<u16> = version
         .split('-')
         .next()
@@ -445,7 +457,8 @@ fn write_package(
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
     numeric.resize(4, 0);
-    run(Command::new(iscc)
+    let mut compiler = Command::new(iscc);
+    compiler
         .arg("/Q")
         .arg(format!("/DPayloadDir={}", stage.display()))
         .arg(format!("/DPayloadFiles={}", manifest.display()))
@@ -459,8 +472,15 @@ fn write_package(
                 .collect::<Vec<_>>()
                 .join(".")
         ))
-        .arg(format!("/DAppFlavor={flavor}"))
-        .arg(root.join("tools/installer/jumpbot.iss")))?;
+        .arg(format!("/DAppFlavor={flavor}"));
+    let script = root.join("tools/installer/jumpbot.iss");
+    if flavor != "offline" {
+        run(Command::new(iscc)
+            .args(compiler.get_args())
+            .arg("/DUninstallEntry=1")
+            .arg(&script))?;
+    }
+    run(compiler.arg(script))?;
     Ok(())
 }
 fn package(o: Args) -> Result<()> {
@@ -530,15 +550,7 @@ fn package(o: Args) -> Result<()> {
         let stage = temp.path().join(flavor);
         fs::create_dir(&stage)?;
         build(&root, &sdk, &stage, flavor)?;
-        let hashes = files(&stage)?
-            .into_iter()
-            .map(|p| {
-                Ok((
-                    p.to_string_lossy().replace('\\', "/"),
-                    sha(&stage.join(&p))?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut hashes = payload_hashes(&stage)?;
         let build_file = stage.join("build-source.json");
         fs::write(
             &build_file,
@@ -546,13 +558,17 @@ fn package(o: Args) -> Result<()> {
                 &json!({"commit":commit.trim(),"flavor":flavor,"source_sha256":source,"files_sha256":hashes}),
             )?,
         )?;
+        let build_hash = sha(&build_file)?;
+        let info = stage.join("source-version.json");
         fs::write(
-            stage.join("source-version.json"),
+            &info,
             serde_json::to_vec_pretty(
-                &json!({"version":o.version,"commit":commit.trim(),"flavor":flavor,"candidate":o.candidate,"build_manifest_sha256":sha(&build_file)?}),
+                &json!({"version":o.version,"commit":commit.trim(),"flavor":flavor,"candidate":o.candidate,"build_manifest_sha256":build_hash}),
             )?,
         )?;
-        write_package(&root, &stage, &delivery, &o.version, flavor, &iscc)?;
+        hashes.insert("build-source.json".into(), build_hash);
+        hashes.insert("source-version.json".into(), sha(&info)?);
+        write_package(&root, &stage, &delivery, &o.version, flavor, &iscc, &hashes)?;
     }
     if source_hashes(&root)? != source
         || output(
@@ -619,6 +635,7 @@ mod tests {
                 temp.path(),
                 "1.6.1",
                 flavor,
+                &payload_hashes(&stage)?,
             )?)?;
             let workers: Vec<_> = manifest
                 .lines()
@@ -638,7 +655,14 @@ mod tests {
                     .lines()
                     .any(|l| l.starts_with("Source:") && l.contains("opencv_world")));
                 fs::write(stage.join("opencv_world999.dll"), "ambiguous")?;
-                assert!(write_payload_manifest(&stage, temp.path(), "1.6.1", flavor).is_err());
+                assert!(write_payload_manifest(
+                    &stage,
+                    temp.path(),
+                    "1.6.1",
+                    flavor,
+                    &payload_hashes(&stage)?
+                )
+                .is_err());
                 assert_eq!(workers.len(), variants.len());
                 for (dir, condition) in variants {
                     let source = Path::new(&dir.replace('/', r"\")).join("jumpbot.exe");
@@ -663,6 +687,10 @@ mod tests {
                     .lines()
                     .any(|l| l.contains("opencv_world4140.dll")
                         && l.ends_with("Flags: ignoreversion")));
+                assert!(workers[0].contains(&format!(
+                    "NeedsProgramFile('{}')",
+                    sha(&stage.join("jumpbot.exe"))?
+                )));
                 assert!(!manifest.contains("CvHash"));
             }
         }
