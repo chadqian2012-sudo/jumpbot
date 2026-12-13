@@ -73,7 +73,7 @@ fn background_into_tb(
 ) {
     let (w, h) = (frame.width, frame.height);
     let [top, bottom] = tb_outline;
-    let band = (0.03 * w as f64).round_ties_even().max(3.) as usize;
+    let band = frame.background_band();
     // NumPy's right slice starts at w-band; for w<band a negative start wraps.
     let right_start = if band <= w {
         w - band
@@ -83,6 +83,19 @@ fn background_into_tb(
     left.resize(3 * h, 0.);
     right.resize(3 * h, 0.);
     jumpbot_vision::edge_medians(&frame.bgr, w, band.min(w), right_start, left, right);
+    let agree = |l: &[f32], r: &[f32]| (0..3).map(|c| (l[c] - r[c]).abs()).sum::<f32>() < 36.;
+    // A shaded margin can leave the fit with only toolbar and upper sky rows.
+    // Widen the median bands only when most lower rows agree farther in.
+    let inner = 2 * band;
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let shaded = |&y: &usize| {
+        let row = &pixels[y * w..][..w];
+        !agree(&left[y * 3..], &right[y * 3..])
+            && agree(&row[inner].map(f32::from), &row[w - 1 - inner].map(f32::from))
+    };
+    if 2 * inner < w && (h / 2..h).filter(shaded).count() > (h - h / 2) / 2 {
+        jumpbot_vision::edge_medians(&frame.bgr, w, inner, w - inner, left, right);
+    }
     if top > 0 && top < h {
         let src_l = [left[top * 3], left[top * 3 + 1], left[top * 3 + 2]];
         let src_r = [right[top * 3], right[top * 3 + 1], right[top * 3 + 2]];
@@ -110,12 +123,12 @@ fn background_into_tb(
         .zip(right.as_chunks::<3>().0)
         .enumerate()
     {
-        let agree = (0..3).map(|c| (l[c] - r[c]).abs()).sum::<f32>() < 36.;
+        let consistent = agree(l, r);
         let y = y as f64;
         for c in 0..3 {
             l[c] = (l[c] + r[c]) * 0.5;
         }
-        if agree {
+        if consistent {
             count += 1.;
             sy += y;
             syy += y * y;
