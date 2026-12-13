@@ -1528,21 +1528,26 @@ fn eval_bright_dot_candidates(
             // A translucent ripple brightens the 245 marker and the background
             // mirrored across the pawn by the same fraction of the way to white.
             let lit_marker = on_projection && pawn_x.is_some_and(|px| {
-                let mirror = (2.0 * px - dx).round();
-                if !(0.0..frame.width as f64).contains(&mirror) {
+                let mirror = (2.0 * px - dx).round() as usize;
+                let y = dy.round() as usize;
+                if mirror == 0 || mirror >= frame.width - 1 || y == 0 || y >= frame.height - 1 {
                     return false;
                 }
-                let y = dy.round() as usize;
-                let row = &pixels[y * frame.width..];
-                let core = row[dx.round() as usize];
-                let arc = row[mirror as usize];
-                let bg = row_bg_bgr_at(frame, &[], y);
+                let core = pixels[y * frame.width + dx.round() as usize];
+                // A ripple covers a patch. A single matching highlight is insufficient.
                 core == [core[0]; 3] && core[0] < 255
                     && dot_v_sum <= i64::from(area) * i64::from(core[0])
-                    && (0..3).all(|c| {
-                        let span = u16::from(255 - bg[c]);
-                        let remaining = u16::from(255 - arc[c]);
-                        remaining < span && ((255 - 245) * remaining + span / 2) / span == u16::from(255 - core[0])
+                    && (y - 1..=y + 1).all(|row| {
+                        let bg = row_bg_bgr_at(frame, &[], row);
+                        let left = row * frame.width + mirror - 1;
+                        pixels[left..left + 3].iter().all(|arc| {
+                            (0..3).all(|c| {
+                                let span = u16::from(255 - bg[c]);
+                                let remaining = u16::from(255 - arc[c]);
+                                remaining < span
+                                    && ((255 - 245) * remaining + span / 2) / span == u16::from(255 - core[0])
+                            })
+                        })
                     })
             });
             if !lit_marker {
