@@ -2902,24 +2902,36 @@ fn find_target(
                 let shortened = chosen.y < mid
                     && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
                 // A side wall can reach the frame while both top corners remain visible.
-                let extended = edge.is_some() && chosen.y > mid
-                    && chosen.top_width > 2. * reach + gap as f64
-                    && corner(!left).is_some_and(|near| {
-                        (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
-                    });
-                if (shortened || extended) && far.abs_diff(apex) > gap && mid.round() < (by + bh) as f64 {
-                    let mut end = bottom.saturating_sub(gap);
-                    let y = if bottom + gap < by + bh && on_face(apex, end) && !on_face(apex, bottom + gap) {
+                let paired = edge.is_some() && corner(!left).is_some_and(|near| {
+                    (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
+                });
+                let extended = chosen.y > mid && chosen.top_width > 2. * reach + gap as f64;
+                let row = mid.round() as usize;
+                if far.abs_diff(apex) > gap && row < by + bh
+                    && (shortened || (paired && (extended || !visible(apex, row))))
+                {
+                    let lower_edge = |x, y: usize| y + gap < by + bh
+                        && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                    let y = if lower_edge(apex, bottom) {
+                        let mut end = bottom.saturating_sub(gap);
                         while end < bottom + gap && on_face(apex, end + 1) {
                             end += 1;
                         }
                         (chosen.top_y + end as f64) * 0.5
                     } else {
-                        // Without a lower tip the corner must agree with the jump axis.
-                        let inside = if left { far + gap } else { far - gap };
-                        if (mid - (piece.y - dx.abs() * slope)).abs() > gap as f64
-                            || !on_face(inside, mid.round() as usize)
-                        {
+                        // A curved front can hide the tip. Off axis, require both corners,
+                        // a continuous lower slope and solid pixels down the center.
+                        let inward = |d| if left { far + d } else { far - d };
+                        let half = far.abs_diff(apex) / 2;
+                        let supported = (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
+                            || (paired && half > gap && bottom < by + bh
+                                && (row..=bottom).all(|y| visible(apex, y))
+                                && (gap..=half).all(|d| {
+                                    let y = (mid + d as f64 * slope).round() as usize;
+                                    let x = inward(d);
+                                    lower_edge(x, y) && visible(x, y + gap)
+                                }));
+                        if !supported || !on_face(inward(gap), row) {
                             return Ok(TargetSelection::Ambiguous);
                         }
                         mid
