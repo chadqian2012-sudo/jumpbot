@@ -1115,16 +1115,28 @@ fn strip_ground_shadow(
     let w = frame.width;
     let pixels = frame.bgr.as_chunks::<3>().0;
 
-    let mut split_x = bx;
+    // A raised left shadow can itself form the top-left corner. Only scan
+    // from the right for an isolated face with an inset apex and a thinner right tip.
+    let edge_rows = |x: usize| (0..bh).filter(|&y| mask[y * w + x] != 0).count();
+    let foot_x = piece_bbox[0] + piece_bbox[2] / 2;
+    let from_right = mask[bx] == 0
+        && !(bx..bx + bw).contains(&(foot_x as usize))
+        && mask[bx + bw / 2..bx + bw].iter().all(|&v| v == 0)
+        && edge_rows(bx + bw - 1) < edge_rows(bx);
+    let mut stripped = 0usize;
     let mut core_shadow_cols = 0usize;
-    for x in bx..bx + bw {
+    for offset in 0..bw {
+        let x = if from_right {
+            bx + bw - 1 - offset
+        } else {
+            bx + offset
+        };
         let mut fg_rows = 0usize;
         let mut shadow_rows = 0usize;
         let mut core_shadow_rows = 0usize;
         let mut max_r = 0usize;
         let mut s_bg_sum = 0i32;
 
-        let is_edge_col = (x - bx) < 3;
         for r in 0..bh {
             if mask[r * w + x] == 0 {
                 continue;
@@ -1148,12 +1160,15 @@ fn strip_ground_shadow(
             if (0.62..=0.78).contains(&alpha) && orth <= orth_lim {
                 shadow_rows += 1;
                 core_shadow_rows += 1;
-            } else if is_edge_col && (0.56..=0.95).contains(&alpha) && orth <= orth_lim {
+            } else if (offset < 3 || (from_right && fg_rows == 1))
+                && (0.56..=0.95).contains(&alpha)
+                && orth <= orth_lim
+            {
                 shadow_rows += 1;
             }
         }
         if fg_rows == 0 {
-            split_x = x + 1;
+            stripped += 1;
             continue;
         }
         let shadow_frac = shadow_rows as f64 / fg_rows as f64;
@@ -1205,13 +1220,13 @@ fn strip_ground_shadow(
             if core_shadow_rows > 0 {
                 core_shadow_cols += 1;
             }
-            split_x = x + 1;
+            stripped += 1;
         } else {
             break;
         }
     }
 
-    if split_x == bx + bw && core_shadow_cols + 2 >= bw {
+    if stripped == bw && core_shadow_cols + 2 >= bw {
         // A detached left cast shadow ends on a descending diagonal; a flat
         // rectangular patch of the same shade alone cannot establish that.
         let lower_edge = |x: usize| (0..bh).rfind(|&r| mask[r * w + x] != 0);
@@ -1221,14 +1236,17 @@ fn strip_ground_shadow(
             }
         }
     }
-    if split_x <= bx || split_x >= bx + bw || core_shadow_cols == 0 {
+    if stripped == bw || core_shadow_cols == 0 {
         return ShadowStripOutcome::Unchanged;
     }
+    let rem_bw = bw - stripped;
+    let start = if from_right { bx } else { bx + stripped };
+    let end = start + rem_bw;
 
     // Check if stripped left cast shadow adjoins an upright blue bottle side in `piece_mask`.
-    let rem_bw = bx + bw - split_x;
     let max_bottle_bw = 120.0 * (frame.width as f64 / 553.0);
-    let bottle_shadow = if piece_mask.len() == frame.width * frame.height
+    let bottle_shadow = if !from_right
+        && piece_mask.len() == frame.width * frame.height
         && bh > rem_bw
         && (rem_bw as f64) <= max_bottle_bw
     {
@@ -1241,7 +1259,7 @@ fn strip_ground_shadow(
         (1..=3).any(|quarter| {
             let y = by + bh * quarter / 4;
             let row_off = y * frame.width;
-            let scan_l = split_x.saturating_sub(2);
+            let scan_l = start.saturating_sub(2);
             let scan_r = (bx + bw).min(frame.width);
             let in_piece_y = has_piece_overlap && y >= skip_y0 && y <= skip_y1;
             (scan_l..scan_r).any(|x| {
@@ -1258,7 +1276,7 @@ fn strip_ground_shadow(
     let mut n_max_x = 0usize;
     let mut n_max_y = 0usize;
     for r in 0..bh {
-        for x in split_x..bx + bw {
+        for x in start..end {
             if mask[r * w + x] != 0 {
                 rem_area += 1;
                 n_bx = n_bx.min(x);
@@ -1277,8 +1295,9 @@ fn strip_ground_shadow(
         return ShadowStripOutcome::Unchanged;
     }
 
-    for r in 0..bh {
-        mask[r * w + bx..r * w + split_x].fill(0);
+    let cut = if from_right { end..bx + bw } else { bx..start };
+    for row in mask.chunks_exact_mut(w).take(bh) {
+        row[cut.clone()].fill(0);
     }
     let rel_y0 = n_by - by;
     let n_bh = n_max_y - n_by + 1;
