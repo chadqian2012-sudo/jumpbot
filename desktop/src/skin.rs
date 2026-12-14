@@ -54,10 +54,11 @@ struct Selection {
     matches: Vec<(Rect, SkinMatch)>,
 }
 
-fn head_kind(width: i32, b: Rect, circularity: f64, solidity: f64) -> i32 {
+const HEAD_SOLIDITY: f64 = 0.72;
+
+fn head_kind(width: i32, b: Rect, circularity: f64) -> i32 {
     let aspect = f64::from(b.width) / f64::from(b.height);
     if !(8f64.max(f64::from(width) * 0.018)..=f64::from(width) * 0.10).contains(&f64::from(b.width))
-        || solidity < 0.72
     {
         return 0;
     }
@@ -1295,28 +1296,31 @@ impl Scene<'_> {
                 }
             }
             let tail = heel.map_or(0, |y| b.br().y - y - 1);
-            let lower = &widths[widths.len() / 2..];
-            let overhang = b.width - lower.iter().max().copied().unwrap_or(b.width);
             if tail * 2 >= rows {
                 b.height -= tail;
                 if !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin) {
                     return false;
                 }
             }
-            if tail.max(overhang) * 2 >= rows {
-                // Use the lower silhouette rather than a single protruding side.
+            // A seam can join or cut one side of the foot. Check the upright
+            // torso above it when the box and the head disagree.
+            if center_x(h) != foot_x {
                 widths.clear();
                 widths.extend(
-                    mask_bytes[..b.area() as usize]
+                    mask_bytes
                         .chunks_exact(b.width as usize)
-                        .skip(b.height as usize / 2)
+                        .take(b.height as usize / 2)
                         .filter_map(|row| {
                             let left = row.iter().position(|&v| v != 0)?;
                             let right = row.iter().rposition(|&v| v != 0)?;
                             Some((left + right + 1) as i32)
                         }),
                 );
-                foot_x = f64::from(b.x) + median_with(widths, median_buf) * 0.5;
+                let axis = f64::from(b.x) + median_with(widths, median_buf) * 0.5;
+                // Do not move the foot for subpixel edge rounding.
+                if (axis - foot_x).abs() >= 1. {
+                    foot_x = axis;
+                }
             }
         }
         let foot_y = b.br().y + self.top;
@@ -1681,16 +1685,17 @@ fn visit(
         cols: crop_cols_u,
         rows: crop_rows_u,
     };
+    struct Fragment {
+        hull: Contour,
+        bounds: Rect,
+        gold_only: bool,
+        recovered: Vec<Head>,
+    }
     enum HeadSlot {
         Direct(Head),
-        Recover {
-            fragment: Contour,
-            bounds: Rect,
-            recovered: Vec<Head>,
-        },
+        Recover(Fragment),
     }
     let (mut head_slots, mut shapes, mut platforms) = (Vec::new(), Vec::new(), Vec::new());
-    let mut rec_count = 0usize;
     let h_min = 8f64.max(f64::from(width) * 0.018);
     let h_max = f64::from(width) * 0.10;
     let d_min = 0.9 * h_min;
@@ -1760,12 +1765,13 @@ fn visit(
                         area,
                     });
                 }
-                if !maybe_head || solidity < 0.72 {
+                let solid = solidity >= HEAD_SOLIDITY;
+                if !maybe_head || (!solid && !allow_backdrop) {
                     return;
                 }
                 let roundness = circularity(h, area);
-                match head_kind(width, b, roundness, solidity) {
-                    1 => {
+                match (head_kind(width, b, roundness), solid) {
+                    (1, true) => {
                         if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
                             head_slots.push(HeadSlot::Direct(Head {
                                 bounds: b,
@@ -1774,24 +1780,22 @@ fn visit(
                             }));
                         }
                     }
-                    2 => {
+                    // A broken round edge can only seed a gold material search.
+                    // The recovered head must meet the same limits as a direct one.
+                    (2, true) | (1, false) => {
                         let duplicate = head_slots.iter().position(|slot| {
-                            matches!(
-                                slot,
-                                HeadSlot::Recover { bounds, fragment, .. }
-                                    if *bounds == b && fragment.as_slice() == h
-                            )
+                            matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
                         });
                         if let Some(index) = duplicate {
                             // The last discovery is first in OpenCV's reversed contour order.
                             head_slots[index..].rotate_left(1);
                         } else {
-                            rec_count += 1;
-                            head_slots.push(HeadSlot::Recover {
-                                fragment: h.to_vec(),
+                            head_slots.push(HeadSlot::Recover(Fragment {
+                                hull: h.to_vec(),
                                 bounds: b,
+                                gold_only: !solid,
                                 recovered: Vec::new(),
-                            });
+                            }));
                         }
                     }
                     _ => {}
@@ -1803,116 +1807,61 @@ fn visit(
     head_slots.reverse();
     shapes.reverse();
     platforms.reverse();
-    if rec_count > 0 {
-        let mut rec_items: Vec<(usize, Contour, Rect)> = Vec::with_capacity(rec_count);
-        for (slot_idx, slot) in head_slots.iter_mut().enumerate() {
-            if let HeadSlot::Recover {
-                fragment, bounds, ..
-            } = slot
+    let fragments: Vec<_> = head_slots
+        .iter_mut()
+        .filter_map(|slot| match slot {
+            HeadSlot::Recover(f) => Some(f),
+            HeadSlot::Direct(_) => None,
+        })
+        .collect();
+    let recover = |f: &mut Fragment, worker: &mut WorkerScratch| {
+        for rec in material::recover_heads(
+            lab_view,
+            &f.hull,
+            f.bounds,
+            f.gold_only,
+            &mut worker.morph_scratch,
+            &mut worker.region_scratch,
+            &mut worker.mat_scratch,
+        ) {
+            let h = convex_hull_into(&rec, &mut worker.hull_scratch);
+            let area = contour_area_pts(h);
+            if area < 20. || contour_area_pts(&rec) / area < HEAD_SOLIDITY {
+                continue;
+            }
+            let bounds = bounds_of(&rec);
+            let roundness = circularity(h, area);
+            if head_kind(width, bounds, roundness) == 1
+                && can_have_upright_body(sel_height, sel_min_foot, bounds + origin)
             {
-                rec_items.push((slot_idx, std::mem::take(fragment), *bounds));
+                f.recovered.push(Head {
+                    bounds,
+                    hull: h.to_vec(),
+                    roundness,
+                });
             }
         }
-        let n_rec_threads = if use_pool {
-            pool_threads.min(rec_items.len()).max(1)
-        } else {
-            1
-        };
-        if n_rec_threads > 1 {
-            struct RecSlot {
-                slot_idx: usize,
-                fragment: Contour,
-                bounds: Rect,
-                recovered: Vec<Head>,
-            }
-            let rec_slots: Vec<std::sync::Mutex<RecSlot>> = rec_items
-                .into_iter()
-                .map(|(slot_idx, fragment, bounds)| {
-                    std::sync::Mutex::new(RecSlot {
-                        slot_idx,
-                        fragment,
-                        bounds,
-                        recovered: Vec::new(),
-                    })
-                })
-                .collect();
-            let next_rec = std::sync::atomic::AtomicUsize::new(0);
-            let n_rec = rec_slots.len();
-            let run_rec = |_i: usize, worker: &mut WorkerScratch| loop {
-                let idx = next_rec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= n_rec {
-                    break;
-                }
-                let mut item = rec_slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                let found = material::recover_heads(
-                    lab_view,
-                    &item.fragment,
-                    item.bounds,
-                    &mut worker.morph_scratch,
-                    &mut worker.region_scratch,
-                    &mut worker.mat_scratch,
-                );
-                for rec in found {
-                    let h = convex_hull_into(&rec, &mut worker.hull_scratch);
-                    let area = contour_area_pts(h);
-                    if area < 20. {
-                        continue;
-                    }
-                    let r = bounds_of(&rec);
-                    let roundness = circularity(h, area);
-                    if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
-                        && can_have_upright_body(sel_height, sel_min_foot, r + origin)
-                    {
-                        item.recovered.push(Head {
-                            bounds: r,
-                            hull: h.to_vec(),
-                            roundness,
-                        });
-                    }
-                }
+    };
+    let n_rec_threads = pool_threads.min(fragments.len());
+    if use_pool && n_rec_threads > 1 {
+        let slots: Vec<_> = fragments.into_iter().map(std::sync::Mutex::new).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run_rec = |_i: usize, worker: &mut WorkerScratch| loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(slot) = slots.get(idx) else {
+                break;
             };
-            scratch
-                .pool
-                .as_ref()
-                .unwrap()
-                .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
-            for slot_mtx in rec_slots {
-                let item = slot_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
-                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[item.slot_idx] {
-                    *recovered = item.recovered;
-                }
-            }
-        } else {
-            let worker = &mut scratch.workers[0];
-            for (slot_idx, fragment, bounds) in rec_items {
-                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[slot_idx] {
-                    for rec in material::recover_heads(
-                        lab_view,
-                        &fragment,
-                        bounds,
-                        &mut worker.morph_scratch,
-                        &mut worker.region_scratch,
-                        &mut worker.mat_scratch,
-                    ) {
-                        let h = convex_hull_into(&rec, &mut worker.hull_scratch);
-                        let area = contour_area_pts(h);
-                        if area < 20. {
-                            continue;
-                        }
-                        let r = bounds_of(&rec);
-                        let roundness = circularity(h, area);
-                        if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
-                            && can_have_upright_body(sel_height, sel_min_foot, r + origin)
-                        {
-                            recovered.push(Head {
-                                bounds: r,
-                                hull: h.to_vec(),
-                                roundness,
-                            });
-                        }
-                    }
-                }
-            }
+            let mut f = slot.lock().unwrap_or_else(|e| e.into_inner());
+            recover(&mut f, worker);
+        };
+        scratch
+            .pool
+            .as_ref()
+            .unwrap()
+            .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
+    } else {
+        for f in fragments {
+            recover(f, &mut scratch.workers[0]);
         }
     }
     let mut heads: Vec<Head> = Vec::with_capacity(head_slots.len());
@@ -1927,8 +1876,8 @@ fn visit(
     for slot in head_slots {
         match slot {
             HeadSlot::Direct(h) => push_unique_head(h),
-            HeadSlot::Recover { recovered, .. } => {
-                for h in recovered {
+            HeadSlot::Recover(f) => {
+                for h in f.recovered {
                     push_unique_head(h);
                 }
             }
@@ -2155,6 +2104,16 @@ mod tests {
     }
 
     #[test]
+    fn a_brightened_seam_does_not_pull_the_gold_axis_sideways() {
+        let mut frame = fixture("skin-gold-cardboard-seam");
+        for v in &mut frame.bgr {
+            *v = v.saturating_add(2);
+        }
+        let m = detect_skin(&frame, None, 0.5, true).unwrap();
+        assert!((m.x - 338.).abs() <= 1. && m.y == 606., "({}, {})", m.x, m.y);
+    }
+
+    #[test]
     fn a_dark_shadow_touching_the_gold_foot_stays_off_the_silhouette() {
         let mut frame = fixture("skin-gold-play");
         for dx in 0..77 {
@@ -2207,7 +2166,8 @@ mod tests {
         assert!(detect_skin(&frame, Some(&support), 0.5, true).is_none());
         support[(649 + 10) * frame.width + 166] = 255;
         let m = detect_skin(&frame, Some(&support), 0.5, true).unwrap();
-        assert_eq!((m.x, m.y), (166., 649.));
+        // The two off-centre support pixels do not move the upright axis.
+        assert_eq!((m.x, m.y), (164.5, 649.));
         assert!(m.support_points.is_empty());
 
         // The same two support samples must not bridge a one-row break.
