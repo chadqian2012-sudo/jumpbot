@@ -1918,10 +1918,10 @@ fn visit(
         })
         .collect();
     for (backdrop, shade) in [(false, false), (true, false), (false, true)] {
-        if (backdrop || shade) && (!allow_backdrop || !selection.matches.is_empty()) {
-            // Only a separate gold head with platform evidence can still
-            // establish an upright pawn or expose a second one.
-            if support.is_none() || selection.matches.len() > 1 {
+        let restricted = !allow_backdrop || !selection.matches.is_empty();
+        if shade || (backdrop && restricted) {
+            // Restricted recovery needs a separate gold head and platform support.
+            if selection.matches.len() > 1 || (restricted && support.is_none()) {
                 break;
             }
             work.retain_mut(|slot| {
@@ -1958,9 +1958,6 @@ fn visit(
             };
             let mut original_found = false;
             if shade {
-                if !gold_material(sample) {
-                    return;
-                }
                 // Downsampling can erase the shaded flank of a metallic pawn.
                 // Resample only luminance on the shaded half of the same head.
                 let h = item.head.bounds;
