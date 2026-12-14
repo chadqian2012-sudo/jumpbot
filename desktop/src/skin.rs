@@ -1270,8 +1270,8 @@ impl Scene<'_> {
         let gold = gold_material(sample);
         let mut foot_x = center_x(b);
         if gold {
-            // A seam can join the body. Keep blended pixels on the pawn's
-            // side of the yellow-channel midpoint with the surface below.
+            // Allow one mixed row next to the gold body. Sampling beyond the
+            // contour can mistake an entire strip of tape for the foot.
             let cx = round(center_x(h));
             let left = (cx - rows).max(b.x) as usize;
             let right = (cx + rows + 1).min(b.br().x) as usize;
@@ -1279,17 +1279,19 @@ impl Scene<'_> {
                 let offset = y as usize * self.lab.cols;
                 &self.lab_b[offset + left..offset + right]
             };
-            let floor = band(b.br().y + 1);
+            let body = colour[2] - f64::from(LAB_NOISE);
             let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
                 band(y)
                     .iter()
-                    .zip(floor)
-                    .filter(|&(&v, &below)| {
-                        let drop = colour[2] - f64::from(v);
-                        drop <= f64::from(LAB_NOISE) || drop <= f64::from(v) - f64::from(below)
+                    .zip(band(y + 1))
+                    .zip(band(y - 1))
+                    .filter(|&((&v, &below), &above)| {
+                        f64::from(v) >= body
+                            || (f64::from(above) >= body
+                                && 2. * f64::from(v) >= colour[2] + f64::from(below))
                     })
                     .count()
-                    > floor.len() / 2
+                    > (right - left) / 2
             });
             // A narrow fragment can end inside the shaded body. Retry the full
             // contour only when the same material continues below the tip.
