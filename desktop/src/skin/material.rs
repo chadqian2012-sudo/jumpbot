@@ -1161,6 +1161,7 @@ pub(super) fn visit_bodies(
     sample: &Material,
     cached_mat: &mut Option<CachedMaterial>,
     backdrop: bool,
+    shade: bool,
     mut original_found: bool,
     sel_height: i32,
     sel_min_foot: f64,
@@ -1188,6 +1189,7 @@ pub(super) fn visit_bodies(
     let width = (round(d * 0.14) | 1).max(3);
     let mut planes = Vec::new();
     let mut material_count = 0;
+    let mut shaded_body = None;
     if backdrop {
         let Some(cache) = cached_mat.as_ref() else {
             return;
@@ -1257,6 +1259,7 @@ pub(super) fn visit_bodies(
         }
         material_count = planes.len();
         if can_have_substantial {
+            shaded_body = shade.then_some(sub);
             texture_planes(
                 lab.cols,
                 lab_l,
@@ -1329,6 +1332,9 @@ pub(super) fn visit_bodies(
     // An accepted original rules out all repairs for this head. Still visit
     // every original above so competing silhouettes keep their usual order.
     if repair > 3 && !original_found {
+        // A flat gold flank can lack texture. Repair its existing material
+        // component in isolation so the platform edge cannot join it.
+        planes.extend(shaded_body);
         for (rel_idx, plane) in planes[material_count..].iter().enumerate() {
             if plane.is_empty()
                 || planes[material_count..material_count + rel_idx]
