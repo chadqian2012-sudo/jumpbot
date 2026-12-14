@@ -1766,7 +1766,7 @@ fn visit(
                     });
                 }
                 let solid = solidity >= HEAD_SOLIDITY;
-                if !maybe_head || (!solid && !allow_backdrop) {
+                if !maybe_head || (!solid && !allow_backdrop && support.is_none()) {
                     return;
                 }
                 let roundness = circularity(h, area);
@@ -1780,8 +1780,8 @@ fn visit(
                             }));
                         }
                     }
-                    // A broken round edge can only seed a gold material search.
-                    // The recovered head must meet the same limits as a direct one.
+                    // A distant horizontal shape can block backdrop recovery, but
+                    // a broken edge still needs a complete gold head and upright body.
                     (2, true) | (1, false) => {
                         let duplicate = head_slots.iter().position(|slot| {
                             matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
@@ -1918,9 +1918,24 @@ fn visit(
         })
         .collect();
     for (backdrop, shade) in [(false, false), (true, false), (false, true)] {
-        // Never retry a complete or ambiguous selection.
         if (backdrop || shade) && (!allow_backdrop || !selection.matches.is_empty()) {
-            break;
+            // Only a separate gold head with platform evidence can still
+            // establish an upright pawn or expose a second one.
+            if support.is_none() || selection.matches.len() > 1 {
+                break;
+            }
+            work.retain_mut(|slot| {
+                let item = slot.get_mut().unwrap();
+                let head = item.head.bounds + origin;
+                item.sample.as_ref().is_some_and(gold_material)
+                    && selection
+                        .matches
+                        .iter()
+                        .all(|(h, _)| (*h & head).area() == 0)
+            });
+            if work.is_empty() {
+                break;
+            }
         }
         let n_head_threads = if use_pool {
             pool_threads.min(work.len()).max(1)
