@@ -1270,18 +1270,26 @@ impl Scene<'_> {
         let gold = gold_material(sample);
         let mut foot_x = center_x(b);
         if gold {
-            // A cardboard seam can join the body. Follow the body's yellow
-            // channel down its centre, ignoring short antialiased fringes.
+            // A seam can join the body. Keep blended pixels on the pawn's
+            // side of the yellow-channel midpoint with the surface below.
             let cx = round(center_x(h));
             let left = (cx - rows).max(b.x) as usize;
             let right = (cx + rows + 1).min(b.br().x) as usize;
-            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+            let band = |y: i32| {
                 let offset = y as usize * self.lab.cols;
-                let band = &self.lab_b[offset + left..offset + right];
-                band.iter()
-                    .filter(|&&v| f64::from(v) >= colour[2] - 2.)
+                &self.lab_b[offset + left..offset + right]
+            };
+            let floor = band(b.br().y + 1);
+            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+                band(y)
+                    .iter()
+                    .zip(floor)
+                    .filter(|&(&v, &below)| {
+                        let drop = colour[2] - f64::from(v);
+                        drop <= f64::from(LAB_NOISE) || drop <= f64::from(v) - f64::from(below)
+                    })
                     .count()
-                    > band.len() / 2
+                    > floor.len() / 2
             });
             // A narrow fragment can end inside the shaded body. Retry the full
             // contour only when the same material continues below the tip.
@@ -1291,12 +1299,20 @@ impl Scene<'_> {
                     let p = &self.lab.pixels[last + x];
                     (1..=2).all(|dy| same_lab(p, &self.lab.pixels[last + x + dy * self.lab.cols]))
                 });
-                if continues.count() > (right - left) / 2 {
+                // A flat platform can share the foot colour. Only a continuing
+                // body has shading across the same strip below the contour.
+                if continues.count() > (right - left) / 2
+                    && (1..=2).any(|dy| {
+                        let start = last + dy * self.lab.cols;
+                        let row = &self.lab.pixels[start + left..start + right];
+                        row.iter().any(|p| !same_lab(p, &row[row.len() / 2]))
+                    })
+                {
                     return false;
                 }
             }
             let tail = heel.map_or(0, |y| b.br().y - y - 1);
-            if tail * 2 >= rows {
+            if tail > 1 {
                 b.height -= tail;
                 if !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin) {
                     return false;
@@ -2263,7 +2279,7 @@ mod tests {
         let mut small = cfg.clone();
         small.0["window_ref_width"] = 360.into();
         small.0["window_ref_height"] = 684.into();
-        // Exact shapes recorded from the pre-migration C++ implementation.
+        // Preserve the original masks except for tape at rows 606–608 of the seam.
         for (name, foot, bounds, crc) in [
             (
                 "skin-gold-cardboard-bonus",
@@ -2273,9 +2289,9 @@ mod tests {
             ),
             (
                 "skin-gold-cardboard-seam",
-                (338., 609.),
-                (318, 499, 40, 110),
-                0x929453b4,
+                (338., 606.),
+                (318, 499, 40, 107),
+                0xf7712a50,
             ),
         ] {
             let frame = fixture(name)

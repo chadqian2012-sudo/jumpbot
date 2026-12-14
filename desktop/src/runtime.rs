@@ -1893,23 +1893,27 @@ mod tests {
                     let act_piece = actual["piece"].as_object().unwrap();
                     // Independently measured torso centres where the old box
                     // included part of the platform or lost a shaded edge.
+                    let mut bbox = orig_piece["bbox"].clone();
+                    let mut foot_y = orig_piece["y"].as_f64().unwrap();
                     let expected_x = match name {
-                        "skin-gold-cardboard.png" => json!(390.5),
+                        "skin-gold-cardboard.png" => {
+                            // The last three rows of the old box were tape.
+                            bbox = json!([371, 534, 41, 107]);
+                            foot_y = 641.;
+                            json!(390.5)
+                        }
                         "skin-gold-narrow-pylon.png" => json!(164.5),
                         "skin-gold-yellow-badge.png" => json!(364.5),
                         "skin-gold-yellow-platform.png" => json!(357.0),
                         _ => orig_piece["x"].clone(),
                     };
                     assert_eq!(act_piece["x"], expected_x, "{name} piece.x {backend}");
-                    assert_eq!(
-                        act_piece["bbox"], orig_piece["bbox"],
-                        "{name} piece.bbox {backend}"
-                    );
+                    assert_eq!(act_piece["bbox"], bbox, "{name} piece.bbox {backend}");
                     assert_eq!(
                         act_piece["source"], orig_piece["source"],
                         "{name} piece.source {backend}"
                     );
-                    let expected_y = orig_piece["y"].as_f64().unwrap() - expected_y_shift;
+                    let expected_y = foot_y - expected_y_shift;
                     let actual_y = act_piece["y"].as_f64().unwrap();
                     assert!(
                         (actual_y - expected_y).abs() <= 0.05,
