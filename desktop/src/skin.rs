@@ -1033,6 +1033,12 @@ fn gold_material(sample: &material::Material) -> bool {
         && (sample.colour[1] - 128.).abs() <= sample.tolerance
 }
 
+const LAB_NOISE: u8 = 2;
+
+fn same_lab(p: &[u8; 3], q: &[u8; 3]) -> bool {
+    (0..3).all(|i| p[i].abs_diff(q[i]) <= LAB_NOISE)
+}
+
 struct Scene<'a> {
     lab: material::LabView<'a>,
     lab_l: &'a [u8],
@@ -1058,24 +1064,84 @@ impl Scene<'_> {
         let right = (x + 5).min(self.width);
         let y = body.br().y + self.top;
         if gold {
-            // Check through the second support row, even when the contour
-            // ends short. Resampling can leave two fringe rows or speckles.
+            // Check through the second support row even if the contour ends short.
             let end = (body.br().y + offsets[1]).min(self.lab.rows as i32);
             let mut empty = 0;
             for row in body.y + body.height / 4..end {
-                let line = &self.lab.pixels[row as usize * self.lab.cols..][..self.lab.cols];
+                let start = row as usize * self.lab.cols;
+                let line = &self.lab.pixels[start..][..self.lab.cols];
                 let strip = &line[left as usize..right as usize];
                 let far = line.len() - 3;
-                let matches = |p: &[u8; 3], bg: &[u8; 3]| (0..3).all(|i| p[i].abs_diff(bg[i]) <= 2);
-                let agree = matches(&line[2], &line[far]);
-                // An object may cover one margin. Each clear side needs its own majority.
-                let is_background = |edge: usize| {
+                let agree = same_lab(&line[2], &line[far]);
+                let mut exposed = false;
+                for edge in [2, far] {
+                    // An object may cover one margin. Never pool votes across sides.
                     let index = (row + self.top) as usize * self.lab.cols + edge;
-                    (agree || self.support.is_none_or(|mask| mask[index] == 0))
-                        && strip.iter().filter(|p| matches(p, &line[edge])).count()
-                            > strip.len() / 2
-                };
-                if is_background(2) || (line[2] != line[far] && is_background(far)) {
+                    if !agree && self.support.is_some_and(|mask| mask[index] != 0) {
+                        continue;
+                    }
+                    let bg = &line[edge];
+                    exposed |= strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+
+                    // At a resampled foot, a thin gap can lose all exact background
+                    // pixels. Require open flanks and a continuous break wider than
+                    // half the support strip, allowing the contour to shift sideways.
+                    if row.abs_diff(body.br().y) <= 3
+                        && row >= 3
+                        && row as usize + 3 < self.lab.rows
+                        // The right edge is exclusive. Skip the first blended
+                        // exterior column on each side before sampling three.
+                        && body.x >= 4
+                        && body.br().x + 3 < self.width
+                        && (1..=3).all(|d| {
+                            same_lab(&line[(body.x - 1 - d) as usize], bg)
+                                && same_lab(&line[(body.br().x + d) as usize], bg)
+                        })
+                    {
+                        let mut run = 0;
+                        let (mut rise_sum, mut bright_count) = (0u16, 0u16);
+                        for (dx, p) in strip.iter().enumerate() {
+                            let i = start + left as usize + dx;
+                            let above = self.lab.pixels[i - 3 * self.lab.cols];
+                            let below = self.lab.pixels[i + 3 * self.lab.cols];
+                            // A direct gold-to-platform blend has no lightness
+                            // extremum towards the background as the yellow fades.
+                            let rise = p[0].saturating_sub(above[0].max(below[0]));
+                            let brighter =
+                                rise >= LAB_NOISE && p[0].saturating_sub(bg[0]) <= LAB_NOISE;
+                            let darker = above[0].min(below[0]).saturating_sub(p[0])
+                                > 2 * LAB_NOISE
+                                && bg[0].saturating_sub(p[0]) <= LAB_NOISE;
+                            if above[2].saturating_sub(p[2]) > 2 * LAB_NOISE
+                                && bg[2].saturating_sub(p[2]) <= LAB_NOISE
+                                && (brighter
+                                    || darker
+                                    || (same_lab(p, bg) && !same_lab(&below, bg)))
+                            {
+                                run += 1;
+                                // Resampling redistributes a bright crest across columns.
+                                // Require the same contrast on average within this run.
+                                if brighter {
+                                    rise_sum += u16::from(rise);
+                                    bright_count += 1;
+                                }
+                                if run > strip.len() / 2
+                                    && (bright_count == 0
+                                        || rise_sum > u16::from(2 * LAB_NOISE) * bright_count)
+                                {
+                                    return None;
+                                }
+                            } else {
+                                run = 0;
+                                (rise_sum, bright_count) = (0, 0);
+                            }
+                        }
+                    }
+                    if line[2] == line[far] {
+                        break;
+                    }
+                }
+                if exposed {
                     empty += 1;
                     if empty >= 3 {
                         return None;
@@ -1216,6 +1282,18 @@ impl Scene<'_> {
                     .count()
                     > band.len() / 2
             });
+            // A narrow fragment can end inside the shaded body. Retry the full
+            // contour only when the same material continues below the tip.
+            if widths[b.height as usize - 1] < rows && heel == Some(b.br().y - 1) {
+                let last = (b.br().y - 1) as usize * self.lab.cols;
+                let continues = (left..right).filter(|&x| {
+                    let p = &self.lab.pixels[last + x];
+                    (1..=2).all(|dy| same_lab(p, &self.lab.pixels[last + x + dy * self.lab.cols]))
+                });
+                if continues.count() > (right - left) / 2 {
+                    return false;
+                }
+            }
             let tail = heel.map_or(0, |y| b.br().y - y - 1);
             let lower = &widths[widths.len() / 2..];
             let overhang = b.width - lower.iter().max().copied().unwrap_or(b.width);
@@ -2131,6 +2209,13 @@ mod tests {
         let m = detect_skin(&frame, Some(&support), 0.5, true).unwrap();
         assert_eq!((m.x, m.y), (166., 649.));
         assert!(m.support_points.is_empty());
+
+        // The same two support samples must not bridge a one-row break.
+        let mut gap = frame;
+        let start = m.y as usize * gap.width * 3;
+        let pixels = gap.bgr[start..start + gap.width * 3].as_chunks_mut::<3>().0;
+        pixels.fill(pixels[2]);
+        assert!(detect_skin(&gap, Some(&support), 0.5, true).is_none());
 
         // A broad outlined platform can fill in precisely the missing rows.
         let mut frame = fixture("skin-gold-play");
