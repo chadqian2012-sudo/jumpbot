@@ -1089,10 +1089,12 @@ impl Scene<'_> {
                     if row.abs_diff(body.br().y) <= 3
                         && row >= 3
                         && row as usize + 3 < self.lab.rows
-                        && body.x >= 2
-                        && body.br().x + 2 < self.width
-                        && (0..=2).all(|d| {
-                            same_lab(&line[(body.x - d) as usize], bg)
+                        // The right edge is exclusive. Skip the first blended
+                        // exterior column on each side before sampling three.
+                        && body.x >= 4
+                        && body.br().x + 3 < self.width
+                        && (1..=3).all(|d| {
+                            same_lab(&line[(body.x - 1 - d) as usize], bg)
                                 && same_lab(&line[(body.br().x + d) as usize], bg)
                         })
                     {
