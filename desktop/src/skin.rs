@@ -2003,6 +2003,7 @@ fn visit(
                 sample,
                 &mut item.cached_mat,
                 backdrop,
+                shade,
                 original_found,
                 sel_height,
                 sel_min_foot,
