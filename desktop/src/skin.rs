@@ -1270,18 +1270,28 @@ impl Scene<'_> {
         let gold = gold_material(sample);
         let mut foot_x = center_x(b);
         if gold {
-            // A cardboard seam can join the body. Follow the body's yellow
-            // channel down its centre, ignoring short antialiased fringes.
+            // Allow one mixed row next to the gold body. Sampling beyond the
+            // contour can mistake an entire strip of tape for the foot.
             let cx = round(center_x(h));
             let left = (cx - rows).max(b.x) as usize;
             let right = (cx + rows + 1).min(b.br().x) as usize;
-            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+            let band = |y: i32| {
                 let offset = y as usize * self.lab.cols;
-                let band = &self.lab_b[offset + left..offset + right];
-                band.iter()
-                    .filter(|&&v| f64::from(v) >= colour[2] - 2.)
+                &self.lab_b[offset + left..offset + right]
+            };
+            let body = colour[2] - f64::from(LAB_NOISE);
+            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+                band(y)
+                    .iter()
+                    .zip(band(y + 1))
+                    .zip(band(y - 1))
+                    .filter(|&((&v, &below), &above)| {
+                        f64::from(v) >= body
+                            || (f64::from(above) >= body
+                                && 2. * f64::from(v) >= colour[2] + f64::from(below))
+                    })
                     .count()
-                    > band.len() / 2
+                    > (right - left) / 2
             });
             // A narrow fragment can end inside the shaded body. Retry the full
             // contour only when the same material continues below the tip.
@@ -1291,12 +1301,20 @@ impl Scene<'_> {
                     let p = &self.lab.pixels[last + x];
                     (1..=2).all(|dy| same_lab(p, &self.lab.pixels[last + x + dy * self.lab.cols]))
                 });
-                if continues.count() > (right - left) / 2 {
+                // A flat platform can share the foot colour. Only a continuing
+                // body has shading across the same strip below the contour.
+                if continues.count() > (right - left) / 2
+                    && (1..=2).any(|dy| {
+                        let start = last + dy * self.lab.cols;
+                        let row = &self.lab.pixels[start + left..start + right];
+                        row.iter().any(|p| !same_lab(p, &row[row.len() / 2]))
+                    })
+                {
                     return false;
                 }
             }
             let tail = heel.map_or(0, |y| b.br().y - y - 1);
-            if tail * 2 >= rows {
+            if tail > 1 {
                 b.height -= tail;
                 if !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin) {
                     return false;
@@ -1766,7 +1784,7 @@ fn visit(
                     });
                 }
                 let solid = solidity >= HEAD_SOLIDITY;
-                if !maybe_head || (!solid && !allow_backdrop) {
+                if !maybe_head || (!solid && !allow_backdrop && support.is_none()) {
                     return;
                 }
                 let roundness = circularity(h, area);
@@ -1780,8 +1798,8 @@ fn visit(
                             }));
                         }
                     }
-                    // A broken round edge can only seed a gold material search.
-                    // The recovered head must meet the same limits as a direct one.
+                    // A distant horizontal shape can block backdrop recovery, but
+                    // a broken edge still needs a complete gold head and upright body.
                     (2, true) | (1, false) => {
                         let duplicate = head_slots.iter().position(|slot| {
                             matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
@@ -1918,9 +1936,24 @@ fn visit(
         })
         .collect();
     for (backdrop, shade) in [(false, false), (true, false), (false, true)] {
-        // Never retry a complete or ambiguous selection.
-        if (backdrop || shade) && (!allow_backdrop || !selection.matches.is_empty()) {
-            break;
+        let restricted = !allow_backdrop || !selection.matches.is_empty();
+        if shade || (backdrop && restricted) {
+            // Restricted recovery needs a separate gold head and platform support.
+            if selection.matches.len() > 1 || (restricted && support.is_none()) {
+                break;
+            }
+            work.retain_mut(|slot| {
+                let item = slot.get_mut().unwrap();
+                let head = item.head.bounds + origin;
+                item.sample.as_ref().is_some_and(gold_material)
+                    && selection
+                        .matches
+                        .iter()
+                        .all(|(h, _)| (*h & head).area() == 0)
+            });
+            if work.is_empty() {
+                break;
+            }
         }
         let n_head_threads = if use_pool {
             pool_threads.min(work.len()).max(1)
@@ -1943,9 +1976,6 @@ fn visit(
             };
             let mut original_found = false;
             if shade {
-                if !gold_material(sample) {
-                    return;
-                }
                 // Downsampling can erase the shaded flank of a metallic pawn.
                 // Resample only luminance on the shaded half of the same head.
                 let h = item.head.bounds;
@@ -1991,6 +2021,7 @@ fn visit(
                 sample,
                 &mut item.cached_mat,
                 backdrop,
+                shade,
                 original_found,
                 sel_height,
                 sel_min_foot,
@@ -2250,7 +2281,7 @@ mod tests {
         let mut small = cfg.clone();
         small.0["window_ref_width"] = 360.into();
         small.0["window_ref_height"] = 684.into();
-        // Exact shapes recorded from the pre-migration C++ implementation.
+        // Preserve the original masks except for tape at rows 606–608 of the seam.
         for (name, foot, bounds, crc) in [
             (
                 "skin-gold-cardboard-bonus",
@@ -2260,9 +2291,9 @@ mod tests {
             ),
             (
                 "skin-gold-cardboard-seam",
-                (338., 609.),
-                (318, 499, 40, 110),
-                0x929453b4,
+                (338., 606.),
+                (318, 499, 40, 107),
+                0xf7712a50,
             ),
         ] {
             let frame = fixture(name)
