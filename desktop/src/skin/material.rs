@@ -250,6 +250,7 @@ pub(super) fn recover_heads(
     lab: LabView<'_>,
     fragment: &[Point],
     b: Rect,
+    gold_only: bool,
     morph_scratch: &mut Vec<u64>,
     region_scratch: &mut RegionScratch,
     mat_scratch: &mut MaterialScratch,
@@ -258,6 +259,9 @@ pub(super) fn recover_heads(
     else {
         return Vec::new();
     };
+    if gold_only && !gold_material(&sample) {
+        return Vec::new();
+    }
     let pad = (f64::from(b.width.max(b.height)) * 0.4).ceil() as i32;
     let roi = Rect::new(b.x - pad, b.y - pad, b.width + 2 * pad, b.height + 2 * pad)
         & Rect::new(0, 0, lab.cols as i32, lab.rows as i32);
