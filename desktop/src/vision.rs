@@ -2902,6 +2902,13 @@ fn find_target(
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
+        let roof_midpoint = |apex: usize, bottom: usize, ink| {
+            let mut end = bottom.saturating_sub(gap);
+            while end < bottom + gap && bg_dist(pixel(apex, end + 1), ink) <= 8 {
+                end += 1;
+            }
+            (chosen.top_y + end as f64) * 0.5
+        };
         if wb.is_white_block {
             // Follow the top surface itself. Clipping can shorten its fitted
             // width, while protruding sides can extend it beyond both corners.
@@ -2963,11 +2970,7 @@ fn find_target(
                     let lower_edge = |x, y: usize| y + gap < by + bh
                         && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
                     let y = if lower_edge(apex, bottom) {
-                        let mut end = bottom.saturating_sub(gap);
-                        while end < bottom + gap && on_face(apex, end + 1) {
-                            end += 1;
-                        }
-                        (chosen.top_y + end as f64) * 0.5
+                        roof_midpoint(apex, bottom, ink)
                     } else {
                         // A curved front can hide the tip. Off axis, require both corners,
                         // a continuous lower slope and solid pixels down the center.
@@ -3091,6 +3094,35 @@ fn find_target(
                 chosen.dot = Some(dot);
             }
         }
+
+        // The pawn's halo can join the near edge and truncate the fitted roof.
+        // Check the opposite flank against the visible front edge and jump axis.
+        let mid = chosen.top_y + (flank + 0.5) * slope;
+        let bottom = (2. * mid - chosen.top_y).round() as usize;
+        if chosen.dot.is_none() && !needs_marker && selected.model == "diamond"
+            && (bx as f64..(bx + bw) as f64).contains(&piece.x) && dx > flank
+            && chosen.y + (gap as f64) < mid && (mid - axis_y).abs() <= gap as f64
+            && bottom + gap < frame.height
+        {
+            let ink = pixel(apex, by + gap);
+            let far = if piece.x < chosen.x { bx + bw - 1 - gap } else { bx + gap };
+            let front = pixel(apex, bottom + gap);
+            if bg_dist(pixel(far, mid.round() as usize), ink) <= 8
+                && bg_dist(pixel(apex, bottom - gap), ink) <= 8
+                && visible(apex, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
+            {
+                // A fitted background can differ from the real sky in a notch.
+                if (by + gap..=bottom - gap).any(|y| bg_dist(pixel(apex, y), ink) > 8) {
+                    return Ok(TargetSelection::Ambiguous);
+                }
+                let y = roof_midpoint(apex, bottom, ink);
+                if !reachable(chosen.x, y) {
+                    return Ok(TargetSelection::Ambiguous);
+                }
+                chosen.y = y;
+                chosen.top_width = 2. * (y - chosen.top_y) / slope;
+            }
+        }
     }
     if needs_marker && chosen.dot.is_none() {
         return Ok(TargetSelection::Ambiguous);
@@ -3183,28 +3215,16 @@ pub(crate) fn ripple_ring_score(
             valid_samples += 1;
 
             let p = curr_px[yi * w + xi];
-            let mut is_arc = false;
-            if is_bright_neutral(p, yi) {
-                // Verify radial thinness (<= 5 px): at least one of inner/outer +/- 6 px is non-bright.
-                let mut non_bright_nbr = false;
-                for dr in [-6.0, 6.0] {
-                    let nx = (piece.x + (rx + dr * scale_x) * ca).round() as isize;
-                    let ny = (piece.y + ((rx + dr * scale_x) * slope) * sa).round() as isize;
-                    if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
-                        non_bright_nbr = true;
-                        break;
-                    }
-                    let np = curr_px[ny as usize * w + nx as usize];
-                    if !is_bright_neutral(np, ny as usize) {
-                        non_bright_nbr = true;
-                        break;
-                    }
-                }
-                if non_bright_nbr {
-                    is_arc = true;
-                    static_hits += 1;
-                }
-            }
+            // A broad white panel has a dark neighbour on just one side of its edge.
+            let is_arc = is_bright_neutral(p, yi)
+                && [-6.0, 6.0].into_iter().all(|dr| {
+                    let radius = rx + dr * scale_x;
+                    let nx = (piece.x + radius * ca).round() as isize;
+                    let ny = (piece.y + radius * slope * sa).round() as isize;
+                    nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h
+                        || !is_bright_neutral(curr_px[ny as usize * w + nx as usize], ny as usize)
+                });
+            static_hits += usize::from(is_arc);
 
             let mut is_temporal = false;
             if let Some(prev) = prev_px {
