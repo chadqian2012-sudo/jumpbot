@@ -576,7 +576,7 @@ impl Landing {
         if now < *until {
             return true;
         }
-        self.error = Some("等待本跳的窗口参考截图超过 15 秒".into());
+        self.error = Some("窗口重叠，持续 15 秒仍未确认落地".into());
         false
     }
 
@@ -1252,13 +1252,19 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":""}),
             );
             let button = (session, dead);
-            if pressed_button != Some(button) {
+            if pressed_button == Some(button) {
+                attempts += 1;
+                if attempts >= retry_limit {
+                    return Err("开始/重玩按钮持续未消失".into());
+                }
+            } else {
                 match game
                     .press(&w, g, (p[0] / f.width as f64, rows.fraction(p[1])), 60.)?
                     .0
                 {
                     PressOutcome::Sent => {
                         pressed_button = Some(button);
+                        attempts = 0;
                         score_window = None;
                     }
                     PressOutcome::WindowChanged | PressOutcome::Suppressed => {
@@ -1271,10 +1277,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         continue;
                     }
                 }
-            }
-            attempts += 1;
-            if attempts >= retry_limit {
-                return Err("开始/重玩按钮持续未消失".into());
             }
             game.ctl.sleep(g, ms(1400.));
             window = Some((w, g));
@@ -1323,7 +1325,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         };
-        pressed_button = None;
+        if pressed_button.take().is_some() {
+            attempts = 0;
+        }
         let pair = d.aim().zip(d.target.as_ref());
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
@@ -2025,7 +2029,7 @@ mod tests {
         assert!(!landing.wait_for_reference(true, &mut deadline, at(15000)));
         assert_eq!(
             landing.pause_reason(0),
-            Some("等待本跳的窗口参考截图超过 15 秒")
+            Some("窗口重叠，持续 15 秒仍未确认落地")
         );
     }
 
