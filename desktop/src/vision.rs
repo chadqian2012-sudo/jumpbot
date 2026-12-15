@@ -2176,14 +2176,22 @@ fn visible_bottle_lid(
     mask.clear();
     for y in top..top + h {
         for x in left..left + w {
-            let p = pixels[y as usize * frame.width + x as usize];
-            // The game's neutral grey centre disc can interrupt a white face.
+            let pixel = |row: i32| pixels[row as usize * frame.width + x as usize];
+            let p = pixel(y);
             let light = *p.iter().min().unwrap();
-            let painted = light >= 245 && p.iter().all(|&v| v - light <= 2)
-                && ink.is_some_and(|(dx, dy, radius)| {
-                    (f64::from(x) - dx).hypot((f64::from(y) - dy) / slope) <= radius
-                });
-            mask.push(u8::from(light >= 253 || painted));
+            let lid = light >= 253 || (light >= 245 && p.iter().all(|&v| v - light <= 2)
+                && ink.is_some_and(|(cx, cy, radius)| {
+                    let dy = f64::from(y) - cy;
+                    let inside = |row: f64| (f64::from(x) - cx).hypot(row / slope) <= radius;
+                    // A resampled row can straddle the disc. Count its inner half
+                    // only between the grey core and an intact white lid.
+                    let step = if dy > 0. { 1 } else { -1 };
+                    inside(dy) || (light > INK_WHITE_MIDPOINT && inside(dy.abs() - 0.5)
+                        && y > top && y + 1 < top + h
+                        && pixel(y - step).iter().all(|v| (245..=INK_WHITE_MIDPOINT).contains(v))
+                        && pixel(y + step).iter().all(|&v| v >= 253))
+                }));
+            mask.push(u8::from(lid));
         }
     }
     let regions = Mask::from_pixels(mask, w as usize, h as usize).regions_with(scratch.region);
@@ -4281,6 +4289,25 @@ mod tests {
         }
         vision.reset_prior();
         assert!(vision.detect(&settled).unwrap().target.is_none());
+    }
+
+    #[test]
+    fn a_blended_lid_row_needs_ink_inside_and_white_outside() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/bottle-shadow/holdout.png");
+        let mut frame = Frame::read(&path).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        let dot = vision.detect(&frame).unwrap().target.unwrap().dot.unwrap();
+        // The fixture's vertical transition is 255, 253, 249 from outside in.
+        for (outer, edge, inner, intact) in [(255, 252, 249, true), (252, 252, 249, false),
+                                             (255, 252, 255, false), (255, 220, 249, false)] {
+            for (row, value) in (498..).zip([outer, edge, inner]) {
+                frame.bgr.as_chunks_mut::<3>().0[row * frame.width + 388] = [value; 3];
+            }
+            vision.reset_prior();
+            let target = vision.detect(&frame).unwrap().target;
+            assert_eq!(target.map(|t| t.dot), intact.then_some(Some(dot)));
+        }
     }
 
     #[test]
