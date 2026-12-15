@@ -560,7 +560,9 @@ struct Landing {
     score_ms: f64,
 }
 impl Landing {
-    // The deadline belongs to one in-flight PrintWindow call, across settle passes.
+    const REFERENCE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    // All reference reads for the same unresolved landing share one deadline.
     fn wait_for_reference(
         &mut self,
         pending: bool,
@@ -570,7 +572,7 @@ impl Landing {
         if !pending {
             return false;
         }
-        let until = deadline.get_or_insert_with(|| now + Duration::from_secs(15));
+        let until = deadline.get_or_insert_with(|| now + Self::REFERENCE_TIMEOUT);
         if now < *until {
             return true;
         }
@@ -1147,7 +1149,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"));
     let mut residual_agent = ResidualAgent::default();
     let mut attempts = 0;
-    let mut rejects = 0;
+    let retry_limit = cfg.i("detect_retry_limit");
+    let current = |w: &Window| -> Result<bool> {
+        Ok(w.still_current()? && (o.background || w.is_foreground()))
+    };
     let mut missing_under_overlay = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
     let mut last_error = None;
@@ -1174,21 +1179,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             .as_ref()
             .map_or_else(|| game.ctl.generation(), |(_, g)| *g);
         let interrupted = game.ctl.guard(g, true).is_err();
-        let valid_current = if interrupted {
-            false
-        } else {
-            match window.as_ref() {
-                Some((w, _)) => w.still_current()? && (o.background || w.is_foreground()),
-                None => false,
-            }
-        };
-        if interrupted || !valid_current {
+        if interrupted || !matches!(window.as_ref(), Some((w, _)) if current(w)?) {
             missing_under_overlay = None;
             baseline = true;
             previous_confirm = None;
             ripple_wait_start = None;
             attempts = 0;
-            rejects = 0;
             ema = 0.;
             last_error = None;
             let timeout = if interrupted {
@@ -1213,7 +1209,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             break End::Finished("达到最长运行时间");
         }
         if !warned && clock.saturating_sub(last_progress) >= sec(90.) {
-            eprintln!("已有 90 秒未完成一跳，请检查窗口");
+            eprintln!("已有 90 秒未完成一跳，请查看当前状态。");
             warned = true;
         }
         let rows = match game.recognition_frame_into(&w, &mut f) {
@@ -1228,7 +1224,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 previous_confirm = None;
                 ripple_wait_start = None;
                 baseline = true;
-                attempts = 0;
+                attempts += 1;
+                if attempts >= retry_limit {
+                    game.pause_for_observation(g, &reason);
+                }
                 game.vision.reset_prior();
                 game.ctl.sleep(g, ms(250.));
                 window = Some((w, g));
@@ -1263,8 +1262,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         score_window = None;
                     }
                     PressOutcome::WindowChanged | PressOutcome::Suppressed => {
-                        // Re-read the visible button. Only the outer loop can tell
-                        // whether the game window or its foreground status changed.
+                        attempts += 1;
+                        if attempts >= retry_limit && current(&w)? {
+                            game.pause_for_observation(g, "无法点击游戏按钮，请检查窗口遮挡");
+                        }
                         game.ctl.sleep(g, ms(250.));
                         window = Some((w, g));
                         continue;
@@ -1272,7 +1273,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
             }
             attempts += 1;
-            if attempts >= cfg.i("detect_retry_limit") {
+            if attempts >= retry_limit {
                 return Err("开始/重玩按钮持续未消失".into());
             }
             game.ctl.sleep(g, ms(1400.));
@@ -1289,47 +1290,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             _ => None,
         };
-        let overlay = detection
-            .as_ref()
-            .filter(|d| game.mode == CaptureMode::Screen && d.aim().is_none())
-            .and_then(|_| w.overlap(w.client_rect));
-        if let Some(overlay) = overlay {
-            // An overlap alone cannot block a readable frame. Retry an unreadable
-            // board without input.
-            if matches!(overlay, Overlay::Other(_))
-                && detection.as_ref().is_some_and(|d| d.piece.is_none())
-            {
-                let (since, tries) = missing_under_overlay.get_or_insert((Instant::now(), 0_i64));
-                let limit = cfg.i("detect_retry_limit");
-                *tries = (*tries + 1).min(limit);
-                if *tries >= limit {
-                    if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, *since) {
-                        if game.ctl.guard(g, true).is_ok() {
-                            return Err(occlusion_message(id));
-                        }
-                    }
-                    if !game.capturer.awaiting_reference(*since) {
-                        missing_under_overlay = None;
-                    }
-                }
-            } else {
-                missing_under_overlay = None;
-            }
-            previous_confirm = None;
-            ripple_wait_start = None;
-            attempts = 0;
-            rejects = 0;
-            baseline = true;
-            game.vision.reset_prior();
-            game.report(
-                "acquiring",
-                json!({"game_state":"acquiring","stop_reason":""}),
-            );
-            game.ctl.sleep(g, ms(300.));
-            window = Some((w, g));
-            continue;
-        }
-        missing_under_overlay = None;
         let mut dark_score = None;
         let detection = detection.filter(|d| match state {
             ScreenState::Board => true,
@@ -1340,6 +1300,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             _ => false,
         });
         let Some(d) = detection else {
+            missing_under_overlay = None;
             let (phase, reason) = match state {
                 ScreenState::ResultPending => ("result_pending", "正在结算，等待重玩按钮出现。"),
                 ScreenState::SkinModal => ("blocked_modal", "请在游戏中关闭获得新皮肤提示。"),
@@ -1363,7 +1324,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         };
         pressed_button = None;
-        if baseline {
+        let pair = d.aim().zip(d.target.as_ref());
+        let overlay = pair.is_none()
+            && game.mode == CaptureMode::Screen
+            && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
+        if overlay {
+            baseline = true;
+            game.vision.reset_prior();
+        } else if baseline {
             let score = dark_score.or_else(|| game.screen.score(&f, cfg));
             if score_window.replace(session) == Some(session) {
                 records.resync_same_game(score);
@@ -1372,17 +1340,37 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             baseline = false
         }
-        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":"playing","stop_reason":"","score":records.prev}));
+        let game_state = if d.piece.is_none() {
+            "missing_piece"
+        } else if pair.is_none() {
+            "missing_target"
+        } else {
+            "playing"
+        };
+        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":game_state,"stop_reason":"","score":records.prev}));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
-        let pair = d.aim().zip(d.target.as_ref());
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
-            game.vision.retry_piece();
+            if !overlay {
+                game.vision.retry_piece();
+            }
             attempts += 1;
-            if attempts < cfg.i("detect_retry_limit") {
+            // An overlap can explain missing pixels, never replenish the retry budget.
+            let mut retry = attempts < retry_limit;
+            if !retry && d.piece.is_none() && overlay {
+                let since = *missing_under_overlay.get_or_insert_with(|| Instant::now());
+                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, since) {
+                    if game.ctl.guard(g, true).is_ok() {
+                        return Err(occlusion_message(id));
+                    }
+                }
+                retry = game.capturer.awaiting_reference(since)
+                    && Instant::now().saturating_duration_since(since) < Landing::REFERENCE_TIMEOUT;
+            }
+            if retry {
                 game.ctl.sleep(g, ms(300.));
                 window = Some((w, g));
                 continue;
@@ -1398,13 +1386,18 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
                 &f,
             );
-            if d.piece.is_none() && cfg.b("piece_skin_shape_enabled") {
+            let reason = if d.piece.is_some() {
+                "已找到棋子，无法确认下一块平台"
+            } else if cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
-            }
-            game.pause_for_observation(g, "无法可靠识别下一块平台");
+            } else {
+                "未识别到棋子，请确认棋子完整可见"
+            };
+            game.pause_for_observation(g, reason);
             window = Some((w, g));
             continue;
         };
+        missing_under_overlay = None;
         let piece = d.piece.as_ref().unwrap();
         let curr_score = dark_score.or_else(|| game.screen.score(&f, cfg));
         let prev_frame = game
@@ -1446,13 +1439,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable => {
                 attempts += 1;
-                if attempts >= cfg.i("detect_retry_limit") {
-                    if game.mode != CaptureMode::Screen
-                        || w.overlap(w.client_rect).is_none()
-                    {
-                        return Err("连续识别到的位置不稳定，已停止".into());
-                    }
-                    attempts = 0;
+                if attempts >= retry_limit {
+                    return Err("连续识别到的位置不稳定，已停止".into());
                 }
                 previous_confirm = Some(ConfirmRecord {
                     aim,
@@ -1485,7 +1473,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ripple_score
             }
         };
-        attempts = 0;
         let (axis, along_dist, cross) =
             axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
         if along_dist <= 0.
@@ -1493,14 +1480,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             || along_dist > cfg.f("max_jump_dist_ratio") * f.width as f64
             || cross / along_dist.abs().max(1.) > cfg.f("axis_max_cross_ratio") + 0.20
         {
-            rejects += 1;
-            if rejects >= cfg.i("detect_retry_limit") {
-                if game.mode != CaptureMode::Screen || w.overlap(w.client_rect).is_none() {
-                    return Err(format!(
-                        "沿轴距离或方向持续异常，已停止。本次距离 {along_dist:.1}px"
-                    ));
-                }
-                rejects = 0;
+            attempts += 1;
+            if attempts >= retry_limit {
+                return Err(format!(
+                    "沿轴距离或方向持续异常，已停止。本次距离 {along_dist:.1}px"
+                ));
             }
             previous_confirm = None;
             ripple_wait_start = None;
@@ -1508,7 +1492,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         }
-        rejects = 0;
         let (d_eff, _along, cross_vec) =
             effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
         let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
@@ -1561,8 +1544,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let actual_hold_ms = match game.jump(&w, g, hold)? {
             (PressOutcome::Sent, measured_ms) => measured_ms,
             (PressOutcome::WindowChanged, _) => {
-                // Reacquire the aim if a toolbar intercepted every press point.
-                // Only an actual window/focus change needs the startup countdown.
+                attempts += 1;
+                if attempts >= retry_limit && current(&w)? {
+                    game.pause_for_observation(g, "找不到安全按压位置，请移开遮挡");
+                }
                 previous_confirm = None;
                 ripple_wait_start = None;
                 game.ctl.sleep(g, ms(250.));
@@ -1574,6 +1559,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 continue;
             }
         };
+        attempts = 0;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
         if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);
@@ -1608,10 +1594,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
-            match game.hidden_piece_overlay(&w, land_start) {
+            let pending = match game.hidden_piece_overlay(&w, land_start) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
-                    reference_deadline = None;
+                    true
                 }
                 Some(Overlay::Other(id)) if previous_cover == Some(id) => {
                     let reason = occlusion_message(id);
@@ -1621,17 +1607,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
                 Some(Overlay::Other(id)) => {
                     previous_cover = Some(id);
-                    reference_deadline = None;
+                    true
                 }
-                None => {
-                    if !landing.wait_for_reference(
-                        game.capturer.awaiting_reference(land_start),
-                        &mut reference_deadline,
-                        Instant::now(),
-                    ) {
-                        break;
-                    }
-                }
+                None => game.capturer.awaiting_reference(land_start),
+            };
+            if !landing.wait_for_reference(pending, &mut reference_deadline, Instant::now()) {
+                break;
             }
             if let Some(frame) = landing.frame.take() {
                 game.recycle_frame(frame);

@@ -212,7 +212,9 @@ impl Console {
         }
     }
     pub fn is_charging(&self) -> bool {
-        self.mode == Mode::Live && matches!(self.phase.as_str(), "playing" | "acquiring")
+        self.mode == Mode::Live
+            && (self.phase == "playing"
+                || (self.phase == "acquiring" && self.status["game_state"] == "playing"))
     }
     pub fn primary_label(&self) -> &str {
         match (self.mode, self.phase.as_str()) {
@@ -244,7 +246,7 @@ impl Console {
                         self.log(reason.to_owned())
                     }
                     "paused" => self.log("已暂停，可以切换窗口。".into()),
-                    "resuming" => self.log("正在重新获取游戏窗口。".into()),
+                    "resuming" => self.log("正在恢复，重新确认游戏画面。".into()),
                     "countdown" => self.log(format!(
                         "已找到游戏窗口，准备开始。进程 {}",
                         s["window"]["pid"]
@@ -354,13 +356,29 @@ impl Console {
     pub fn labels(&self) -> (&str, &str) {
         match self.phase.as_str() {
             "idle" => ("待机", "启动后会等待你手动打开小游戏。"),
-            "waiting_window" => ("等待游戏窗口", "请在微信里手动打开「跳一跳」。"),
+            "waiting_window" => (
+                "等待游戏窗口",
+                self.status["stop_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("请在微信里手动打开「跳一跳」。"),
+            ),
             "countdown" => ("启动倒计时", "倒计时结束后开始识别画面。"),
-            "resuming" => ("正在恢复", "重新查找窗口并采集新画面。"),
-            "paused" => ("已暂停", "现在可以切换窗口。"),
+            "resuming" => ("正在恢复", "正在重新确认游戏画面。"),
+            "paused" => (
+                "已暂停",
+                self.status["landing_pause_reason"]
+                    .as_str()
+                    .unwrap_or("现在可以切换窗口。"),
+            ),
             "pausing" => ("正在暂停", "正在等待当前按压结束。"),
             "playing" => ("运行中", "正在识别棋子与目标。"),
-            "acquiring" => ("正在识别", "正在寻找可用的游戏画面。"),
+            "acquiring" => match self.status["game_state"].as_str() {
+                Some("missing_piece") => ("未找到棋子", "已连接游戏，正在重新识别棋子。"),
+                Some("missing_target") => ("未确认落点", "已找到棋子，正在确认下一块平台。"),
+                Some("start_page" | "game_over") => ("等待开局", "正在确认开始或重玩按钮。"),
+                _ => ("正在识别", "正在核对棋子和落点。"),
+            },
             "landing" => ("正在核对落点", "本次按压已释放，正在读取落点。"),
             "capture_blocked" => (
                 "无法读取画面",
@@ -391,6 +409,9 @@ impl Console {
         }
     }
     pub fn window(&self) -> String {
+        if self.phase == "paused" {
+            return "已暂停采集".into();
+        }
         let w = &self.status["window"];
         let Some(title) = w["title"].as_str().filter(|_| {
             !matches!(
@@ -445,6 +466,13 @@ mod tests {
         let mut c = Console::new(None);
         assert!(!c.is_charging());
         c.started(false);
+        c.update(json!({"state":"acquiring","game_state":"missing_piece"}));
+        assert_eq!(c.labels().0, "未找到棋子");
+        c.update(json!({"state":"acquiring","game_state":"missing_target"}));
+        assert_eq!(c.labels().0, "未确认落点");
+        assert!(!c.is_charging());
+        c.update(json!({"state":"paused","landing_pause_reason":"无法确认下一块平台"}));
+        assert_eq!(c.labels().1, "无法确认下一块平台");
         c.update(json!({"state": "playing", "score": 2}));
         assert!(c.is_charging());
         c.update(json!({"state": "landing", "score": 2}));
