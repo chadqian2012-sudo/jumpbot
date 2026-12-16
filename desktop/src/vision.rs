@@ -2916,13 +2916,18 @@ fn find_target(
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
 
-    // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
-    // and enforce explicit white-block denial before white-dot aiming.
+    // A whole fitted row can project past both corners of a narrow diamond.
+    // Use its measured span for dots only if the row is centered and unbroken.
+    let limit = cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x;
+    let marker_row = chosen.y.round() as usize;
     let norm_bw = width / scale_x;
     let mut radius = cfg.f("center_dot_max_offset_px") * scale_x;
-    if radius > 0.0
-        && chosen.top_width <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
-        && norm_bw >= cfg.f("center_dot_min_block_width")
+    if radius > 0.0 && norm_bw >= cfg.f("center_dot_min_block_width")
+        && (chosen.top_width <= limit
+            || (diamond && bh > bw && width <= limit && !missing_tip
+                && 2. * flank + 2. >= width
+                && (by..by + bh).contains(&marker_row)
+                && (bx..bx + bw).all(|x| visible(x, marker_row))))
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
@@ -2960,7 +2965,7 @@ fn find_target(
             let clipped = (bx == 0 || bx + bw == frame.width)
                 && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
-            if selected.model == "diamond" && bw > gap && bh > gap {
+            if chosen.top_width <= limit && selected.model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
                 let ink = roof_pixel(apex, by + gap);
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
