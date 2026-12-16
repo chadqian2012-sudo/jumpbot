@@ -1447,18 +1447,25 @@ fn visit_dot_ring(
     }
 }
 
-// A resampled sticker can lose a corner. Opposite corners still span a
-// diagonal too long for an ellipse, even allowing half a pixel per edge.
+// Measure the diagonal between actual end rows. A blended side pixel can
+// widen the box by one column without changing either end of the sticker.
 fn rectangular_mark(regions: &crate::regions::RegionsRef<'_>, width: usize, id: usize) -> bool {
     let [x, y, w, h, area] = regions.stats[id];
     if area == w * h {
         return true;
     }
-    let owns = |col: i32, row: i32| regions.labels[row as usize * width + col as usize] == id as i32;
-    let (right, bottom) = (x + w - 1, y + h - 1);
+    let ends = |row: i32| {
+        let start = row as usize * width;
+        let mut cols = (x..x + w).filter(|&col| regions.labels[start + col as usize] == id as i32);
+        let left = cols.next().unwrap();
+        (left, cols.next_back().unwrap_or(left))
+    };
+    let (tl, tr) = ends(y);
+    let (bl, br) = ends(y + h - 1);
+    let across = (tr - bl).max(br - tl) + 1;
+    // Retain tapered ends and half a pixel of rounding per ellipse edge.
     let span = |d: i32| (f64::from(d - 1) / f64::from(d + 1)).powi(2);
-    ((owns(x, y) && owns(right, bottom)) || (owns(x, bottom) && owns(right, y)))
-        && span(w) + span(h) > 1.
+    across + 1 >= w && span(across) + span(h) > 1.
 }
 
 fn filled_ellipse(
