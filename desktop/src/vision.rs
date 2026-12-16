@@ -3107,7 +3107,7 @@ fn find_target(
         if one_sided && bh > bw && !missing_tip {
             let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
             if let Some(ring) = crate::special_blocks::refine_silver_pillar(frame, row_bg, piece, &chosen, roi, cfg)
-                .filter(|r| points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
+                .filter(|r| !r.obscured && points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
                     && (r.top_y - chosen.top_y).abs() <= gap as f64)
             {
                 diag.special_kind = Some(ring.kind);
@@ -3698,7 +3698,10 @@ impl Vision {
                             let [cx, cy, cw, ch] = chosen.bbox;
                             let [sx, sy, sw, sh] = spec.block.bbox;
                             let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
-                            if overlaps {
+                            if overlaps && spec.obscured {
+                                d.ambiguous_target = true;
+                                recovered = true;
+                            } else if overlaps {
                                 diag.special_kind = spec.kind;
                                 diag.top_face_model = if spec.kind.is_some() { "special" } else { "center-dot" };
                                 diag.contour_pts = spec.contour;
@@ -3727,8 +3730,9 @@ impl Vision {
                             &chosen,
                             &self.cfg,
                         ) {
-                            diag.special_kind = Some(refined.kind);
-                            if chosen.dot.is_none()
+                            d.ambiguous_target = refined.obscured;
+                            diag.special_kind = (!refined.obscured).then_some(refined.kind);
+                            if !refined.obscured && chosen.dot.is_none()
                                 && (refined.kind != crate::special_blocks::SpecialKind::MedicineBottle
                                     || chosen.top_width
                                         < self.cfg.f("low_ratio_gate") * (chosen.bbox[2] as f64))

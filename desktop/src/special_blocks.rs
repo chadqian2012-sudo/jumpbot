@@ -34,6 +34,7 @@ pub struct CclResult {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SpecialDetection {
+    pub obscured: bool,
     pub kind: Option<SpecialKind>,
     pub block: Block,
     pub confidence: f64,
@@ -43,6 +44,7 @@ pub struct SpecialDetection {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SpecialRefinement {
+    pub obscured: bool,
     pub kind: SpecialKind,
     pub x: f64,
     pub y: f64,
@@ -416,7 +418,7 @@ fn detect_silver_pillar(
     roi: [usize; 4],
     face_x: Option<f64>,
     cfg: &Config,
-) -> Option<Surface> {
+) -> Option<(Surface, bool)> {
     let [rx0, ry0, rw, rh] = roi;
     let (sx, sy, _) = scale_factors(frame, cfg);
     let s_area = sx * sy;
@@ -492,10 +494,11 @@ pub(crate) fn refine_silver_pillar(
     roi: [i32; 4],
     cfg: &Config,
 ) -> Option<SpecialRefinement> {
-    let (x, y, top_y, top_width, _, confidence, contour) =
+    let ((x, y, top_y, top_width, _, confidence, contour), obscured) =
         detect_silver_pillar(frame, bg, clamp_roi(frame, roi)?, Some(chosen.x), cfg)?;
     valid_target_geometry(frame, piece, x, y, cfg).then_some(SpecialRefinement {
         kind: SpecialKind::SilverPillar,
+        obscured,
         x, y, top_y, top_width, confidence, contour,
     })
 }
@@ -509,7 +512,7 @@ fn silver_ring_pair(
     min_area: usize,
     mask: &[u8],
     highlights_only: bool,
-) -> Option<Surface> {
+) -> Option<(Surface, bool)> {
     let profile = &CATALOG.silver_pillar;
     let [rx0, ry0, rw, rh] = roi;
     let ccl = two_pass_ccl(mask, rw, rh);
@@ -530,7 +533,7 @@ fn silver_ring_pair(
         return None;
     }
 
-    let mut best: Option<Surface> = None;
+    let mut best: Option<(Surface, bool)> = None;
     let tol_x = (4.0 * sx).max(2.5);
     let tol_y = (4.0 * sy).max(2.5);
     let pad = 3usize;
@@ -557,7 +560,6 @@ fn silver_ring_pair(
             let ry = ibh as f64 / obh as f64;
             if !profile.inner_diameter_fraction.contains(&rx)
                 || !profile.inner_diameter_fraction.contains(&ry)
-                || rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry)
             {
                 continue;
             }
@@ -579,6 +581,19 @@ fn silver_ring_pair(
                 .abs()
                 .min((o_bbox_cy - i_bbox_cy).abs());
             if dx_c > tol_x || dy_c > tol_y {
+                continue;
+            }
+
+            // A bright island inside a hole is not part of the inner disc.
+            // Both central chords must belong to the same connected component.
+            let (mx, my) = (ix + ibw / 2, iy + ibh / 2);
+            let obscured = (ix + ibw / 4..ix + ibw - ibw / 4)
+                .any(|x| ccl.labels[my * rw + x] != inner.id)
+                || (iy + ibh / 4..iy + ibh - ibh / 4)
+                    .any(|y| ccl.labels[y * rw + mx] != inner.id);
+            // A cut can distort the inner bounds. Only a rejection may survive
+            // that distortion, and it still requires the concentric dark groove.
+            if !obscured && rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry) {
                 continue;
             }
 
@@ -671,15 +686,15 @@ fn silver_ring_pair(
                     cy + 0.5 * obh as f64 * ang.sin(),
                 ));
             }
-            if best.as_ref().is_none_or(|b| score > b.5) {
-                best = Some((cx, cy, top_y, top_width, bbox, score.max(conf), contour));
+            if best.as_ref().is_none_or(|(b, _)| score > b.5) {
+                best = Some(((cx, cy, top_y, top_width, bbox, score.max(conf), contour), obscured));
             }
         }
     }
 
-    best.map(|(cx, cy, top_y, tw, bbox, score, contour)| {
+    best.map(|((cx, cy, top_y, tw, bbox, score, contour), obscured)| {
         let conf = (0.7 + (score / 1000.0).min(0.28)).clamp(0.0, 0.99);
-        (cx, cy, top_y, tw, bbox, conf, contour)
+        ((cx, cy, top_y, tw, bbox, conf, contour), obscured)
     })
 }
 
@@ -812,6 +827,7 @@ fn detect_vinyl_record(
     ];
 
     Some(SpecialRefinement {
+        obscured: false,
         kind: SpecialKind::VinylRecord,
         x: cx,
         y: cy,
@@ -1706,6 +1722,7 @@ fn detect_music_box(
     // A merged component can borrow either colour from another platform.
     signature(true)?;
     Some(SpecialRefinement {
+        obscured: false,
         kind: SpecialKind::MusicBox,
         x: chosen.x,
         y: chosen.y,
@@ -1780,12 +1797,13 @@ pub fn recover_special_target(
     let roi = clamp_roi(frame, search_roi)?;
 
     let mut best: Option<SpecialDetection> = None;
-    let mut consider = |kind: Option<SpecialKind>, cand: Option<Surface>, dot| {
+    let mut consider = |kind: Option<SpecialKind>, cand: Option<Surface>, dot, obscured| {
         if let Some((cx, cy, top_y, top_width, bbox, conf, contour)) = cand {
             if !valid_target_geometry(frame, piece, cx, cy, cfg) {
                 return;
             }
             let det = SpecialDetection {
+                obscured,
                 kind,
                 block: Block {
                     x: cx,
@@ -1809,19 +1827,24 @@ pub fn recover_special_target(
         Some(SpecialKind::RubiksCube),
         detect_rubiks_cube(frame, bg, roi, piece, chosen, cfg),
         None,
+        false,
     );
     consider(
         Some(SpecialKind::ConvenienceStore),
         detect_convenience_store(frame, bg, roi, chosen, cfg),
         None,
+        false,
     );
-    consider(
-        Some(SpecialKind::SilverPillar),
-        detect_silver_pillar(frame, bg, roi, None, cfg),
-        None,
-    );
+    if let Some((ring, obscured)) = detect_silver_pillar(frame, bg, roi, None, cfg) {
+        if !obscured || chosen.is_some_and(|b| {
+            let [x, y, w, h] = b.bbox.map(f64::from);
+            (x..x + w).contains(&ring.0) && (y..y + h).contains(&ring.1)
+        }) {
+            consider(Some(SpecialKind::SilverPillar), Some(ring), None, obscured);
+        }
+    }
     if let Some((cap, dot)) = recover_capped_target(frame, bg, block_mask, roi, cfg) {
-        consider(dot.is_none().then_some(SpecialKind::MedicineBottle), Some(cap), dot);
+        consider(dot.is_none().then_some(SpecialKind::MedicineBottle), Some(cap), dot, false);
     }
 
     best
@@ -1856,6 +1879,7 @@ pub fn refine_and_classify_target(
             detect_rubiks_cube(frame, bg, roi, piece, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
+                obscured: false,
                 kind: SpecialKind::RubiksCube,
                 x: cx,
                 y: cy,
@@ -1871,6 +1895,7 @@ pub fn refine_and_classify_target(
             detect_convenience_store(frame, bg, roi, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
+                obscured: false,
                 kind: SpecialKind::ConvenienceStore,
                 x: cx,
                 y: cy,
@@ -1905,6 +1930,7 @@ pub fn refine_and_classify_target(
             .filter(|hit| has_blue_bottle_label(frame, bg, hit.0, hit.1, hit.3))
     {
         return Some(SpecialRefinement {
+            obscured: false,
             kind: SpecialKind::MedicineBottle,
             x: cx,
             y: cy,
