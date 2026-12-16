@@ -3263,9 +3263,11 @@ fn find_target(
         }
     }
     if needs_marker && chosen.dot.is_none() {
-        // A one-sided column can lose half its rim in the ordinary mask.
-        // Require both metallic rings at this apex and on the jump axis.
-        if one_sided && bh > bw && !missing_tip {
+        // A clipped rim can leave a tip too narrow to overhang the near flank.
+        // Only test the rings if that flank falls short of the projected center.
+        let clipped_rim = selected.degenerate && !selected.halo_stripped
+            && flank_y + (gap as f64) < axis_y;
+        if (one_sided || clipped_rim) && bh > bw && !missing_tip {
             let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
             if let Some(ring) = crate::special_blocks::refine_silver_pillar(frame, row_bg, piece, &chosen, roi, cfg)
                 .filter(|r| !r.obscured && points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
