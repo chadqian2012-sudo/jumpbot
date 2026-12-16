@@ -2375,6 +2375,7 @@ fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Opti
 }
 
 enum TargetSelection {
+    SilverPillar(Block),
     UnmarkedBottle(Block),
     Found {
         block: Block,
@@ -3101,6 +3102,22 @@ fn find_target(
         }
     }
     if needs_marker && chosen.dot.is_none() {
+        // A one-sided column can lose half its rim in the ordinary mask.
+        // Require both metallic rings at this apex and on the jump axis.
+        if one_sided && bh > bw && !missing_tip {
+            let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
+            if let Some(ring) = crate::special_blocks::refine_silver_pillar(frame, row_bg, piece, &chosen, roi, cfg)
+                .filter(|r| points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
+                    && (r.top_y - chosen.top_y).abs() <= gap as f64)
+            {
+                diag.special_kind = Some(ring.kind);
+                diag.top_face_model = "special";
+                diag.contour_pts = ring.contour;
+                return Ok(TargetSelection::SilverPillar(Block {
+                    x: ring.x, y: ring.y, top_y: ring.top_y, top_width: ring.top_width, ..chosen
+                }));
+            }
+        }
         return Ok(TargetSelection::Ambiguous);
     }
     Ok(TargetSelection::Found {
@@ -3627,6 +3644,7 @@ impl Vision {
                         diag.top_face_model = "ellipse";
                     }
                 }
+                TargetSelection::SilverPillar(block) => d.target = Some(block),
                 TargetSelection::Ambiguous => {
                     d.ambiguous_target = true;
                     d.target = None;

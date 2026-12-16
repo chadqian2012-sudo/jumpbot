@@ -458,6 +458,14 @@ fn detect_silver_pillar(
         return None;
     }
 
+    // Resampling can join the rim to a vertical wall through a one- or
+    // two-pixel fringe. Separate those slivers before labelling the rings.
+    for row in mask.chunks_exact_mut(rw) {
+        for run in row.split_mut(|&v| v == 0).filter(|run| run.len() <= 2) {
+            run.fill(0);
+        }
+    }
+
     let match_rings = |mask: &[u8], highlights_only| {
         silver_ring_pair(frame, roi, face_x, sx, sy, min_area, mask, highlights_only)
     };
@@ -473,6 +481,22 @@ fn detect_silver_pillar(
             *value = u8::from(*value >= HIGHLIGHT);
         }
         match_rings(&mask, true)
+    })
+}
+
+pub(crate) fn refine_silver_pillar(
+    frame: &Frame,
+    bg: &[u8],
+    piece: &Piece,
+    chosen: &Block,
+    roi: [i32; 4],
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    let (x, y, top_y, top_width, _, confidence, contour) =
+        detect_silver_pillar(frame, bg, clamp_roi(frame, roi)?, Some(chosen.x), cfg)?;
+    valid_target_geometry(frame, piece, x, y, cfg).then_some(SpecialRefinement {
+        kind: SpecialKind::SilverPillar,
+        x, y, top_y, top_width, confidence, contour,
     })
 }
 
@@ -1869,21 +1893,10 @@ pub fn refine_and_classify_target(
     }
 
     // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
-    if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
-        if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
-                .filter(|hit| valid_target_geometry(frame, piece, hit.0, hit.1, cfg))
-        {
-            return Some(SpecialRefinement {
-                kind: SpecialKind::SilverPillar,
-                x: cx,
-                y: cy,
-                top_y,
-                top_width,
-                confidence: conf,
-                contour,
-            });
-        }
+    if let Some(pillar) = refine_silver_pillar(
+        frame, bg, piece, chosen, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad], cfg,
+    ) {
+        return Some(pillar);
     }
 
     // 7. MedicineBottle: tall upright bottle top-ring enhancement in upper 0.35*bw band
