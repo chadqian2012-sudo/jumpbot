@@ -2183,6 +2183,7 @@ struct TargetCandidate {
     strict: bool,
     small: bool,
     degenerate: bool,
+    halo_stripped: bool,
     along: f64,
     cross_ratio: f64,
     model: &'static str,
@@ -2429,8 +2430,14 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block) -> bool {
     let xs = cx.saturating_sub(r)..(cx + r + 1).min(frame.width);
     let ys = cy.saturating_sub(r)..(cy + r + 1).min(frame.height);
     let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
+    // Check the columns straddling a subpixel center. Resizing can shrink a
+    // gap to two adjacent background pixels inside the larger patch.
+    let core = cy.saturating_sub(1)..(cy + 2).min(frame.height);
     ys.clone().all(|y| xs.clone().filter(|&x| solid(x, y)).count() > r)
-        && ys.filter(|&y| solid(cx, y)).count() > r
+        && (b.x.floor() as usize..=b.x.ceil() as usize).all(|x| {
+            x < frame.width && ys.clone().filter(|&y| solid(x, y)).count() > r
+                && core.clone().filter(|&y| solid(x, y)).count() > 1
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2645,7 +2652,8 @@ fn find_target(
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
         // A tip exposed beneath a joined halo still needs an independent marker.
-        let degenerate = area < original_area
+        let halo_stripped = area < original_area;
+        let degenerate = halo_stripped
             || top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
@@ -2685,6 +2693,7 @@ fn find_target(
             strict: strict && !bottle_shadow,
             small,
             degenerate,
+            halo_stripped,
             marker_chord,
             along,
             cross_ratio: cross / along.abs().max(1.0),
@@ -3206,8 +3215,18 @@ fn find_target(
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
-                chosen.x = dot.0;
                 chosen.y = dot.1;
+                if selected.halo_stripped {
+                    // A partial ring pulls the centroid off the hole. Verify
+                    // the marker at the tip's x before following its centroid.
+                    let core = roof_pixel(apex, dot.1.round() as usize);
+                    if core.iter().all(|&v| f64::from(v) < cfg.f("center_dot_val_min"))
+                        || !landing_supported(frame, row_bg, &chosen)
+                    {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                }
+                chosen.x = dot.0;
                 chosen.dot = Some(dot);
             }
         }
@@ -3273,13 +3292,19 @@ fn find_target(
             let base = (chosen.y.round() as usize..by + bh)
                 .rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?;
             // Leave one blended row at the lower edge.
-            (base + 1 + gap < by + bh && (base + 2..=base + 1 + gap).all(|y| {
+            if base + 1 + gap >= by + bh {
+                return None;
+            }
+            let shade = (base + 2..=base + 1 + gap).filter(|&y| {
                 let (alpha, orth) = shadow_mix(pixel(x, y), bg(y));
                 (0.62..=0.78).contains(&alpha) && orth <= 9.
-            })).then_some(base)
+            }).count();
+            Some((base, shade))
         };
-        if let [Some(l), Some(c), Some(r)] = [center - gap, center, center + gap].map(edge) {
-            if l.max(r) < c && c - l.min(r) <= gap {
+        let samples = [center - gap, center, center + gap].map(edge);
+        if let [Some((l, left)), Some((c, middle)), Some((r, right))] = samples {
+            // Permit one mixed pixel over the three strips together.
+            if l.max(r) < c && c - l.min(r) <= gap && left + middle + right + 1 >= 3 * gap {
                 return Ok(TargetSelection::Ambiguous);
             }
         }
