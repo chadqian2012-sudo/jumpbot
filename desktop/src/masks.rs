@@ -113,6 +113,14 @@ fn background_into_tb(
             right[y * 3..y * 3 + 3].copy_from_slice(&src_r);
         }
     }
+    // A tinted header can agree at both margins yet skew the whole sky fit.
+    // Between the score and the pawn, keep the sky below a step on both sides.
+    let sky_start = (h / 8..h / 2).rev().find(|&y| {
+        let i = y * 3;
+        let j = y.saturating_sub(band) * 3;
+        !agree(&left[i..], &left[j..]) && !agree(&right[i..], &right[j..])
+            && agree(&left[i..], &right[i..]) && agree(&left[j..], &right[j..])
+    }).unwrap_or(0);
     let mut count = 0.;
     let (mut sy, mut syy) = (0., 0.);
     let (mut sums, mut products) = ([0.; 3], [0.; 3]);
@@ -123,7 +131,7 @@ fn background_into_tb(
         .zip(right.as_chunks::<3>().0)
         .enumerate()
     {
-        let consistent = agree(l, r);
+        let consistent = y >= sky_start && agree(l, r);
         let y = y as f64;
         for c in 0..3 {
             l[c] = (l[c] + r[c]) * 0.5;

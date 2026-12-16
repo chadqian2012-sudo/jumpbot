@@ -207,6 +207,10 @@ fn material_plane_roi_into(lab: LabView<'_>, roi: Rect, sample: &Material, plane
     }
 }
 
+fn material_width(head: Rect) -> i32 {
+    (round(diameter(head) * 0.14) | 1).max(3)
+}
+
 fn substantial_mask(src: &[u8], w: usize, h: usize, width: i32, scratch: &mut Vec<u64>) -> Mask {
     let r = (width as usize) / 2;
     let mut m = Mask::from_pixels(src, w, h);
@@ -300,7 +304,15 @@ pub(super) fn recover_heads(
     };
     if !has_interior_candidate {
         mask.recycle(&mut mat_scratch.mask_bits);
-        return Vec::new();
+        if !gold_only {
+            return Vec::new();
+        }
+        // Compression can bridge a broken gold head to the neck. Separate
+        // the raw material before tracing, retaining all original head checks.
+        mask = Mask::from_pixels_into(
+            &mat_scratch.raw_plane, roi_w, roi_h, &mut mat_scratch.mask_bits,
+        );
+        mask.open_rect(material_width(b) as usize / 2, morph_scratch);
     }
     contours::mask_to_padded_i8(&mask, &mut mat_scratch.contour_padded);
     mask.recycle(&mut mat_scratch.mask_bits);
@@ -1186,7 +1198,7 @@ pub(super) fn visit_bodies(
     let (rw, rh) = (roi.width as usize, roi.height as usize);
     let cap = (round(f64::from(lab.cols as i32) * 7. / 553.) | 1).max(3);
     let repair = (round(d * 0.20) | 1).clamp(3, cap);
-    let width = (round(d * 0.14) | 1).max(3);
+    let width = material_width(head);
     let mut planes = Vec::new();
     let mut material_count = 0;
     let mut shaded_body = None;
@@ -1335,6 +1347,13 @@ pub(super) fn visit_bodies(
         // A flat gold flank can lack texture. Repair its existing material
         // component in isolation so the platform edge cannot join it.
         planes.extend(shaded_body);
+        // Closing first can join JPEG flecks to the tape. Open the original
+        // foreground and let the existing per-component repair check it.
+        if backdrop && gold_material(sample) {
+            let mut core = Mask::from_pixels(&mat_scratch.remaining, rw, rh);
+            core.open_rect(width as usize / 2, morph_scratch);
+            planes.push(core);
+        }
         for (rel_idx, plane) in planes[material_count..].iter().enumerate() {
             if plane.is_empty()
                 || planes[material_count..material_count + rel_idx]
