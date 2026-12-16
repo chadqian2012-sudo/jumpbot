@@ -2915,8 +2915,7 @@ fn find_target(
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
-        let roof_pixel = |x: usize, y| {
-            let cx = x.clamp(bx + 1, bx + bw - 2);
+        let median_pixel = |cx: usize, y| {
             let samples = [cx - 1, cx, cx + 1].map(|col| pixel(col, y));
             std::array::from_fn(|c| {
                 let mut values = samples.map(|p| p[c]);
@@ -2924,6 +2923,7 @@ fn find_target(
                 values[1]
             })
         };
+        let roof_pixel = |x: usize, y| median_pixel(x.clamp(bx + 1, bx + bw - 2), y);
         let roof_midpoint = |apex: usize, bottom: usize, ink| {
             let mut end = bottom.saturating_sub(gap);
             while end < bottom + gap && bg_dist(pixel(apex, end + 1), ink) <= 8 {
@@ -3113,7 +3113,8 @@ fn find_target(
         {
             let background = |p, y| {
                 bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= 6
-                    || (bg_dist(p, pixel(2, y)) <= 6 && bg_dist(p, pixel(frame.width - 3, y)) <= 6)
+                    || (bg_dist(p, median_pixel(2, y)) <= 6
+                        && bg_dist(p, median_pixel(frame.width - 3, y)) <= 6)
             };
             // A printed stripe changes color. Only a break exposes the background.
             // Check before refitting so a blended rim cannot restore the old aim.
