@@ -2408,6 +2408,18 @@ enum TargetSelection {
     Ambiguous,
 }
 
+fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block) -> bool {
+    let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
+    let r = scaled_topface_gap(frame.width) / 3;
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    // A slit through the aim can leave solid pixels on both sides.
+    let xs = cx.saturating_sub(r)..(cx + r + 1).min(frame.width);
+    let ys = cy.saturating_sub(r)..(cy + r + 1).min(frame.height);
+    let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
+    ys.clone().all(|y| xs.clone().filter(|&x| solid(x, y)).count() > r)
+        && ys.filter(|&y| solid(cx, y)).count() > r
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_target(
     frame: &Frame,
@@ -2927,7 +2939,8 @@ fn find_target(
             || (diamond && bh > bw && width <= limit && !missing_tip
                 && 2. * flank + 2. >= width
                 && (by..by + bh).contains(&marker_row)
-                && (bx..bx + bw).all(|x| visible(x, marker_row))))
+                && (bx..bx + bw).all(|x| visible(x, marker_row))
+                && landing_supported(frame, row_bg, &chosen)))
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
@@ -3060,7 +3073,7 @@ fn find_target(
                 let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
                 let probe = Block { top_width: span, ..chosen.clone() };
                 (span > chosen.top_width
-                    && span <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                    && span <= limit
                     && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&axis_y)
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
@@ -3814,21 +3827,10 @@ impl Vision {
             }
             // Contours fill holes and refinement can move the aim. Check the
             // raw surface around the final unmarked point, including bonus tiles.
-            if let Some(b) = d.target.as_ref().filter(|b| b.dot.is_none()) {
-                let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
-                let r = scaled_topface_gap(frame.width) / 3;
-                let pixels = frame.bgr.as_chunks::<3>().0;
-                // An intact strip above a hole cannot support the rows below the aim.
-                let supported = (cy.saturating_sub(r)..(cy + r + 1).min(frame.height)).all(|y| {
-                    let bg = row_bg_bgr_at(frame, row_bg, y);
-                    (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
-                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count() > r
-                });
-                if !supported {
-                    d.target = None;
-                    d.ambiguous_target = true;
-                    diag.special_kind = None;
-                }
+            if d.target.as_ref().is_some_and(|b| b.dot.is_none() && !landing_supported(frame, row_bg, b)) {
+                d.target = None;
+                d.ambiguous_target = true;
+                diag.special_kind = None;
             }
             self.last_target_diag = Some(diag);
         }
