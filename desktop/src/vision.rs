@@ -2976,10 +2976,10 @@ fn find_target(
         if let Some((top, cx)) = tip {
             let follows_edge = |&x: &usize| {
                 let y = (top as f64 + (x as f64 - cx).abs() * slope).round() as usize;
-                // One resampled pixel above the edge need not be clear sky.
+                // A disconnected rim above the projected edge cannot support the face below.
                 y > gap && y < frame.height.saturating_sub(gap)
                     && (y.saturating_sub(gap + 2)..y - gap).any(|row| !visible(x, row))
-                    && (y - gap..=y + gap).any(|row| visible(x, row))
+                    && (y..=y + gap).any(|row| visible(x, row))
             };
             let x = cx.round() as usize;
             let left = (0..=x).rev().take_while(follows_edge).last().unwrap_or(x);
