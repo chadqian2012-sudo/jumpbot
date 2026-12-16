@@ -3724,16 +3724,13 @@ impl Vision {
                         ) {
                             let [cx, cy, cw, ch] = chosen.bbox;
                             let [sx, sy, sw, sh] = spec.block.bbox;
-                            let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
-                            if overlaps && spec.obscured {
-                                d.ambiguous_target = true;
-                                recovered = true;
-                            } else if overlaps {
+                            recovered = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
+                            d.ambiguous_target = recovered && spec.obscured;
+                            if recovered && !spec.obscured {
                                 diag.special_kind = spec.kind;
                                 diag.top_face_model = if spec.kind.is_some() { "special" } else { "center-dot" };
                                 diag.contour_pts = spec.contour;
                                 chosen = spec.block;
-                                recovered = true;
                             }
                         }
                     }
