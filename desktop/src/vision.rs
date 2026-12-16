@@ -2530,27 +2530,31 @@ fn find_target(
             }
         }
 
-        // A halo above the pawn can join the next platform to the current one.
-        // Use the first separate, reachable tip beneath that bright crest.
+        // A halo over the pawn can hide a separate tip in the same component.
         let mut mask = &mut *guard.mask;
+        let crest = by;
         if by < piece.bbox[1] && foot_bottom_y < f64::from(by + bh)
             && (bx as f64..(bx + bw) as f64).contains(&piece.x)
         {
             let near = |x: usize| (x as f64 - piece.x).abs() < min_dist;
             let mut removed = 0;
-            for i in 0..gap.min((piece.bbox[1] - by) as usize).min(bh as usize) {
-                let row = &mask[i * parts.width..][..parts.width];
+            'rows: for i in 0..gap.min((piece.bbox[1] - by) as usize).min(bh as usize) {
                 let y = by as usize + i;
-                let Some((l, r)) = segments(row).find(|&(l, r)| near(l) && near(r)) else { break };
-                if !(l..=r).all(|x| brighter(x, y)) {
-                    break;
+                let mut tip = None;
+                for (l, r) in segments(&mask[i * parts.width..][..parts.width]) {
+                    if near(l) && near(r) && (l..=r).all(|x| brighter(x, y)) {
+                        removed += (r - l + 1) as i32;
+                    } else if !near(l) && !near(r) && tip.is_none() && !brighter((l + r) / 2, y) {
+                        tip = Some((l, r));
+                    } else {
+                        break 'rows;
+                    }
                 }
-                removed += (r - l + 1) as i32;
-                let other = segments(row).find(|&(x, _)| x != l);
-                if let Some((a, b)) = other {
-                    if !near(a) && !near(b) && !brighter((a + b) / 2, y) {
+                if let Some((l, r)) = tip {
+                    if removed > 0 {
                         mask = &mut mask[i * parts.width..];
-                        mask[l..=r].fill(0);
+                        mask[..l].fill(0);
+                        mask[r + 1..parts.width].fill(0);
                         by += i as i32;
                         bh -= i as i32;
                         area -= removed;
@@ -2613,7 +2617,9 @@ fn find_target(
             }
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
-        let degenerate = top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
+        // A tip exposed beneath a joined halo still needs an independent marker.
+        let degenerate = by != crest
+            || top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
             let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
