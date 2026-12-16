@@ -2910,8 +2910,9 @@ fn find_target(
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
         || ((flat_wall || one_sided) && misses_axis(&chosen))
-        || (chosen.top_width < low_gate * width
-            && (chosen.y <= chosen.top_y + gap as f64 || misses_axis(&chosen)))
+        // A shallow oval may be just one strip of a patterned roof.
+        || (selected.model == "ellipse" && chosen.top_width < low_gate * width
+            && chosen.y <= chosen.top_y + gap as f64)
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
