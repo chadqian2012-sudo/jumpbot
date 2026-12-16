@@ -582,7 +582,7 @@ fn extrapolate_missing_edge_diamond(
         let y = by as f64 + cy_rel;
         let cross = piece_pos.map_or(0., |(px, py)| axis_components(x - px, y - py, slope).2);
         let support = upper_inliers + lower_inliers + usize::from(is_right);
-        let model = if partial { "partial-diamond" } else { "diamond" };
+        let model = if partial { "partial-diamond" } else { "single-edge" };
         Some((FaceCenterResult { x, y, top_width: tw, model }, support as f64 - 0.35 * cross))
     };
 
@@ -2786,7 +2786,8 @@ fn find_target(
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
     let partial = selected.model == "partial-diamond";
-    let model = if partial { "diamond" } else { selected.model };
+    let shape = |c: &TargetCandidate| if c.model == "ellipse" { "ellipse" } else { "diamond" };
+    let model = shape(selected);
     diag.top_face_model = model;
     diag.shadow_stripped = selected.shadow_stripped;
 
@@ -2899,7 +2900,7 @@ fn find_target(
             })
             .min_by(|a, b| a.along.total_cmp(&b.along).then(b.strict.cmp(&a.strict)));
         if let Some(alt) = alt {
-            diag.top_face_model = alt.model;
+            diag.top_face_model = shape(alt);
             diag.shadow_stripped = alt.shadow_stripped;
             return Ok(TargetSelection::Found {
                 block: alt.block.clone(),
@@ -2949,7 +2950,7 @@ fn find_target(
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
-    if needs_marker || (diamond && (selected.shadow_stripped || missing_tip)
+    if needs_marker || (selected.model == "single-edge" && (selected.shadow_stripped || missing_tip)
         && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
         && (chosen.top_width - width).abs() * slope > gap as f64)
     {
