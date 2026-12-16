@@ -3159,6 +3159,7 @@ pub(crate) fn ripple_ring_score(
         let mut temporal_hits = 0usize;
         let mut sector_valid = 0usize;
         let mut sector_hits = 0usize;
+        let mut facing_hit = false;
 
         for k in 0..N_ANG {
             let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
@@ -3197,7 +3198,7 @@ pub(crate) fn ripple_ring_score(
             // the same opacity in all channels and a return to sky on this ray.
             let span = bg_dist(bg, [255; 3]);
             let lift = bg_dist(p, bg);
-            let glow = !bright && lift < span && 8 * lift >= span
+            let glow = !bright && lift > 2 && lift < span && 8 * lift >= span
                 && p.into_iter().zip(bg).all(|(v, b)| {
                     v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
                 })
@@ -3219,6 +3220,8 @@ pub(crate) fn ripple_ring_score(
                     sector_valid += 1;
                     if is_arc || is_temporal {
                         sector_hits += 1;
+                        // A fixed highlight below the pawn can lie inside the sector.
+                        facing_hit |= is_temporal || (yi as f64 - piece.y.round()) * ty_u >= 0.;
                     }
                 }
             }
@@ -3227,7 +3230,7 @@ pub(crate) fn ripple_ring_score(
         if valid_samples >= 8 {
             let static_ratio = static_hits as f64 / valid_samples as f64;
             let temporal_ratio = temporal_hits as f64 / valid_samples as f64;
-            let sector_ratio = if sector_valid >= 4 {
+            let sector_ratio = if sector_valid >= 4 && facing_hit {
                 sector_hits as f64 / sector_valid as f64
             } else {
                 0.0
