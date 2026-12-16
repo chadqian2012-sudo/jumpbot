@@ -1506,7 +1506,7 @@ fn eval_bright_dot_candidates(
     min_dot_area: f64,
     max_dot_area: f64,
     axis_pixel: Option<(i32, i32)>,
-    pawn_x: Option<f64>,
+    aim: Option<Aim>,
     accept: &impl Fn(f64, f64, bool) -> bool,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
@@ -1533,6 +1533,7 @@ fn eval_bright_dot_candidates(
         let (mut sx, mut sy) = (0i64, 0i64);
         let mut dot_sum = [0i64; 3];
         let mut dot_v_sum = 0i64;
+        let (mut min_v, mut max_v) = (u8::MAX, 0u8);
         for yy in y..y + bh {
             let label_row = &labels[yy as usize * w..][..w];
             let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
@@ -1544,7 +1545,10 @@ fn eval_bright_dot_candidates(
                     dot_sum[0] += i64::from(p[0]);
                     dot_sum[1] += i64::from(p[1]);
                     dot_sum[2] += i64::from(p[2]);
-                    dot_v_sum += i64::from(p[0].max(p[1]).max(p[2]));
+                    let v = p[0].max(p[1]).max(p[2]);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                    dot_v_sum += i64::from(v);
                 }
             }
         }
@@ -1577,16 +1581,21 @@ fn eval_bright_dot_candidates(
         let on_projection = projected_marker(dx, dy, bw, bh);
         let overbright = dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT));
         if overbright {
-            // A translucent ripple brightens the 245 marker and the background
-            // mirrored across the pawn by the same fraction of the way to white.
-            let lit_marker = on_projection && pawn_x.is_some_and(|px| {
-                let mirror = (2.0 * px - dx).round() as usize;
+            let lit_marker = on_projection && aim.is_some_and(|aim| {
+                // Channel sums equal the sum of maxima only for neutral ink.
+                // Check the actual range so a white rim cannot cancel a dark inset.
+                if max_v < 255 && max_v - min_v <= 1 && dot_sum == [dot_v_sum; 3]
+                    && points_close((dx, dy), aim.target, 1.0)
+                {
+                    return true;
+                }
+                // Otherwise a ripple must also light the opposite background.
+                let mirror = (2.0 * aim.piece.0 - dx).round() as usize;
                 let y = dy.round() as usize;
                 if mirror == 0 || mirror >= frame.width - 1 || y == 0 || y >= frame.height - 1 {
                     return false;
                 }
                 let core = pixels[y * frame.width + dx.round() as usize];
-                // A ripple covers a patch. A single matching highlight is insufficient.
                 core == [core[0]; 3] && core[0] < 255
                     && dot_v_sum <= i64::from(area) * i64::from(core[0])
                     && (y - 1..=y + 1).all(|row| {
@@ -2001,7 +2010,7 @@ pub(crate) fn refine_dot_soft_argmax(
 fn find_target_dot(
     frame: &Frame,
     chosen: &Block,
-    piece: &Piece,
+    aim: Aim,
     radius: f64,
     min_dot_area: f64,
     max_dot_area: f64,
@@ -2115,7 +2124,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        Some(piece.x),
+        Some(aim),
         &regular,
         projected_marker,
         Some(diags),
@@ -2130,7 +2139,7 @@ fn find_target_dot(
         .max_by(|a, b| {
             let score = |c: &DotCandidate| {
                 let cross_to_piece_axis =
-                    axis_components(c.dot.0 - piece.x, c.dot.1 - piece.y, slope).2;
+                    axis_components(c.dot.0 - aim.piece.0, c.dot.1 - aim.piece.1, slope).2;
                 c.contrast_margin + 8.0 * c.fill_rate
                     - 4.0 * (c.aspect - 1.0 / slope).abs()
                     - 0.6 * cross_to_piece_axis
@@ -2339,7 +2348,7 @@ fn align_record_marker(
     // Use only the unique projected ellipse path, never the generic best match.
     let mut candidates = Vec::new();
     if let Some(dot) = find_target_dot(
-        frame, face, piece, radius,
+        frame, face, Aim { piece: (piece.x, piece.y), target: (face.x, face.y) }, radius,
         cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
         face.y, cfg, scratch.region, scratch.dot_mask, None,
         None, &marker, &mut candidates,
@@ -3038,25 +3047,33 @@ fn find_target(
             })
         };
         let roof_pixel = |x: usize, y| median_pixel(x.clamp(bx + 1, bx + bw - 2), y);
-        let roof_midpoint = |apex: usize, bottom: usize, ink| {
+        let roof_midpoint = |apex: usize, bottom: usize, ink, cropped: bool| {
             let mut end = bottom.saturating_sub(gap);
-            while end < bottom + gap && bg_dist(pixel(apex, end + 1), ink) <= 8 {
+            // The last row can be a single pixel at the tip. On the wider rows
+            // a noisy center pixel must not cut off the rest of the face.
+            while end < bottom + gap
+                && (bg_dist(pixel(apex, end + 1), ink) <= 8
+                    || (cropped && bg_dist(roof_pixel(apex, end + 1), ink) <= 8))
+            {
                 end += 1;
             }
             (chosen.top_y + end as f64) * 0.5
         };
         let mut roof_y = None;
-        if wb.is_white_block {
+        let at_border = bx == 0 || bx + bw == frame.width;
+        if wb.is_white_block || (at_border && separate && !needs_marker && selected.model == "diamond") {
             // Follow the top surface itself. Clipping can shorten its fitted
             // width, while protruding sides can extend it beyond both corners.
             let dx = piece.x - chosen.x;
-            let clipped = (bx == 0 || bx + bw == frame.width)
-                && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
+            let clipped = at_border && (!wb.is_white_block
+                || chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64);
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
             if chosen.top_width <= limit && model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
                 let ink = roof_pixel(apex, by + gap);
-                let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
+                let colored = !wb.is_white_block && f64::from(hsv_sat_255(ink)) >= cfg.f("block_hue_sat_min");
+                let sample = |x, y| if colored { roof_pixel(x, y) } else { pixel(x, y) };
+                let on_face = |x, y| bg_dist(sample(x, y), ink) <= 8;
                 let off_face = |&x: &usize| {
                     let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
                     // Cross a short, brighter reflection only if the face resumes
@@ -3066,7 +3083,7 @@ fn find_target(
                             return false;
                         }
                         if row >= y + gap {
-                            let p = pixel(x, row);
+                            let p = sample(x, row);
                             if p.iter().min() <= ink.iter().max()
                                 || bg_dist(p, row_bg_bgr_at(frame, row_bg, row)) <= 8
                             {
@@ -3090,18 +3107,30 @@ fn find_target(
                 let shortened = chosen.y < mid
                     && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
                 // A side wall can reach the frame while both top corners remain visible.
-                let paired = edge.is_some() && corner(!left).is_some_and(|near| {
+                let near = corner(!left);
+                let paired = edge.is_some() && near.is_some_and(|near| {
                     (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
                 });
                 let extended = chosen.y > mid && chosen.top_width > 2. * reach + gap as f64;
                 let row = mid.round() as usize;
-                if far.abs_diff(apex) > gap && row < by + bh
-                    && (shortened || (paired && (extended || !visible(apex, row))))
+                let lower_edge = |x, y: usize| y + gap < by + bh
+                    && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                // Require the colored surface itself to reach the screen edge.
+                // A bounding box touching it may include a shadow or a sign.
+                let cropped = colored && near.is_none();
+                if cropped || (wb.is_white_block && far.abs_diff(apex) > gap && row < by + bh
+                    && (shortened || (paired && (extended || !visible(apex, row)))))
                 {
-                    let lower_edge = |x, y: usize| y + gap < by + bh
-                        && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
-                    roof_y = Some(if lower_edge(apex, bottom) {
-                        roof_midpoint(apex, bottom, ink)
+                    // The visible flank must extend at least as far as the cropped
+                    // one, and its projected front must meet a solid side wall.
+                    let closed = lower_edge(apex, bottom);
+                    if cropped && (reach < flank || !closed
+                        || bg_dist(roof_pixel(apex, bottom + gap), row_bg_bgr_at(frame, row_bg, bottom + gap)) <= 6)
+                    {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                    roof_y = Some(if closed {
+                        roof_midpoint(apex, bottom, ink, cropped)
                     } else {
                         // A curved front can hide the tip. Off axis, require both corners,
                         // a continuous lower slope and solid pixels down the center.
@@ -3122,7 +3151,8 @@ fn find_target(
                     });
                 }
             }
-        } else {
+        }
+        if !wb.is_white_block {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -3202,7 +3232,7 @@ fn find_target(
             if let Some(dot) = find_target_dot(
                 frame,
                 &chosen,
-                piece,
+                Aim { piece: (piece.x, piece.y), target: (chosen.x, flank_y) },
                 radius,
                 min_dot_area,
                 max_dot_area,
@@ -3251,10 +3281,10 @@ fn find_target(
             if bg_dist(roof_pixel(far, flank_y.round() as usize), ink) <= 8
                 && !background(front, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
             {
-                roof_y = Some(roof_midpoint(apex, bottom, ink));
+                roof_y = Some(roof_midpoint(apex, bottom, ink, false));
             }
         }
-        if let Some(y) = roof_y {
+        if let Some(y) = roof_y.filter(|_| chosen.dot.is_none()) {
             if !reachable(chosen.x, y) {
                 return Ok(TargetSelection::Ambiguous);
             }
@@ -3263,9 +3293,11 @@ fn find_target(
         }
     }
     if needs_marker && chosen.dot.is_none() {
-        // A one-sided column can lose half its rim in the ordinary mask.
-        // Require both metallic rings at this apex and on the jump axis.
-        if one_sided && bh > bw && !missing_tip {
+        // A clipped rim can leave a tip too narrow to overhang the near flank.
+        // Only test the rings if that flank falls short of the projected center.
+        let clipped_rim = selected.degenerate && !selected.halo_stripped
+            && flank_y + (gap as f64) < axis_y;
+        if (one_sided || clipped_rim) && bh > bw && !missing_tip {
             let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
             if let Some(ring) = crate::special_blocks::refine_silver_pillar(frame, row_bg, piece, &chosen, roi, cfg)
                 .filter(|r| !r.obscured && points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
