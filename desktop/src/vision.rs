@@ -2919,7 +2919,12 @@ fn find_target(
     let joined = diamond && dx > flank && (bx as f64..(bx + bw) as f64).contains(&piece.x)
         && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
-    if needs_marker {
+    // Stripping a shadow may also cut into a pale flank. Where the fitted
+    // edge span disagrees with the mask, prefer two visible edges to one.
+    if needs_marker || (diamond && selected.shadow_stripped
+        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
+        && (chosen.top_width - width).abs() * slope > gap as f64)
+    {
         let start = by.saturating_sub((width * slope).ceil() as usize);
         let tip = (start..=by).find_map(|y| {
             let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
