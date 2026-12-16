@@ -3736,13 +3736,13 @@ impl Vision {
                 let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
                 let r = scaled_topface_gap(frame.width) / 3;
                 let pixels = frame.bgr.as_chunks::<3>().0;
-                let mut surface = 0;
-                for y in cy.saturating_sub(r)..(cy + r + 1).min(frame.height) {
+                // An intact strip above a hole cannot support the rows below the aim.
+                let supported = (cy.saturating_sub(r)..(cy + r + 1).min(frame.height)).all(|y| {
                     let bg = row_bg_bgr_at(frame, row_bg, y);
-                    surface += (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
-                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count();
-                }
-                if 2 * surface <= (2 * r + 1).pow(2) {
+                    (cx.saturating_sub(r)..(cx + r + 1).min(frame.width))
+                        .filter(|&x| bg_dist(pixels[y * frame.width + x], bg) > 6).count() > r
+                });
+                if !supported {
                     d.target = None;
                     d.ambiguous_target = true;
                     diag.special_kind = None;
