@@ -3137,20 +3137,9 @@ pub(crate) fn ripple_ring_score(
     let p_x1 = (px0 + pw + 2) as f64;
     let p_y1 = (py0 + ph + 2) as f64;
 
-    let is_bright_neutral = |p: [u8; 3], y: usize| -> bool {
-        let v = p[0].max(p[1]).max(p[2]);
-        let mn = p[0].min(p[1]).min(p[2]);
-        let s = if v == 0 {
-            0
-        } else {
-            (255 * i32::from(v - mn)) / i32::from(v)
-        };
-        let bg = row_bg_bgr_at(curr_frame, row_bg, y);
-        let dist = p[0]
-            .abs_diff(bg[0])
-            .max(p[1].abs_diff(bg[1]))
-            .max(p[2].abs_diff(bg[2]));
-        v >= 232 && s <= 22 && dist >= 12
+    let value = |p: [u8; 3]| p[0].max(p[1]).max(p[2]);
+    let is_bright_neutral = |p, bg| {
+        value(p) >= 232 && hsv_sat_255(p) <= 22 && bg_dist(p, bg) >= 12
     };
 
     let tgt_dir = target.map(|t| {
@@ -3170,6 +3159,7 @@ pub(crate) fn ripple_ring_score(
         let mut temporal_hits = 0usize;
         let mut sector_valid = 0usize;
         let mut sector_hits = 0usize;
+        let mut facing_hit = false;
 
         for k in 0..N_ANG {
             let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
@@ -3191,41 +3181,38 @@ pub(crate) fn ripple_ring_score(
             valid_samples += 1;
 
             let p = curr_px[yi * w + xi];
-            let mut is_arc = false;
-            if is_bright_neutral(p, yi) {
-                // Verify radial thinness (<= 5 px): at least one of inner/outer +/- 6 px is non-bright.
-                let mut non_bright_nbr = false;
-                for dr in [-6.0, 6.0] {
-                    let nx = (piece.x + (rx + dr * scale_x) * ca).round() as isize;
-                    let ny = (piece.y + ((rx + dr * scale_x) * slope) * sa).round() as isize;
-                    if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
-                        non_bright_nbr = true;
-                        break;
-                    }
-                    let np = curr_px[ny as usize * w + nx as usize];
-                    if !is_bright_neutral(np, ny as usize) {
-                        non_bright_nbr = true;
-                        break;
-                    }
+            let bg = row_bg_bgr_at(curr_frame, row_bg, yi);
+            let radial = |r: f64| {
+                let x = (piece.x + r * ca).round() as isize;
+                let y = (piece.y + r * slope * sa).round() as isize;
+                if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+                    return None;
                 }
-                if non_bright_nbr {
-                    is_arc = true;
-                    static_hits += 1;
-                }
-            }
+                Some((curr_px[y as usize * w + x as usize], row_bg_bgr_at(curr_frame, row_bg, y as usize)))
+            };
+            let bright = is_bright_neutral(p, bg);
+            let is_arc = bright && [-6., 6.].into_iter().any(|dr| {
+                radial(rx + dr * scale_x).is_none_or(|(q, sky)| !is_bright_neutral(q, sky))
+            });
+            // A wide, translucent ring mixes the local sky with white. Check
+            // the same opacity in all channels and a return to sky on this ray.
+            let span = bg_dist(bg, [255; 3]);
+            let lift = bg_dist(p, bg);
+            let glow = !bright && lift > 2 && lift < span && 8 * lift >= span
+                && p.into_iter().zip(bg).all(|(v, b)| {
+                    v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
+                })
+                && [rx - rx / 3., rx + rx / 3.].into_iter().any(|r| {
+                    radial(r).is_some_and(|(q, sky)| bg_dist(q, sky) <= 2)
+                });
+            // A broad tint needs support around the ellipse, not just in one sector.
+            static_hits += usize::from(is_arc || glow);
 
-            let mut is_temporal = false;
-            if let Some(prev) = prev_px {
-                let pp = prev[yi * w + xi];
-                let vc = i32::from(p[0].max(p[1]).max(p[2]));
-                let vp = i32::from(pp[0].max(pp[1]).max(pp[2]));
-                let mn_c = i32::from(p[0].min(p[1]).min(p[2]));
-                let sc = if vc == 0 { 0 } else { (255 * (vc - mn_c)) / vc };
-                if (vc - vp).abs() >= 22 && vc >= 220 && sc <= 25 {
-                    is_temporal = true;
-                    temporal_hits += 1;
-                }
-            }
+            let is_temporal = prev_px.is_some_and(|prev| {
+                value(p) >= 220 && hsv_sat_255(p) <= 25
+                    && value(p).abs_diff(value(prev[yi * w + xi])) >= 22
+            });
+            temporal_hits += usize::from(is_temporal);
 
             if let Some((tx_u, ty_u)) = tgt_dir {
                 let dot = ca * tx_u + (sa * slope) * ty_u;
@@ -3233,6 +3220,8 @@ pub(crate) fn ripple_ring_score(
                     sector_valid += 1;
                     if is_arc || is_temporal {
                         sector_hits += 1;
+                        // A fixed highlight below the pawn can lie inside the sector.
+                        facing_hit |= is_temporal || (yi as f64 - piece.y.round()) * ty_u >= 0.;
                     }
                 }
             }
@@ -3241,7 +3230,7 @@ pub(crate) fn ripple_ring_score(
         if valid_samples >= 8 {
             let static_ratio = static_hits as f64 / valid_samples as f64;
             let temporal_ratio = temporal_hits as f64 / valid_samples as f64;
-            let sector_ratio = if sector_valid >= 4 {
+            let sector_ratio = if sector_valid >= 4 && facing_hit {
                 sector_hits as f64 / sector_valid as f64
             } else {
                 0.0
