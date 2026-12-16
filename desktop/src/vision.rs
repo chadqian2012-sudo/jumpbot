@@ -461,11 +461,11 @@ fn extrapolate_missing_edge_diamond(
     bh: usize,
     slope: f64,
     piece_pos: Option<(f64, f64)>,
-) -> Option<(f64, f64, f64, usize)> {
+) -> Option<FaceCenterResult> {
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tol = (0.035 * bw as f64).max(3.5);
     let y_cap = bh.min((0.75 * bw as f64 * slope).ceil() as usize + 8);
-    let sub: Vec<(usize, usize, usize)> = rows.iter().copied().filter(|r| r.0 < y_cap).collect();
+    let sub = &rows[..rows.partition_point(|r| r.0 < y_cap)];
     if sub.len() < 6 {
         return None;
     }
@@ -482,7 +482,7 @@ fn extrapolate_missing_edge_diamond(
         .map(|&(y, _, r)| (y, r as f64))
         .collect();
 
-    let fit_one_side = |pts: &[(usize, f64)], is_right: bool| -> Option<(f64, f64, f64, usize)> {
+    let fit_one_side = |pts: &[(usize, f64)], is_right: bool| -> Option<(FaceCenterResult, f64)> {
         if pts.len() < 6 {
             return None;
         }
@@ -515,13 +515,27 @@ fn extrapolate_missing_edge_diamond(
             .filter(|&&(y, x)| (x - (x_top + sign * (y as f64) * dx_per_dy)).abs() <= tol)
             .count();
 
+        // A missing flank stays by the apex while the visible one expands.
+        // Rows past the reflected tip belong to the base or a joined platform.
+        let (_, l, r) = sub[0];
+        let tip = (l + r) as f64 * 0.5;
+        let upper = &sub[..sub.partition_point(|row| row.0 <= y_eq)];
+        let partial = upper.iter().filter(|&&(_, left, right)| {
+            let edge = if is_right { left } else { right };
+            (edge as f64 - tip).abs() <= tol
+        }).count() * 2 >= upper.len();
+        let mut lower = &pts[eq_idx..];
+        if partial {
+            lower = &lower[..lower.partition_point(|row| row.0 <= 2 * y_eq)];
+        }
+
         // Lower edge: x(y) = x_eq - sign * (y - y_eq) * dx_per_dy
-        let mut bot_offsets: Vec<f64> = pts[eq_idx..]
+        let mut bot_offsets: Vec<f64> = lower
             .iter()
             .map(|&(y, x)| x + sign * (y as f64 - y_eq_f) * dx_per_dy)
             .collect();
         let x_eq_med = median_f64(&mut bot_offsets)?;
-        let lower_inliers = pts[eq_idx..]
+        let lower_inliers = lower
             .iter()
             .filter(|&&(y, x)| (x - (x_eq_med - sign * (y as f64 - y_eq_f) * dx_per_dy)).abs() <= tol)
             .count();
@@ -529,41 +543,53 @@ fn extrapolate_missing_edge_diamond(
         if upper_inliers < 4
             || lower_inliers < 4
             || upper_inliers * 2 < pts[..=eq_idx].len()
-            || lower_inliers * 2 < pts[eq_idx..].len()
+            || lower_inliers * 2 < lower.len()
         {
             return None;
         }
-        let cy_rel = (x_eq_med - x_top).abs() / dx_per_dy;
+        // The extreme column can span several rows. Intersect the fitted
+        // slopes instead of taking the first or last row as the exact turn.
+        let height = (x_eq_med - x_top) / dx_per_dy;
+        let cy_rel = if partial { (y_eq_f + sign * height) * 0.5 } else { height.abs() };
         let tw = 2.0 * cy_rel * dx_per_dy;
         if tw < 0.25 * bw as f64 || tw > 1.35 * bw as f64 || x_top <= 4.0 || x_top >= w as f64 - 4.0 {
             return None;
         }
-        Some((x_top, cy_rel, tw, upper_inliers + lower_inliers))
+        let x = if partial {
+            // A real return edge exposes symmetric chords below the notch.
+            // Reject a lone slope or a center that misses the visible tip.
+            let mut mids = Vec::new();
+            for &(row, left, right) in sub {
+                let mid = (left + right) as f64 * 0.5;
+                let half = (2.0 * cy_rel - row as f64) * dx_per_dy;
+                if row as f64 >= cy_rel && half > 0. && (mid - x_top).abs() <= tol
+                    && ((right - left) as f64 * 0.5 - half).abs() <= tol
+                {
+                    mids.push(mid);
+                }
+            }
+            if mids.len() < 4 {
+                return None;
+            }
+            let x = median_f64(&mut mids)?;
+            if !(l..=r).contains(&(x.round() as usize)) {
+                return None;
+            }
+            x
+        } else {
+            x_top
+        };
+        let y = by as f64 + cy_rel;
+        let cross = piece_pos.map_or(0., |(px, py)| axis_components(x - px, y - py, slope).2);
+        let support = upper_inliers + lower_inliers + usize::from(is_right);
+        let model = if partial { "partial-diamond" } else { "diamond" };
+        Some((FaceCenterResult { x, y, top_width: tw, model }, support as f64 - 0.35 * cross))
     };
 
-    let left_cand = fit_one_side(&unclipped_l, false);
-    let right_cand = fit_one_side(&unclipped_r, true);
-
-    let mut cands: Vec<(f64, f64, f64, usize, bool)> = Vec::new();
-    if let Some((cx, cy, tw, sup)) = left_cand {
-        cands.push((cx, cy, tw, sup, false));
-    }
-    if let Some((cx, cy, tw, sup)) = right_cand {
-        // Right-side outer contour is shadowless in Jump It; give slight tiebreak bonus.
-        cands.push((cx, cy, tw, sup + 1, true));
-    }
-    cands
-        .into_iter()
-        .max_by(|a, b| {
-            let score = |c: &(f64, f64, f64, usize, bool)| -> f64 {
-                let cross = piece_pos.map_or(0.0, |(px, py)| {
-                    axis_components(c.0 - px, by as f64 + c.1 - py, slope).2
-                });
-                c.3 as f64 - 0.35 * cross
-            };
-            score(a).total_cmp(&score(b))
-        })
-        .map(|(cx, cy, tw, sup, _)| (cx, cy, tw, sup))
+    [fit_one_side(&unclipped_l, false), fit_one_side(&unclipped_r, true)]
+        .into_iter().flatten()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(face, _)| face)
 }
 
 fn face_center_on_mask_ext(
@@ -647,17 +673,8 @@ fn face_center_on_mask_ext(
                     model: "ellipse",
                 });
             }
-            if let Some((cx, cy_rel, tw, _)) =
-                extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
-            {
-                return Some(FaceCenterResult {
-                    x: cx,
-                    y: by as f64 + cy_rel,
-                    top_width: tw,
-                    model: "diamond",
-                });
-            }
-            return fallback(corner);
+            return extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
+                .or_else(|| fallback(corner));
         }
         // The row range is inclusive and fits in the initialized mask.
         let mut row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
@@ -773,15 +790,8 @@ fn face_center_on_mask_ext(
     }
 
     // C3 missing-edge diamond dual-slope extrapolation & shadowless right-contour fallback.
-    if let Some((cx_x, cy_x_rel, tw_x, _)) =
-        extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
-    {
-        return Some(FaceCenterResult {
-            x: cx_x,
-            y: by as f64 + cy_x_rel,
-            top_width: tw_x,
-            model: "diamond",
-        });
+    if let Some(face) = extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos) {
+        return Some(face);
     }
 
     let Some(first) = first else {
@@ -2235,7 +2245,7 @@ fn visible_bottle_lid(
 
 // A horizontal break wider than the first chord of an intact ellipse
 // exposes the wall or cuts through the landing surface. Keep solid, unclipped flat tops.
-fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64) -> bool {
+fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64, partial: bool) -> bool {
     let [left, top, width, height] = block.bbox.map(|v| v as usize);
     let right = left + width;
     let depth = (2. * frame.height as f64 / 1050.).round().max(1.) as usize;
@@ -2244,7 +2254,9 @@ fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope:
     let pixels = frame.bgr.as_chunks::<3>().0;
     // A notch below the equator of a diamond can expose its intact lower half.
     // Only scan rows with room for a projected half-face underneath.
-    let half_face = (0.5 * block.top_width.min(width as f64) * slope).floor() as usize;
+    // Only a confirmed return slope measures the missing part of the width.
+    let span = if partial { block.top_width } else { block.top_width.min(width as f64) };
+    let half_face = (0.5 * span * slope).floor() as usize;
     let end = height.saturating_sub(half_face).min((width as f64 * slope).ceil() as usize);
     for y in top.max(depth)..top + end {
         let row = y * frame.width;
@@ -2721,7 +2733,9 @@ fn find_target(
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
-    diag.top_face_model = selected.model;
+    let partial = selected.model == "partial-diamond";
+    let model = if partial { "diamond" } else { selected.model };
+    diag.top_face_model = model;
     diag.shadow_stripped = selected.shadow_stripped;
 
     let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
@@ -2773,7 +2787,7 @@ fn find_target(
         chosen.y = cy;
         return aim_bottle_cap(&chosen, chosen_strict);
     }
-    if has_cut_face(frame, block_mask, row_bg, &chosen, slope) {
+    if has_cut_face(frame, block_mask, row_bg, &chosen, slope, partial) {
         return Ok(TargetSelection::Ambiguous);
     }
     // Detached left cast shadow of a bottle.
@@ -2865,12 +2879,12 @@ fn find_target(
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
-        || (selected.model == "diamond" && chosen.top_width > width + gap as f64
+        || (model == "diamond" && chosen.top_width > width + gap as f64
             && flank_y > axis_y + gap as f64)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     // The vertex fit measures rows. Compare the pawn edge in those same units
     // before rounding a single row can change the apparent horizontal span.
-    let diamond = !needs_marker && selected.model == "diamond";
+    let diamond = !needs_marker && model == "diamond";
     let pawn_cut = diamond && dx < flank && chosen.y >= f64::from(piece.bbox[1])
         && chosen.y + (gap as f64) < axis_y
         && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
@@ -2960,7 +2974,7 @@ fn find_target(
             let clipped = (bx == 0 || bx + bw == frame.width)
                 && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
-            if selected.model == "diamond" && bw > gap && bh > gap {
+            if model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
                 let ink = roof_pixel(apex, by + gap);
                 let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
