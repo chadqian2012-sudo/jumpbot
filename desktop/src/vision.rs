@@ -2441,8 +2441,10 @@ fn find_target(
     };
     let gap = scaled_topface_gap(frame.width);
     let min_dist = cfg.f("min_jump_dist_ratio") * w;
-    let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
-    let brighter = |x, y| pixel(x, y).iter().zip(row_bg_bgr_at(frame, row_bg, y)).all(|(&v, bg)| v > bg);
+    let pixel = |x: usize, y: usize| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
+    let brighter = |x, y| {
+        pixel(x, y).iter().zip(row_bg_bgr_at(frame, row_bg, y)).all(|(&v, bg)| v > bg)
+    };
     let mut origin = None;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
