@@ -2861,7 +2861,9 @@ fn find_target(
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
-        || ((flat_wall || one_sided || chosen.top_width < low_gate * width) && misses_axis(&chosen))
+        || ((flat_wall || one_sided) && misses_axis(&chosen))
+        || (chosen.top_width < low_gate * width
+            && (chosen.y <= chosen.top_y + gap as f64 || misses_axis(&chosen)))
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
@@ -2890,8 +2892,9 @@ fn find_target(
         if let Some((top, cx)) = tip {
             let follows_edge = |&x: &usize| {
                 let y = (top as f64 + (x as f64 - cx).abs() * slope).round() as usize;
-                // The first row of the tolerance band can contain a blended roof edge.
-                y > gap && y < frame.height.saturating_sub(gap) && !visible(x, y - gap - 1)
+                // One resampled pixel above the edge need not be clear sky.
+                y > gap && y < frame.height.saturating_sub(gap)
+                    && (y.saturating_sub(gap + 2)..y - gap).any(|row| !visible(x, row))
                     && (y - gap..=y + gap).any(|row| visible(x, row))
             };
             let x = cx.round() as usize;
@@ -3814,12 +3817,12 @@ impl Vision {
                 let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
                 let r = scaled_topface_gap(frame.width) / 3;
                 let pixels = frame.bgr.as_chunks::<3>().0;
-                // A resampled slit can leave a majority on every row but split the columns.
+                // A slit through the aim can leave solid pixels on both sides.
                 let xs = cx.saturating_sub(r)..(cx + r + 1).min(frame.width);
                 let ys = cy.saturating_sub(r)..(cy + r + 1).min(frame.height);
                 let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
                 if !ys.clone().all(|y| xs.clone().filter(|&x| solid(x, y)).count() > r)
-                    || !xs.clone().all(|x| ys.clone().filter(|&y| solid(x, y)).count() > r)
+                    || ys.filter(|&y| solid(cx, y)).count() <= r
                 {
                     d.target = None;
                     d.ambiguous_target = true;
