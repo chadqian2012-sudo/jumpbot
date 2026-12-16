@@ -2439,6 +2439,10 @@ fn find_target(
     } else {
         piece.y
     };
+    let gap = scaled_topface_gap(frame.width);
+    let min_dist = cfg.f("min_jump_dist_ratio") * w;
+    let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
+    let brighter = |x, y| pixel(x, y).iter().zip(row_bg_bgr_at(frame, row_bg, y)).all(|(&v, bg)| v > bg);
     let mut origin = None;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
@@ -2524,8 +2528,37 @@ fn find_target(
             }
         }
 
+        // A halo above the pawn can join the next platform to the current one.
+        // Use the first separate, reachable tip beneath that bright crest.
+        let mut mask = &mut *guard.mask;
+        if by < piece.bbox[1] && foot_bottom_y < f64::from(by + bh)
+            && (bx as f64..(bx + bw) as f64).contains(&piece.x)
+        {
+            let near = |x: usize| (x as f64 - piece.x).abs() < min_dist;
+            let mut removed = 0;
+            for i in 0..gap.min((piece.bbox[1] - by) as usize).min(bh as usize) {
+                let row = &mask[i * parts.width..][..parts.width];
+                let y = by as usize + i;
+                let Some((l, r)) = segments(row).find(|&(l, r)| near(l) && near(r)) else { break };
+                if !(l..=r).all(|x| brighter(x, y)) {
+                    break;
+                }
+                removed += (r - l + 1) as i32;
+                let other = segments(row).find(|&(x, _)| x != l);
+                if let Some((a, b)) = other {
+                    if !near(a) && !near(b) && !brighter((a + b) / 2, y) {
+                        mask = &mut mask[i * parts.width..];
+                        mask[l..=r].fill(0);
+                        by += i as i32;
+                        bh -= i as i32;
+                        area -= removed;
+                    }
+                    break;
+                }
+            }
+        }
         let Some(face) = face_center_on_mask_ext(
-            guard.mask,
+            mask,
             parts.width,
             by as usize,
             bw as usize,
@@ -2549,7 +2582,7 @@ fn find_target(
             }
         }
         // A threshold cut inside a translucent ring has no visible edge above the apparent face.
-        let top = &guard.mask[..parts.width];
+        let top = &mask[..parts.width];
         let foot_x = piece.x.round();
         let aim_x = x.round();
         let mirror_x = (2.0 * piece.x - x).round();
@@ -2558,7 +2591,6 @@ fn find_target(
             && (top_y..top_y + eff_height).contains(&foot_bottom_y)
         {
             let (fx, ax, mx) = (foot_x as usize, aim_x as usize, mirror_x as usize);
-            let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * parts.width + x];
             let ty = by as usize;
             let glow: [u8; 3] = pixel(ax, ty);
             let threshold_edge = y == top_y
@@ -2566,13 +2598,13 @@ fn find_target(
                 && block_mask[(ty - 1) * parts.width + ax] == 0;
             if top[fx] == 0
                 && top[ax] != 0
-                && glow.iter().zip(row_bg_bgr_at(frame, row_bg, ty)).all(|(&v, bg)| v > bg)
+                && brighter(ax, ty)
                 && glow.iter().zip(pixel(ax, ty - 1)).all(|(&v, above)| v.abs_diff(above) <= 1)
                 && (threshold_edge
                     || (top[mx] != 0
                         && (foot_bottom_y as usize..(by + bh) as usize)
                             .take_while(|&row| block_mask[row * parts.width + fx] != 0)
-                            .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)))
+                            .any(|row| mask[(row - ty) * parts.width + fx] != 0)))
             {
                 origin = Some([bx, by, bw, bh]);
                 continue;
@@ -2583,7 +2615,7 @@ fn find_target(
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
             let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
-            guard.mask.chunks_exact(parts.width).nth(row).and_then(|band| {
+            mask.chunks_exact(parts.width).nth(row).and_then(|band| {
                 segments(band).find(|&(l, r)| l as f64 <= x && x <= r as f64)
             })
         } else {
@@ -2598,7 +2630,7 @@ fn find_target(
             && (x - piece.x).abs() > flank
             && top_width < low_gate * eff_width
         {
-            guard.mask.chunks_exact(parts.width)
+            mask.chunks_exact(parts.width)
                 .rposition(|row| row[x.round() as usize] != 0)
                 .map(|dy| (2. * flank + 1., top_y + dy as f64))
         } else {
@@ -2626,7 +2658,6 @@ fn find_target(
             bottle_shadow,
         });
     }
-    let min_dist = cfg.f("min_jump_dist_ratio") * w;
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
     let max_y = foot_bottom_y - cfg.f("target_min_up_ratio") * h;
@@ -2724,7 +2755,6 @@ fn find_target(
     diag.top_face_model = selected.model;
     diag.shadow_stripped = selected.shadow_stripped;
 
-    let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
     let mut aim_bottle_cap = |b: &Block, strict: bool| -> Result<TargetSelection, String> {
         let radius = (b.top_width * 0.5).min(cfg.f("center_dot_max_offset_px"));
         let on_face = |x, y| {
@@ -2846,7 +2876,6 @@ fn find_target(
     // A wall can fit one apparent slope. If the mask lost the roof, trace
     // both edges in the source pixels before accepting an unmarked face.
     let apex = chosen.x.round() as usize;
-    let gap = scaled_topface_gap(frame.width);
     let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
     let flank_y = chosen.top_y + (flank + 0.5) * slope;
