@@ -1447,6 +1447,20 @@ fn visit_dot_ring(
     }
 }
 
+// A resampled sticker can lose a corner. Opposite corners still span a
+// diagonal too long for an ellipse, even allowing half a pixel per edge.
+fn rectangular_mark(regions: &crate::regions::RegionsRef<'_>, width: usize, id: usize) -> bool {
+    let [x, y, w, h, area] = regions.stats[id];
+    if area == w * h {
+        return true;
+    }
+    let owns = |col: i32, row: i32| regions.labels[row as usize * width + col as usize] == id as i32;
+    let (right, bottom) = (x + w - 1, y + h - 1);
+    let span = |d: i32| (f64::from(d - 1) / f64::from(d + 1)).powi(2);
+    ((owns(x, y) && owns(right, bottom)) || (owns(x, bottom) && owns(right, y)))
+        && span(w) + span(h) > 1.
+}
+
 fn filled_ellipse(
     labels: &[i32], w: usize, id: i32, [x, y, bw, bh]: [i32; 4], cx: f64, cy: f64,
 ) -> bool {
@@ -1538,8 +1552,7 @@ fn eval_bright_dot_candidates(
             }
         };
 
-        // A rectangular sticker fills all four corners of its bounding box.
-        if !(1.10..=2.90).contains(&aspect) || !(0.48..1.0).contains(&fill_rate) {
+        if !(1.10..=2.90).contains(&aspect) || fill_rate < 0.48 || rectangular_mark(&regions, w, id) {
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
@@ -1735,7 +1748,7 @@ fn find_dot_on_mask(
         let dy = sy_acc as f64 / f64::from(area) + f64::from(y0);
         // A projected disc must be complete, near the face estimate, and filled
         // like an ellipse. Allow one raster pixel at the antialiased boundary.
-        if area == bw * bh
+        if rectangular_mark(&regions, w, id)
             || x == 0
             || y == 0
             || x + bw == bounds[2]
@@ -4747,6 +4760,10 @@ mod tests {
             for row in sticker.bgr.chunks_exact_mut(sticker.width * 3).skip(517).take(7) {
                 row[355 * 3..365 * 3].fill(shade);
             }
+            assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
+            vision.reset_prior();
+            let corner = (517 * sticker.width + 355) * 3;
+            sticker.bgr[corner..corner + 3].copy_from_slice(&f_small.bgr[corner..corner + 3]);
             assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
             vision.reset_prior();
         }
