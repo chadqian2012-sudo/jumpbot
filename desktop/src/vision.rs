@@ -1506,7 +1506,7 @@ fn eval_bright_dot_candidates(
     min_dot_area: f64,
     max_dot_area: f64,
     axis_pixel: Option<(i32, i32)>,
-    pawn_x: Option<f64>,
+    aim: Option<Aim>,
     accept: &impl Fn(f64, f64, bool) -> bool,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
@@ -1577,18 +1577,21 @@ fn eval_bright_dot_candidates(
         let on_projection = projected_marker(dx, dy, bw, bh);
         let overbright = dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT));
         if overbright {
-            // A translucent ripple brightens the 245 marker and the background
-            // mirrored across the pawn by the same fraction of the way to white.
-            let lit_marker = on_projection && pawn_x.is_some_and(|px| {
-                let mirror = (2.0 * px - dx).round() as usize;
+            let lit_marker = on_projection && aim.is_some_and(|aim| {
                 let y = dy.round() as usize;
-                if mirror == 0 || mirror >= frame.width - 1 || y == 0 || y >= frame.height - 1 {
+                let core = pixels[y * frame.width + dx.round() as usize];
+                let level = i64::from(area) * i64::from(core[0]);
+                if core != [core[0]; 3] || core[0] == 255 || dot_v_sum > level {
                     return false;
                 }
-                let core = pixels[y * frame.width + dx.round() as usize];
-                // A ripple covers a patch. A single matching highlight is insufficient.
-                core == [core[0]; 3] && core[0] < 255
-                    && dot_v_sum <= i64::from(area) * i64::from(core[0])
+                // Neutral ink can brighten with the whole frame. Require agreement
+                // with the face edges, independently of the jump axis.
+                if dot_sum == [level; 3] && points_close((dx, dy), aim.target, 1.0) {
+                    return true;
+                }
+                // Otherwise a ripple must also light the opposite background.
+                let mirror = (2.0 * aim.piece.0 - dx).round() as usize;
+                mirror > 0 && mirror < frame.width - 1 && y > 0 && y < frame.height - 1
                     && (y - 1..=y + 1).all(|row| {
                         let bg = row_bg_bgr_at(frame, &[], row);
                         let left = row * frame.width + mirror - 1;
@@ -2001,7 +2004,7 @@ pub(crate) fn refine_dot_soft_argmax(
 fn find_target_dot(
     frame: &Frame,
     chosen: &Block,
-    piece: &Piece,
+    aim: Aim,
     radius: f64,
     min_dot_area: f64,
     max_dot_area: f64,
@@ -2115,7 +2118,7 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        Some(piece.x),
+        Some(aim),
         &regular,
         projected_marker,
         Some(diags),
@@ -2130,7 +2133,7 @@ fn find_target_dot(
         .max_by(|a, b| {
             let score = |c: &DotCandidate| {
                 let cross_to_piece_axis =
-                    axis_components(c.dot.0 - piece.x, c.dot.1 - piece.y, slope).2;
+                    axis_components(c.dot.0 - aim.piece.0, c.dot.1 - aim.piece.1, slope).2;
                 c.contrast_margin + 8.0 * c.fill_rate
                     - 4.0 * (c.aspect - 1.0 / slope).abs()
                     - 0.6 * cross_to_piece_axis
@@ -2339,7 +2342,7 @@ fn align_record_marker(
     // Use only the unique projected ellipse path, never the generic best match.
     let mut candidates = Vec::new();
     if let Some(dot) = find_target_dot(
-        frame, face, piece, radius,
+        frame, face, Aim { piece: (piece.x, piece.y), target: (face.x, face.y) }, radius,
         cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
         face.y, cfg, scratch.region, scratch.dot_mask, None,
         None, &marker, &mut candidates,
@@ -3202,7 +3205,7 @@ fn find_target(
             if let Some(dot) = find_target_dot(
                 frame,
                 &chosen,
-                piece,
+                Aim { piece: (piece.x, piece.y), target: (chosen.x, flank_y) },
                 radius,
                 min_dot_area,
                 max_dot_area,
