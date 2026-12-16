@@ -1533,6 +1533,7 @@ fn eval_bright_dot_candidates(
         let (mut sx, mut sy) = (0i64, 0i64);
         let mut dot_sum = [0i64; 3];
         let mut dot_v_sum = 0i64;
+        let (mut min_v, mut max_v) = (u8::MAX, 0u8);
         for yy in y..y + bh {
             let label_row = &labels[yy as usize * w..][..w];
             let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
@@ -1544,7 +1545,10 @@ fn eval_bright_dot_candidates(
                     dot_sum[0] += i64::from(p[0]);
                     dot_sum[1] += i64::from(p[1]);
                     dot_sum[2] += i64::from(p[2]);
-                    dot_v_sum += i64::from(p[0].max(p[1]).max(p[2]));
+                    let v = p[0].max(p[1]).max(p[2]);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                    dot_v_sum += i64::from(v);
                 }
             }
         }
@@ -1578,20 +1582,22 @@ fn eval_bright_dot_candidates(
         let overbright = dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT));
         if overbright {
             let lit_marker = on_projection && aim.is_some_and(|aim| {
-                let y = dy.round() as usize;
-                let core = pixels[y * frame.width + dx.round() as usize];
-                let level = i64::from(area) * i64::from(core[0]);
-                if core != [core[0]; 3] || core[0] == 255 || dot_v_sum > level {
-                    return false;
-                }
-                // Neutral ink can brighten with the whole frame. Require agreement
-                // with the face edges, independently of the jump axis.
-                if dot_sum == [level; 3] && points_close((dx, dy), aim.target, 1.0) {
+                // Channel sums equal the sum of maxima only for neutral ink.
+                // Check the actual range so a white rim cannot cancel a dark inset.
+                if max_v < 255 && max_v - min_v <= 1 && dot_sum == [dot_v_sum; 3]
+                    && points_close((dx, dy), aim.target, 1.0)
+                {
                     return true;
                 }
                 // Otherwise a ripple must also light the opposite background.
                 let mirror = (2.0 * aim.piece.0 - dx).round() as usize;
-                mirror > 0 && mirror < frame.width - 1 && y > 0 && y < frame.height - 1
+                let y = dy.round() as usize;
+                if mirror == 0 || mirror >= frame.width - 1 || y == 0 || y >= frame.height - 1 {
+                    return false;
+                }
+                let core = pixels[y * frame.width + dx.round() as usize];
+                core == [core[0]; 3] && core[0] < 255
+                    && dot_v_sum <= i64::from(area) * i64::from(core[0])
                     && (y - 1..=y + 1).all(|row| {
                         let bg = row_bg_bgr_at(frame, &[], row);
                         let left = row * frame.width + mirror - 1;
