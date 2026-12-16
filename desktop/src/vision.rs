@@ -2828,6 +2828,7 @@ fn find_target(
     let gap = scaled_topface_gap(frame.width);
     let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
     // The coordinates address pixel centers, half a pixel inside each bound.
+    let flank_y = chosen.top_y + (flank + 0.5) * slope;
     let overhang = 0.5 * chosen.top_width - (flank + 0.5);
     let top = &block_mask[by * frame.width..][..frame.width];
     let missing_tip = top[apex] == 0;
@@ -2844,15 +2845,19 @@ fn find_target(
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
         || (selected.model == "diamond" && chosen.top_width > width + gap as f64
-            && chosen.top_y + (flank + 0.5) * slope > axis_y + gap as f64)
+            && flank_y > axis_y + gap as f64)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     // The vertex fit measures rows. Compare the pawn edge in those same units
     // before rounding a single row can change the apparent horizontal span.
-    let pawn_cut = !needs_marker && selected.model == "diamond"
-        && dx < flank && chosen.y >= f64::from(piece.bbox[1])
+    let diamond = !needs_marker && selected.model == "diamond";
+    let pawn_cut = diamond && dx < flank && chosen.y >= f64::from(piece.bbox[1])
         && chosen.y + (gap as f64) < axis_y
         && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
         && dx.hypot(axis_y - piece.y) < min_dist;
+    // On a joined face the near edge can pull the fit off the jump axis
+    // in either direction. Only use the original, unobstructed far flank.
+    let joined = diamond && dx > flank && (bx as f64..(bx + bw) as f64).contains(&piece.x)
+        && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     if needs_marker {
         let start = by.saturating_sub((width * slope).ceil() as usize);
@@ -3102,31 +3107,25 @@ fn find_target(
             }
         }
 
-        // The pawn's halo can join the near edge and truncate the fitted roof.
-        // Check the opposite flank against the visible front edge and jump axis.
-        let mid = chosen.top_y + (flank + 0.5) * slope;
-        let bottom = (2. * mid - chosen.top_y).round() as usize;
-        if roof_y.is_none() && chosen.dot.is_none() && !needs_marker && selected.model == "diamond"
-            && (bx as f64..(bx + bw) as f64).contains(&piece.x) && dx > flank
-            && chosen.y + (gap as f64) < mid && (mid - axis_y).abs() <= gap as f64
-            && bottom + gap < frame.height
+        let bottom = (2. * flank_y - chosen.top_y).round() as usize;
+        if joined && roof_y.is_none() && chosen.dot.is_none()
+            && by + 2 * gap <= bottom && bottom + gap < frame.height
         {
-            let ink = roof_pixel(apex, by + gap);
+            let background = |p, y| {
+                bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= 6
+                    || (bg_dist(p, pixel(2, y)) <= 6 && bg_dist(p, pixel(frame.width - 3, y)) <= 6)
+            };
+            // A printed stripe changes color. Only a break exposes the background.
+            // Check before refitting so a blended rim cannot restore the old aim.
+            if (by + gap..=bottom - gap).any(|y| background(roof_pixel(apex, y), y)) {
+                return Ok(TargetSelection::Ambiguous);
+            }
             let far = if piece.x < chosen.x { bx + bw - 1 - gap } else { bx + gap };
+            let ink = roof_pixel(apex, bottom - gap);
             let front = roof_pixel(apex, bottom + gap);
-            if bg_dist(roof_pixel(far, mid.round() as usize), ink) <= 8
-                && bg_dist(front, row_bg_bgr_at(frame, row_bg, bottom + gap)) > 6
-                && (0..3).all(|c| front[c] < ink[c])
+            if bg_dist(roof_pixel(far, flank_y.round() as usize), ink) <= 8
+                && !background(front, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
             {
-                // Printed stripes and center marks change the face color. A cutout
-                // exposes the row background, also visible at both image margins.
-                if (by + gap..=bottom - gap).any(|y| {
-                    let p = roof_pixel(apex, y);
-                    bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= 6
-                        || (bg_dist(p, pixel(2, y)) <= 6 && bg_dist(p, pixel(frame.width - 3, y)) <= 6)
-                }) {
-                    return Ok(TargetSelection::Ambiguous);
-                }
                 roof_y = Some(roof_midpoint(apex, bottom, ink));
             }
         }
