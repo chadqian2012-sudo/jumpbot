@@ -2927,12 +2927,13 @@ fn find_target(
     let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
+    let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
         || ((flat_wall || one_sided) && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
-        || (separate && chosen.top_width < low_gate * width
-            && chosen.y <= chosen.top_y + gap as f64)
+        || (separate && (model == "ellipse" || centered_column)
+            && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
@@ -3002,8 +3003,7 @@ fn find_target(
     let mut radius = cfg.f("center_dot_max_offset_px") * scale_x;
     if radius > 0.0 && norm_bw >= cfg.f("center_dot_min_block_width")
         && (chosen.top_width <= limit
-            || (diamond && bh > bw && width <= limit && !missing_tip
-                && 2. * flank + 2. >= width
+            || (diamond && centered_column && width <= limit
                 && (by..by + bh).contains(&marker_row)
                 && (bx..bx + bw).all(|x| visible(x, marker_row))
                 && landing_supported(frame, row_bg, &chosen)))
