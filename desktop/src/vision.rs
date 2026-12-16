@@ -2557,7 +2557,7 @@ fn find_target(
 
         // A halo over the pawn can hide a separate tip in the same component.
         let mut mask = &mut *guard.mask;
-        let crest = by;
+        let original_area = area;
         if by < piece.bbox[1] && foot_bottom_y < f64::from(by + bh)
             && (bx as f64..(bx + bw) as f64).contains(&piece.x)
         {
@@ -2578,7 +2578,7 @@ fn find_target(
                     }
                 }
                 if let Some((l, r)) = tip {
-                    if i > 0 && removed > 0 {
+                    if removed > 0 {
                         mask = &mut mask[i * parts.width..];
                         mask[..l].fill(0);
                         mask[r + 1..parts.width].fill(0);
@@ -2645,7 +2645,7 @@ fn find_target(
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
         // A tip exposed beneath a joined halo still needs an independent marker.
-        let degenerate = by != crest
+        let degenerate = area < original_area
             || top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
@@ -2926,11 +2926,12 @@ fn find_target(
     // its width on the first row, allowing the usual small mask gaps.
     let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
+    let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
     let mut needs_marker = selected.degenerate
         || ((flat_wall || one_sided) && misses_axis(&chosen))
-        // A shallow oval may be just one strip of a patterned roof.
-        || (selected.model == "ellipse" && chosen.top_width < low_gate * width
+        // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
+        || (separate && chosen.top_width < low_gate * width
             && chosen.y <= chosen.top_y + gap as f64)
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
@@ -2947,13 +2948,13 @@ fn find_target(
         && dx.hypot(axis_y - piece.y) < min_dist;
     // On a joined face the near edge can pull the fit off the jump axis
     // in either direction. Only use the original, unobstructed far flank.
-    let joined = diamond && dx > flank && (bx as f64..(bx + bw) as f64).contains(&piece.x)
+    let joined = diamond && dx > flank && !separate
         && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
-    if needs_marker || (selected.model == "single-edge" && (selected.shadow_stripped || missing_tip)
-        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
+    if needs_marker || (selected.model == "single-edge" && separate
+        && (selected.shadow_stripped || missing_tip)
         && (chosen.top_width - width).abs() * slope > gap as f64)
     {
         let start = by.saturating_sub((width * slope).ceil() as usize);
