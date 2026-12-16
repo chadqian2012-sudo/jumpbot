@@ -3038,9 +3038,14 @@ fn find_target(
             })
         };
         let roof_pixel = |x: usize, y| median_pixel(x.clamp(bx + 1, bx + bw - 2), y);
-        let roof_midpoint = |apex: usize, bottom: usize, ink| {
+        let roof_midpoint = |apex: usize, bottom: usize, ink, cropped: bool| {
             let mut end = bottom.saturating_sub(gap);
-            while end < bottom + gap && bg_dist(pixel(apex, end + 1), ink) <= 8 {
+            // The last row can be a single pixel at the tip. On the wider rows
+            // a noisy center pixel must not cut off the rest of the face.
+            while end < bottom + gap
+                && (bg_dist(pixel(apex, end + 1), ink) <= 8
+                    || (cropped && bg_dist(roof_pixel(apex, end + 1), ink) <= 8))
+            {
                 end += 1;
             }
             (chosen.top_y + end as f64) * 0.5
@@ -3057,7 +3062,9 @@ fn find_target(
             if chosen.top_width <= limit && model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
                 let ink = roof_pixel(apex, by + gap);
-                let on_face = |x, y| bg_dist(pixel(x, y), ink) <= 8;
+                let colored = !wb.is_white_block && f64::from(hsv_sat_255(ink)) >= cfg.f("block_hue_sat_min");
+                let sample = |x, y| if colored { roof_pixel(x, y) } else { pixel(x, y) };
+                let on_face = |x, y| bg_dist(sample(x, y), ink) <= 8;
                 let off_face = |&x: &usize| {
                     let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
                     // Cross a short, brighter reflection only if the face resumes
@@ -3067,7 +3074,7 @@ fn find_target(
                             return false;
                         }
                         if row >= y + gap {
-                            let p = pixel(x, row);
+                            let p = sample(x, row);
                             if p.iter().min() <= ink.iter().max()
                                 || bg_dist(p, row_bg_bgr_at(frame, row_bg, row)) <= 8
                             {
@@ -3101,19 +3108,20 @@ fn find_target(
                     && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
                 // Require the colored surface itself to reach the screen edge.
                 // A bounding box touching it may include a shadow or a sign.
-                let cropped = !wb.is_white_block && near.is_none()
-                    && f64::from(hsv_sat_255(ink)) >= cfg.f("block_hue_sat_min");
+                let cropped = colored && near.is_none();
                 if cropped || (wb.is_white_block && far.abs_diff(apex) > gap && row < by + bh
                     && (shortened || (paired && (extended || !visible(apex, row)))))
                 {
                     // The visible flank must extend at least as far as the cropped
                     // one, and its projected front must meet a solid side wall.
                     let closed = lower_edge(apex, bottom);
-                    if cropped && (reach < flank || !closed || !visible(apex, bottom + gap)) {
+                    if cropped && (reach < flank || !closed
+                        || bg_dist(roof_pixel(apex, bottom + gap), row_bg_bgr_at(frame, row_bg, bottom + gap)) <= 6)
+                    {
                         return Ok(TargetSelection::Ambiguous);
                     }
                     roof_y = Some(if closed {
-                        roof_midpoint(apex, bottom, ink)
+                        roof_midpoint(apex, bottom, ink, cropped)
                     } else {
                         // A curved front can hide the tip. Off axis, require both corners,
                         // a continuous lower slope and solid pixels down the center.
@@ -3264,7 +3272,7 @@ fn find_target(
             if bg_dist(roof_pixel(far, flank_y.round() as usize), ink) <= 8
                 && !background(front, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
             {
-                roof_y = Some(roof_midpoint(apex, bottom, ink));
+                roof_y = Some(roof_midpoint(apex, bottom, ink, false));
             }
         }
         if let Some(y) = roof_y.filter(|_| chosen.dot.is_none()) {
