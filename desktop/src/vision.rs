@@ -572,10 +572,12 @@ fn extrapolate_missing_edge_diamond(
                 return None;
             }
             let x = median_f64(&mut mids)?;
-            if !(l..=r).contains(&(x.round() as usize)) {
+            // A half-pixel tie belongs to the visible end on either flank.
+            let tip_x = x.clamp(l as f64, r as f64);
+            if (tip_x - x).abs() > 0.5 {
                 return None;
             }
-            x
+            tip_x
         } else {
             x_top
         };
