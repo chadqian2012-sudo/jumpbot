@@ -1093,6 +1093,27 @@ enum ShadowStripOutcome {
     },
 }
 
+// Resolve a pixel into background attenuation and the remaining color difference.
+fn shadow_mix(p: [u8; 3], b: [u8; 3]) -> (f64, f64) {
+    let pf = p.map(f64::from);
+    let bf = b.map(f64::from);
+    let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
+    let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
+    let orth = ((pf[0] - alpha * bf[0]).powi(2)
+        + (pf[1] - alpha * bf[1]).powi(2)
+        + (pf[2] - alpha * bf[2]).powi(2))
+    .sqrt();
+    (alpha, orth)
+}
+
+fn solid_sidewall(p: [u8; 3], b: [u8; 3]) -> bool {
+    if bg_dist(p, b) <= 18 {
+        return false;
+    }
+    let (alpha, orth) = shadow_mix(p, b);
+    !(0.58..=0.96).contains(&alpha) || orth > 14.
+}
+
 /// R3 (C4): General ground shadow proportional attenuation stripping with bottom-edge
 /// downward solid sidewall support probe, gray-background adaptation, and 35% area abort guard.
 #[allow(clippy::too_many_arguments)]
@@ -1148,14 +1169,7 @@ fn strip_ground_shadow(
             let b = row_bg_bgr_at(frame, row_bg, y);
             let s_bg = hsv_sat_255(b);
             s_bg_sum += s_bg;
-            let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-            let bf = [f64::from(b[0]), f64::from(b[1]), f64::from(b[2])];
-            let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
-            let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
-            let orth = ((pf[0] - alpha * bf[0]).powi(2)
-                + (pf[1] - alpha * bf[1]).powi(2)
-                + (pf[2] - alpha * bf[2]).powi(2))
-            .sqrt();
+            let (alpha, orth) = shadow_mix(p, b);
             let orth_lim = if s_bg <= 18 { 9.0 } else { 14.0 };
             fg_rows += 1;
             max_r = r;
@@ -1188,22 +1202,7 @@ fn strip_ground_shadow(
             for py in probe_y0..=probe_y1 {
                 let p = pixels[py * w + cx];
                 let b = row_bg_bgr_at(frame, row_bg, py);
-                let dist_bg = p[0]
-                    .abs_diff(b[0])
-                    .max(p[1].abs_diff(b[1]))
-                    .max(p[2].abs_diff(b[2]));
-                if dist_bg <= 18 {
-                    continue;
-                }
-                let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-                let bf = [f64::from(b[0]), f64::from(b[1]), f64::from(b[2])];
-                let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
-                let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
-                let orth = ((pf[0] - alpha * bf[0]).powi(2)
-                    + (pf[1] - alpha * bf[1]).powi(2)
-                    + (pf[2] - alpha * bf[2]).powi(2))
-                .sqrt();
-                if alpha < 0.58 || alpha > 0.96 || orth > 14.0 {
+                if solid_sidewall(p, b) {
                     col_solid = true;
                     break;
                 }
@@ -3223,6 +3222,28 @@ fn find_target(
             }
         }
         return Ok(TargetSelection::Ambiguous);
+    }
+    // A raised narrow platform exposes its cast shadow under both bottom
+    // edges. Wait for contact instead of aiming at the transient position.
+    let center = chosen.x.round() as usize;
+    if diamond && chosen.dot.is_none() && bh > bw && center >= bx + gap && center + gap < bx + bw
+        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
+    {
+        let edge = |x| {
+            let bg = |y| row_bg_bgr_at(frame, row_bg, y);
+            let base = (chosen.y.round() as usize..by + bh)
+                .rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?;
+            // Leave one blended row at the lower edge.
+            (base + 1 + gap < by + bh && (base + 2..=base + 1 + gap).all(|y| {
+                let (alpha, orth) = shadow_mix(pixel(x, y), bg(y));
+                (0.62..=0.78).contains(&alpha) && orth <= 9.
+            })).then_some(base)
+        };
+        if let [Some(l), Some(c), Some(r)] = [center - gap, center, center + gap].map(edge) {
+            if l.max(r) < c && c - l.min(r) <= gap {
+                return Ok(TargetSelection::Ambiguous);
+            }
+        }
     }
     Ok(TargetSelection::Found {
         block: chosen,
