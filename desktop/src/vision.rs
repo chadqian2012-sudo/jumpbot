@@ -2921,7 +2921,7 @@ fn find_target(
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
-    if needs_marker || (diamond && selected.shadow_stripped
+    if needs_marker || (diamond && (selected.shadow_stripped || missing_tip)
         && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
         && (chosen.top_width - width).abs() * slope > gap as f64)
     {
