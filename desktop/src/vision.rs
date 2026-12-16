@@ -3046,12 +3046,13 @@ fn find_target(
             (chosen.top_y + end as f64) * 0.5
         };
         let mut roof_y = None;
-        if wb.is_white_block {
+        let at_border = bx == 0 || bx + bw == frame.width;
+        if wb.is_white_block || (at_border && separate && !needs_marker && selected.model == "diamond") {
             // Follow the top surface itself. Clipping can shorten its fitted
             // width, while protruding sides can extend it beyond both corners.
             let dx = piece.x - chosen.x;
-            let clipped = (bx == 0 || bx + bw == frame.width)
-                && chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64;
+            let clipped = at_border && (!wb.is_white_block
+                || chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64);
             let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
             if chosen.top_width <= limit && model == "diamond" && bw > gap && bh > gap {
                 let apex = chosen.x.round() as usize;
@@ -3090,17 +3091,28 @@ fn find_target(
                 let shortened = chosen.y < mid
                     && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
                 // A side wall can reach the frame while both top corners remain visible.
-                let paired = edge.is_some() && corner(!left).is_some_and(|near| {
+                let near = corner(!left);
+                let paired = edge.is_some() && near.is_some_and(|near| {
                     (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
                 });
                 let extended = chosen.y > mid && chosen.top_width > 2. * reach + gap as f64;
                 let row = mid.round() as usize;
-                if far.abs_diff(apex) > gap && row < by + bh
-                    && (shortened || (paired && (extended || !visible(apex, row))))
+                let lower_edge = |x, y: usize| y + gap < by + bh
+                    && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                // Require the colored surface itself to reach the screen edge.
+                // A bounding box touching it may include a shadow or a sign.
+                let cropped = !wb.is_white_block && near.is_none()
+                    && f64::from(hsv_sat_255(ink)) >= cfg.f("block_hue_sat_min");
+                if cropped || (wb.is_white_block && far.abs_diff(apex) > gap && row < by + bh
+                    && (shortened || (paired && (extended || !visible(apex, row)))))
                 {
-                    let lower_edge = |x, y: usize| y + gap < by + bh
-                        && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
-                    roof_y = Some(if lower_edge(apex, bottom) {
+                    // The visible flank must extend at least as far as the cropped
+                    // one, and its projected front must meet a solid side wall.
+                    let closed = lower_edge(apex, bottom);
+                    if cropped && (reach < flank || !closed || !visible(apex, bottom + gap)) {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                    roof_y = Some(if closed {
                         roof_midpoint(apex, bottom, ink)
                     } else {
                         // A curved front can hide the tip. Off axis, require both corners,
@@ -3122,7 +3134,8 @@ fn find_target(
                     });
                 }
             }
-        } else {
+        }
+        if !wb.is_white_block {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -3254,7 +3267,7 @@ fn find_target(
                 roof_y = Some(roof_midpoint(apex, bottom, ink));
             }
         }
-        if let Some(y) = roof_y {
+        if let Some(y) = roof_y.filter(|_| chosen.dot.is_none()) {
             if !reachable(chosen.x, y) {
                 return Ok(TargetSelection::Ambiguous);
             }
