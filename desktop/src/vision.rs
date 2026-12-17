@@ -1496,6 +1496,75 @@ fn filled_ellipse(
     matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
 }
 
+// Recover the footprint lost when a neutral disc is resampled onto a colored face.
+// The two-pixel rim is the same one used below for the contrast measurement.
+fn blended_marker(
+    frame: &Frame, [x, y, w, h]: [i32; 4], cx: f64, cy: f64,
+    level: u8, peak: u8, observed: i32,
+) -> Option<(f64, f64, i32, i32)> {
+    let (l, t, r, b) = (x - 2, y - 2, x + w + 1, y + h + 1);
+    if l < 0 || t < 0 || r >= frame.width as i32 || b >= frame.height as i32 {
+        return None;
+    }
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let at = |x: i32, y: i32| pixels[y as usize * frame.width + x as usize];
+    let corners = [at(l, t), at(r, t), at(l, b), at(r, b)];
+    let face = std::array::from_fn(|i| {
+        let mut values = corners.map(|p| p[i]);
+        values.sort_unstable();
+        values[1]
+    });
+    if face.iter().any(|&v| v >= level) {
+        return None;
+    }
+    let base = face.map(|v| level - v);
+    let radius = (scaled_topface_gap(frame.width) / 3) as f64;
+    let mut mixed_outlier = false;
+    let (mut area, mut sx, mut sy, mut xx, mut yy) = (0., 0., 0., 0., 0.);
+    for row in t..=b {
+        for col in l..=r {
+            let p = at(col, row);
+            let (u, v) = (f64::from(col) - cx, f64::from(row) - cy);
+            // A colored fringe must surround a solid, neutral core.
+            if u.abs() <= radius && v.abs() <= radius
+                && (p != [p[0]; 3] || p[0].abs_diff(peak) > 1)
+            {
+                return None;
+            }
+            if bg_dist(p, face) <= 8 {
+                continue;
+            }
+            let high = p[0].max(p[1]).max(p[2]);
+            let low = p[0].min(p[1]).min(p[2]);
+            let (shade, error) = shadow_mix(p.map(|v| level.saturating_sub(v)), base);
+            if high > peak || error > 2. || shade >= 1. {
+                return None;
+            }
+            // A darker neutral band is ink, not an antialiased edge.
+            // Allow at most one rounding outlier with a residual tint.
+            if high - low <= 1 && level.saturating_sub(high) > 1 && error > 1. {
+                if high == low || mixed_outlier {
+                    return None;
+                }
+                mixed_outlier = true;
+            }
+            let weight = 1. - shade;
+            area += weight;
+            sx += weight * u;
+            sy += weight * v;
+            xx += weight * u * u;
+            yy += weight * v * v;
+        }
+    }
+    // Only recover a fringe that actually extends the detected component.
+    if area <= f64::from(observed) {
+        return None;
+    }
+    // A filled ellipse spans four standard deviations. Include partially covered end pixels.
+    let diameter = |first: f64, second: f64| (4. * (second / area - (first / area).powi(2)).sqrt()).ceil() as i32;
+    Some((cx + sx / area, cy + sy / area, diameter(sx, xx), diameter(sy, yy)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_bright_dot_candidates(
     frame: &Frame,
@@ -1533,7 +1602,7 @@ fn eval_bright_dot_candidates(
         let (mut sx, mut sy) = (0i64, 0i64);
         let mut dot_sum = [0i64; 3];
         let mut dot_v_sum = 0i64;
-        let (mut min_v, mut max_v) = (u8::MAX, 0u8);
+        let (mut min_v, mut max_v, mut level) = (u8::MAX, 0u8, 0u8);
         for yy in y..y + bh {
             let label_row = &labels[yy as usize * w..][..w];
             let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
@@ -1547,6 +1616,8 @@ fn eval_bright_dot_candidates(
                     dot_sum[2] += i64::from(p[2]);
                     let v = p[0].max(p[1]).max(p[2]);
                     min_v = min_v.min(v);
+                    // Ignore a single brightness spike when estimating ink.
+                    level = level.max(v.min(max_v));
                     max_v = max_v.max(v);
                     dot_v_sum += i64::from(v);
                 }
@@ -1578,14 +1649,17 @@ fn eval_bright_dot_candidates(
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
-        let on_projection = projected_marker(dx, dy, bw, bh);
-        let overbright = dot_sum.iter().all(|&sum| sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT));
-        if overbright {
+        // Edge pixels pick up the face color. Measure brightness with the same
+        // value channel as the mask, so a colored fringe cannot hide white ink.
+        let overbright = dot_v_sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT);
+        let neutral = dot_sum == [dot_v_sum; 3];
+        let blended = aim.filter(|_| overbright && !neutral && max_v < 255)
+            .and_then(|a| blended_marker(frame, bbox, dx, dy, level, max_v, area)
+                .filter(|&(x, y, w, h)| points_close((x, y), a.target, 1.) && projected_marker(x, y, w, h)));
+        let on_projection = blended.is_some() || projected_marker(dx, dy, bw, bh);
+        if overbright && blended.is_none() {
             let lit_marker = on_projection && aim.is_some_and(|aim| {
-                // Channel sums equal the sum of maxima only for neutral ink.
-                // Check the actual range so a white rim cannot cancel a dark inset.
-                if max_v < 255 && max_v - min_v <= 1 && dot_sum == [dot_v_sum; 3]
-                    && points_close((dx, dy), aim.target, 1.0)
+                if neutral && max_v < 255 && max_v - min_v <= 1 && points_close((dx, dy), aim.target, 1.)
                 {
                     return true;
                 }
@@ -1688,8 +1762,9 @@ fn eval_bright_dot_candidates(
             continue;
         }
         push_diag(true, dv, min_dc, None);
+        let (x, y) = blended.map_or((dx, dy), |(x, y, _, _)| (x, y));
         out.push(DotCandidate {
-            dot: (dx, dy, area),
+            dot: (x, y, area),
             primary: primary && !projected_only,
             projected_only,
             contrast_margin: dv - bright_delta,
@@ -3047,19 +3122,17 @@ fn find_target(
             })
         };
         let roof_pixel = |x: usize, y| median_pixel(x.clamp(bx + 1, bx + bw - 2), y);
-        let roof_midpoint = |apex: usize, bottom: usize, ink, cropped: bool| {
+        let on_roof = |x, y, ink, mixed| bg_dist(pixel(x, y), ink) <= 8
+            || (mixed && bg_dist(roof_pixel(x, y), ink) <= 8);
+        let roof_midpoint = |apex: usize, top: f64, bottom: usize, ink, mixed: bool| {
             let mut end = bottom.saturating_sub(gap);
-            // The last row can be a single pixel at the tip. On the wider rows
-            // a noisy center pixel must not cut off the rest of the face.
-            while end < bottom + gap
-                && (bg_dist(pixel(apex, end + 1), ink) <= 8
-                    || (cropped && bg_dist(roof_pixel(apex, end + 1), ink) <= 8))
-            {
+            while end < bottom + gap && on_roof(apex, end + 1, ink, mixed) {
                 end += 1;
             }
-            (chosen.top_y + end as f64) * 0.5
+            (top + end as f64) * 0.5
         };
         let mut roof_y = None;
+        let bottom = (2. * flank_y - chosen.top_y).round() as usize;
         let at_border = bx == 0 || bx + bw == frame.width;
         if wb.is_white_block || (at_border && separate && !needs_marker && selected.model == "diamond") {
             // Follow the top surface itself. Clipping can shorten its fitted
@@ -3130,7 +3203,7 @@ fn find_target(
                         return Ok(TargetSelection::Ambiguous);
                     }
                     roof_y = Some(if closed {
-                        roof_midpoint(apex, bottom, ink, cropped)
+                        roof_midpoint(apex, chosen.top_y, bottom, ink, cropped)
                     } else {
                         // A curved front can hide the tip. Off axis, require both corners,
                         // a continuous lower slope and solid pixels down the center.
@@ -3229,10 +3302,28 @@ fn find_target(
                     && reachable(x, y)
             };
 
+            // For bright ink compare against both visible ends of the face.
+            // The first mask row can sit on either side of a resampled tip.
+            let mut marker_y = None;
+            if by + 2 * gap <= bottom && bottom + gap < by + bh {
+                let ink = roof_pixel(apex, by + gap);
+                if bg_dist(roof_pixel(apex, bottom - gap), ink) <= 8
+                    && bg_dist(roof_pixel(apex, bottom + gap), ink) > 8
+                {
+                    let mut first = by + gap;
+                    let center = chosen.x.floor() as usize..=chosen.x.ceil() as usize;
+                    while first > by.saturating_sub(gap)
+                        && center.clone().any(|x| on_roof(x, first - 1, ink, true))
+                    {
+                        first -= 1;
+                    }
+                    marker_y = Some(roof_midpoint(apex, first as f64, bottom, ink, true));
+                }
+            }
             if let Some(dot) = find_target_dot(
                 frame,
                 &chosen,
-                Aim { piece: (piece.x, piece.y), target: (chosen.x, flank_y) },
+                Aim { piece: (piece.x, piece.y), target: (chosen.x, marker_y.unwrap_or(flank_y)) },
                 radius,
                 min_dot_area,
                 max_dot_area,
@@ -3247,10 +3338,12 @@ fn find_target(
             ) {
                 chosen.y = dot.1;
                 if selected.halo_stripped {
-                    // A partial ring pulls the centroid off the hole. Verify
-                    // the marker at the tip's x before following its centroid.
-                    let core = roof_pixel(apex, dot.1.round() as usize);
-                    if core.iter().all(|&v| f64::from(v) < cfg.f("center_dot_val_min"))
+                    // A residual arc can pull the centroid away from a gap.
+                    // Check the strip between the face midpoint and the mark.
+                    let mid = marker_y.unwrap_or(dot.1);
+                    let mut core = mid.min(dot.1).round() as usize..=mid.max(dot.1).round() as usize;
+                    let min_value = cfg.f("center_dot_val_min");
+                    if core.any(|y| roof_pixel(apex, y).iter().any(|&v| f64::from(v) < min_value))
                         || !landing_supported(frame, row_bg, &chosen)
                     {
                         return Ok(TargetSelection::Ambiguous);
@@ -3261,7 +3354,6 @@ fn find_target(
             }
         }
 
-        let bottom = (2. * flank_y - chosen.top_y).round() as usize;
         if joined && roof_y.is_none() && chosen.dot.is_none()
             && by + 2 * gap <= bottom && bottom + gap < frame.height
         {
@@ -3281,7 +3373,7 @@ fn find_target(
             if bg_dist(roof_pixel(far, flank_y.round() as usize), ink) <= 8
                 && !background(front, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
             {
-                roof_y = Some(roof_midpoint(apex, bottom, ink, false));
+                roof_y = Some(roof_midpoint(apex, chosen.top_y, bottom, ink, false));
             }
         }
         if let Some(y) = roof_y.filter(|_| chosen.dot.is_none()) {
