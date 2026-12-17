@@ -5,7 +5,7 @@
   #define OutputDir "..\..\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.1-rc.7"
+  #define AppVersion "2.0.1-rc.8"
 #endif
 #ifndef AppVersionInfo
   #define AppVersionInfo "2.0.1.0"
