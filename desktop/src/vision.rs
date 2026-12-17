@@ -1499,7 +1499,8 @@ fn filled_ellipse(
 // Recover the footprint lost when a neutral disc is resampled onto a colored face.
 // The two-pixel rim is the same one used below for the contrast measurement.
 fn blended_marker(
-    frame: &Frame, [x, y, w, h]: [i32; 4], cx: f64, cy: f64, level: u8,
+    frame: &Frame, [x, y, w, h]: [i32; 4], cx: f64, cy: f64,
+    level: u8, peak: u8, observed: i32,
 ) -> Option<(f64, f64, i32, i32)> {
     let (l, t, r, b) = (x - 2, y - 2, x + w + 1, y + h + 1);
     if l < 0 || t < 0 || r >= frame.width as i32 || b >= frame.height as i32 {
@@ -1518,6 +1519,7 @@ fn blended_marker(
     }
     let base = face.map(|v| level - v);
     let radius = (scaled_topface_gap(frame.width) / 3) as f64;
+    let mut mixed_outlier = false;
     let (mut area, mut sx, mut sy, mut xx, mut yy) = (0., 0., 0., 0., 0.);
     for row in t..=b {
         for col in l..=r {
@@ -1525,19 +1527,26 @@ fn blended_marker(
             let (u, v) = (f64::from(col) - cx, f64::from(row) - cy);
             // A colored fringe must surround a solid, neutral core.
             if u.abs() <= radius && v.abs() <= radius
-                && (p != [p[0]; 3] || p[0].abs_diff(level) > 1)
+                && (p != [p[0]; 3] || p[0].abs_diff(peak) > 1)
             {
                 return None;
             }
             if bg_dist(p, face) <= 8 {
                 continue;
             }
-            if p.iter().any(|&v| v > level) {
+            let high = p[0].max(p[1]).max(p[2]);
+            let low = p[0].min(p[1]).min(p[2]);
+            let (shade, error) = shadow_mix(p.map(|v| level.saturating_sub(v)), base);
+            if high > peak || error > 2. || shade >= 1. {
                 return None;
             }
-            let (shade, error) = shadow_mix(p.map(|v| level - v), base);
-            if error > 2. || shade >= 1. {
-                return None;
+            // A darker neutral band is ink, not an antialiased edge.
+            // Allow at most one rounding outlier with a residual tint.
+            if high - low <= 1 && level.saturating_sub(high) > 1 && error > 1. {
+                if high == low || mixed_outlier {
+                    return None;
+                }
+                mixed_outlier = true;
             }
             let weight = 1. - shade;
             area += weight;
@@ -1547,7 +1556,8 @@ fn blended_marker(
             yy += weight * v * v;
         }
     }
-    if area <= 0. {
+    // Only recover a fringe that actually extends the detected component.
+    if area <= f64::from(observed) {
         return None;
     }
     // A filled ellipse spans four standard deviations. Include partially covered end pixels.
@@ -1592,7 +1602,7 @@ fn eval_bright_dot_candidates(
         let (mut sx, mut sy) = (0i64, 0i64);
         let mut dot_sum = [0i64; 3];
         let mut dot_v_sum = 0i64;
-        let (mut min_v, mut max_v) = (u8::MAX, 0u8);
+        let (mut min_v, mut max_v, mut level) = (u8::MAX, 0u8, 0u8);
         for yy in y..y + bh {
             let label_row = &labels[yy as usize * w..][..w];
             let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
@@ -1606,6 +1616,8 @@ fn eval_bright_dot_candidates(
                     dot_sum[2] += i64::from(p[2]);
                     let v = p[0].max(p[1]).max(p[2]);
                     min_v = min_v.min(v);
+                    // Ignore a single brightness spike when estimating ink.
+                    level = level.max(v.min(max_v));
                     max_v = max_v.max(v);
                     dot_v_sum += i64::from(v);
                 }
@@ -1642,13 +1654,12 @@ fn eval_bright_dot_candidates(
         let overbright = dot_v_sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT);
         let neutral = dot_sum == [dot_v_sum; 3];
         let blended = aim.filter(|_| overbright && !neutral && max_v < 255)
-            .and_then(|a| blended_marker(frame, bbox, dx, dy, max_v)
+            .and_then(|a| blended_marker(frame, bbox, dx, dy, level, max_v, area)
                 .filter(|&(x, y, w, h)| points_close((x, y), a.target, 1.) && projected_marker(x, y, w, h)));
         let on_projection = blended.is_some() || projected_marker(dx, dy, bw, bh);
-        if overbright {
+        if overbright && blended.is_none() {
             let lit_marker = on_projection && aim.is_some_and(|aim| {
-                if blended.is_some() || (neutral && max_v < 255 && max_v - min_v <= 1
-                    && points_close((dx, dy), aim.target, 1.))
+                if neutral && max_v < 255 && max_v - min_v <= 1 && points_close((dx, dy), aim.target, 1.)
                 {
                     return true;
                 }
