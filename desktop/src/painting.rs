@@ -42,6 +42,14 @@ pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
 pub const AMBER: u32 = 0x1fb3ff;
 pub const ALERT: u32 = 0x475ae0; // rgb(0xe05a47)
 pub const DEFAULT_RATIOS: [f32; 3] = [0.58, 0.66, 0.66];
+fn accent_amber(c: Colors) -> u32 {
+    // Richer burnished gold on cream light panels for crisp fine-line & typography contrast.
+    if (c.panel & 0xff) < 0x80 {
+        AMBER
+    } else {
+        rgb(0xd98700)
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Colors {
     pub paper: u32,
@@ -202,12 +210,25 @@ impl Layout {
     pub fn diagram_pixels(self) -> RECT {
         self.pixels(self.diagram())
     }
-    pub fn entry_bar_pixels(self) -> [RECT; 3] {
+    pub fn top_stripe_pixels(self) -> RECT {
+        self.pixels(rect(0, 0, self.w + 2, 3))
+    }
+    pub fn entry_bar_pixels(self) -> [RECT; 6] {
         let left_split = self.position(Divider::LeftRow);
+        let right_split = self.position(Divider::RightRow);
+        let right_width = self.w - self.right() - 24;
         [
+            self.top_stripe_pixels(),
+            self.pixels(rect(24, 131, self.w - 48, 3)),
             self.pixels(rect(24, self.top, 80, 5)),
             self.pixels(rect(self.right(), self.top, 80, 5)),
             self.pixels(rect(24, left_split + 12, 80, 5)),
+            self.pixels(rect(
+                self.right() + 16,
+                right_split + 50,
+                (right_width - 32).max(4),
+                3,
+            )),
         ]
     }
     pub fn divider_dirty_pixels(self, d: Divider) -> RECT {
@@ -384,6 +405,7 @@ impl Drop for Fonts {
 pub struct ButtonAnim {
     pub hover: Spring,
     pub press: Spring,
+    pub flash: Spring,
 }
 
 impl Default for ButtonAnim {
@@ -391,21 +413,32 @@ impl Default for ButtonAnim {
         Self {
             hover: Spring::hover(0.0),
             press: Spring::press(0.0),
+            flash: Spring::pulse(0.0),
         }
     }
 }
 
 impl ButtonAnim {
     pub fn active(&self) -> bool {
-        !self.hover.settled() || !self.press.settled()
+        !self.hover.settled() || !self.press.settled() || !self.flash.settled()
     }
     pub fn step(&mut self, dt: f32) {
         self.hover.step(dt);
         self.press.step(dt);
+        self.flash.step(dt);
     }
     pub fn snap(&mut self) {
         self.hover.snap(self.hover.target);
         self.press.snap(self.press.target);
+        self.flash.snap(self.flash.target);
+    }
+    pub fn trigger_flash(&mut self, motion: bool) {
+        if motion {
+            self.flash.snap(1.0);
+            self.flash.set_target(0.0);
+        } else {
+            self.flash.snap(0.0);
+        }
     }
 }
 
@@ -458,7 +491,8 @@ impl LogTone {
             Self::Alert
         } else if text.starts_with("第 ") && text.contains("已落地") {
             Self::Landed
-        } else if text.contains("已找到") || text.contains("通过") || text.contains("识别后端") {
+        } else if text.contains("已找到") || text.contains("通过") || text.contains("识别后端")
+        {
             Self::Info
         } else {
             Self::Normal
@@ -492,13 +526,24 @@ pub struct Scene {
     pub buttons: HashMap<Id, ButtonAnim>,
     pub theme_thumb: Spring,
     pub charging: Spring,
+    pub charge_started: Option<Instant>,
     pub daemon_check: Spring,
     pub phase_tone: PhaseTone,
     pub phase_prev_colors: (u32, u32, u32, u32),
     pub phase_target_colors: (u32, u32, u32, u32),
     pub phase_blend: Spring,
     pub phase_slide: Spring,
+    pub phase_beacon_active: bool,
+    pub top_sheen_active: bool,
+    pub primary_live: bool,
     pub countdown_ratio: Option<f32>,
+    pub countdown_spring: Spring,
+    pub score_flash: Spring,
+    pub score_flash_strong: bool,
+    pub jumps_flash: Spring,
+    pub copy_flash: Spring,
+    pub combo_open: Spring,
+    pub notice_anim: Spring,
     pub log_items: VecDeque<(u64, Instant, LogTone)>,
     pub fast_resize: bool,
     pub font_scale: f32,
@@ -595,12 +640,61 @@ impl Scene {
             )
         };
         fill(dc, dirty, c.paper);
-        if hits(l.pixels(rect(0, 0, l.w + 2, 136))) {
-            box_at(0, 0, l.w, 53, c.header);
-            box_at(0, 52, l.w, 1, c.rule);
-            for (i, hex) in [0xe2a4bc, 0xffb31f, 0xa2c7af].into_iter().enumerate() {
-                box_at(i as i32 * l.w / 3, 0, l.w / 3 + 1, 3, rgb(hex));
+        let stripe_px = l.top_stripe_pixels();
+        if hits(stripe_px) {
+            box_at(0, 0, l.w, 3, c.header);
+            let stripe_p = if self.motion {
+                spring_curve(entry_s, 0.36, 0.88).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let max_x = ((l.w as f32) * stripe_p).round() as i32;
+            let segs = [0xe2a4bc_u32, 0xffb31f, 0xa2c7af];
+            for (i, hex) in segs.into_iter().enumerate() {
+                let sx = i as i32 * l.w / 3;
+                let sw = (l.w / 3 + 1).min((max_x - sx).max(0));
+                if sw > 0 {
+                    box_at(sx, 0, sw, 3, rgb(hex));
+                }
             }
+            if self.motion
+                && self.top_sheen_active
+                && entry_s >= ENTRY_DURATION.as_secs_f32() - 1e-3
+                && l.w > 24
+            {
+                let cycle = 2.8_f32;
+                let phase = (self
+                    .frame_time
+                    .saturating_duration_since(self.transition)
+                    .as_secs_f32()
+                    % cycle)
+                    / cycle;
+                let center_u = -0.14 + phase * 1.28;
+                let half_u = 0.095_f32;
+                let sheen_tint = rgb(0xfffefa);
+                const STEPS: i32 = 11;
+                for s in 0..STEPS {
+                    let u0 = center_u - half_u + (2.0 * half_u) * (s as f32 / STEPS as f32);
+                    let u1 = center_u - half_u + (2.0 * half_u) * ((s + 1) as f32 / STEPS as f32);
+                    let um = (u0 + u1) * 0.5;
+                    if um <= 0.0 || um >= 1.0 {
+                        continue;
+                    }
+                    let dist = ((um - center_u) / half_u).abs().clamp(0.0, 1.0);
+                    let bell = (1.0 - dist * dist).powi(2);
+                    let seg_idx = ((um * 3.0).floor() as usize).min(2);
+                    let col = lerp_color(rgb(segs[seg_idx]), sheen_tint, 0.56 * bell);
+                    let x0 = (u0.clamp(0.0, 1.0) * l.w as f32).floor() as i32;
+                    let x1 = (u1.clamp(0.0, 1.0) * l.w as f32).ceil() as i32;
+                    if x1 > x0 {
+                        box_at(x0, 0, x1 - x0, 3, col);
+                    }
+                }
+            }
+        }
+        if hits(l.pixels(rect(0, 3, l.w + 2, 133))) {
+            box_at(0, 3, l.w, 50, c.header);
+            box_at(0, 52, l.w, 1, c.rule);
             box_at(24, 15, 25, 25, AMBER);
             label(
                 dc,
@@ -622,7 +716,15 @@ impl Scene {
             );
             text(24, 60, 310, 24, f.latin, c.muted, "//  JUMP CONSOLE");
             text(22, 82, 430, 48, f.title, c.ink, "跳一跳控制台");
-            box_at(24, 132, l.w - 48, 1, c.ink);
+            let hero_p = if self.motion {
+                spring_curve((entry_s - 0.04).max(0.0), 0.36, 0.88).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let rule_w = ((l.w - 48).max(0) as f32 * hero_p).round() as i32;
+            if rule_w > 0 {
+                box_at(24, 132, rule_w, 1, c.ink);
+            }
         }
         let active_drag = self.drag.map(|(d, _)| d);
         for d in Divider::ALL {
@@ -728,7 +830,15 @@ impl Scene {
                     c.muted,
                     "ACTIVITY",
                 );
-                box_at(x + 16, y + 39, w - 32, 1, c.rule);
+                let act_p = if self.motion {
+                    spring_curve((entry_s - 0.135).max(0.0), 0.34, 0.86).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let rw = ((w - 32).max(0) as f32 * act_p).round() as i32;
+                if rw > 0 {
+                    box_at(x + 16, y + 39, rw, 1, c.rule);
+                }
                 continue;
             }
             let bar_amount = if self.motion {
@@ -767,7 +877,13 @@ impl Scene {
                         fill(dc, rect(r.left, ry, l.px(right_width - 36), 1), c.rule);
                         label(dc, r, f.small, c.muted, s, DT_LEFT);
                     }
-                    box_at(l.right() + 18, right_split - 49, right_width - 36, 1, c.rule);
+                    box_at(
+                        l.right() + 18,
+                        right_split - 49,
+                        right_width - 36,
+                        1,
+                        c.rule,
+                    );
                     text(
                         l.right() + 18,
                         right_split - 43,
@@ -794,14 +910,7 @@ impl Scene {
             }
         }
     }
-    unsafe fn draw_diagram_aa(
-        &self,
-        dc: HDC,
-        bounds: RECT,
-        entry: f32,
-        pose: Pose,
-        now: Instant,
-    ) {
+    unsafe fn draw_diagram_aa(&self, dc: HDC, bounds: RECT, entry: f32, pose: Pose, now: Instant) {
         let clip = self.layout.pixels(bounds);
         let px_w = clip.right - clip.left;
         let px_h = clip.bottom - clip.top;
@@ -809,13 +918,7 @@ impl Scene {
             return;
         }
         if !self.fast_resize && px_w <= 1600 && px_h <= 1200 {
-            let ripple_active = self.motion
-                && self.landing.is_some_and(|j| {
-                    now.saturating_duration_since(j.started)
-                        < j.flight_duration() + Duration::from_millis(440)
-                        || j.bullseye_ripple_start()
-                            .is_some_and(|t| now < t + Jump::BULLSEYE_DURATION)
-                });
+            let ripple_active = self.motion && self.landing.is_some_and(|j| now < j.visual_end());
             let charge_active = self.charging.value > 0.02;
             let cache_key = (!ripple_active && !charge_active).then_some(DiagramCacheKey {
                 w: px_w,
@@ -827,6 +930,8 @@ impl Scene {
                 along: pose.along.to_bits(),
                 lift: pose.lift.to_bits(),
                 squash: pose.squash.to_bits(),
+                lean: pose.lean.to_bits(),
+                tile_dip: pose.tile_dip.to_bits(),
                 camera: pose.camera.to_bits(),
                 target_tile: pose.target_tile,
             });
@@ -848,6 +953,14 @@ impl Scene {
                                 now,
                             );
                             buf.downsample_2x(px_w, px_h);
+                            self.draw_bullseye_pop(
+                                out_dc,
+                                local,
+                                self.layout.scale,
+                                entry,
+                                pose,
+                                now,
+                            );
                             buf.cache = cache_key;
                         }
                         copied =
@@ -863,7 +976,72 @@ impl Scene {
         IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
         fill(dc, clip, self.colors.panel);
         self.diagram_scaled(dc, bounds, self.layout.scale, entry, pose, now);
+        self.draw_bullseye_pop(dc, bounds, self.layout.scale, entry, pose, now);
         RestoreDC(dc, saved_clip);
+    }
+    unsafe fn draw_bullseye_pop(
+        &self,
+        dc: HDC,
+        bounds: RECT,
+        scale: f32,
+        entry: f32,
+        pose: Pose,
+        now: Instant,
+    ) {
+        if !self.motion {
+            return;
+        }
+        let Some(jump) = self.landing.filter(|j| j.bullseye && j.score_delta >= 2) else {
+            return;
+        };
+        let Some(b_start) = jump.bullseye_ripple_start() else {
+            return;
+        };
+        if now < b_start {
+            return;
+        }
+        let bs = now.saturating_duration_since(b_start).as_secs_f32();
+        let b_dur = Jump::BULLSEYE_DURATION.as_secs_f32();
+        if bs >= b_dur {
+            return;
+        }
+        let w = (bounds.right - bounds.left) as f32;
+        let h = (bounds.bottom - bounds.top) as f32;
+        if h < 24.0 {
+            return;
+        }
+        let rp = (bs / b_dur).clamp(0.0, 1.0);
+        let rise = 1.0 - (1.0 - rp).powi(3);
+        let alpha = if rp < 0.14 {
+            rp / 0.14
+        } else if rp > 0.56 {
+            1.0 - ((rp - 0.56) / 0.44).powi(2)
+        } else {
+            1.0
+        }
+        .clamp(0.0, 1.0);
+        if alpha <= 0.02 {
+            return;
+        }
+        let tile = (w * 0.14).min(h * 0.40);
+        let k_size = (tile * 0.155).min(h * 0.064).min(15.0);
+        let along = jump.to as f32 - pose.camera;
+        let gx = w * (0.23 + 0.54 * along);
+        let gy = h * (0.72 - 0.17 * along + (1.0 - entry) * 0.025);
+        let cx = ((bounds.left as f32 + gx) * scale).round() as i32;
+        let cy = ((bounds.top as f32 + gy - k_size * 3.55 - 24.0 * rise) * scale).round() as i32;
+        let bw = (48.0 * scale).round() as i32;
+        let bh = (22.0 * scale).round() as i32;
+        let text = format!("+{}", jump.score_delta);
+        let col = lerp_color(self.colors.panel, accent_amber(self.colors), alpha);
+        label(
+            dc,
+            rect(cx - bw / 2, cy - bh / 2, bw, bh),
+            self.fonts.latin,
+            col,
+            &text,
+            DT_CENTER,
+        );
     }
     unsafe fn diagram_scaled(
         &self,
@@ -880,6 +1058,7 @@ impl Scene {
             return;
         }
         let c = self.colors;
+        let amber_accent = accent_amber(c);
         let pt = |x: f32, y: f32| POINT {
             x: ((bounds.left as f32 + x) * scale).round() as i32,
             y: ((bounds.top as f32 + y) * scale).round() as i32,
@@ -935,6 +1114,36 @@ impl Scene {
         let depth = tile * 0.22;
         let cam = pose.camera;
         let base = cam.floor() as i32;
+        let aa_stroke = (scale / self.layout.scale.max(0.5)).round().clamp(1.0, 3.0) as i32;
+
+        let jump_age = self
+            .landing
+            .filter(|_| self.motion)
+            .map(|j| (j, now.saturating_duration_since(j.started)));
+        let mid_flight = jump_age.is_some_and(|(j, age)| age < j.flight_duration());
+        let charge_t = if !mid_flight {
+            self.charging.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let phase_s = now.saturating_duration_since(self.transition).as_secs_f32();
+        let charge_pulse = 0.5 + 0.5 * (phase_s * 5.0).sin();
+
+        let dip_px = if self.motion {
+            pose.tile_dip * depth * 0.52
+        } else {
+            0.0
+        };
+        let depressed_tile = jump_age.and_then(|(j, age)| {
+            if age >= j.flight_duration() {
+                Some(j.to)
+            } else if pose.tile_dip.abs() > 1e-4 {
+                Some(j.to - 1)
+            } else {
+                None
+            }
+        });
+
         for k in (base - 1..=base + 2).rev() {
             let side = k as f32 - cam;
             if !(-0.95..=2.2).contains(&side) {
@@ -954,20 +1163,73 @@ impl Scene {
             } else {
                 0.0
             };
+            let tile_dip = if depressed_tile == Some(k) {
+                dip_px
+            } else {
+                0.0
+            };
             let (x, base_y) = ground(side);
-            let y = base_y + drop_y;
+            if drop_y < -1.0 {
+                let drop_frac = (-drop_y / (h * 0.14)).clamp(0.0, 1.0);
+                let sr = tile * (0.88 - 0.24 * drop_frac);
+                let s_col = lerp_color(c.panel, c.rule, 0.34 * (1.0 - fade) * drop_frac);
+                face(
+                    &[
+                        pt(x - sr, base_y + depth * 0.45),
+                        pt(x, base_y + depth * 0.45 - sr * 0.36),
+                        pt(x + sr, base_y + depth * 0.45),
+                        pt(x, base_y + depth * 0.45 + sr * 0.36),
+                    ],
+                    s_col,
+                );
+            }
+            let y = base_y + drop_y + tile_dip;
             let left = pt(x - tile, y);
             let front = pt(x, y + rim);
             let right = pt(x + tile, y);
             let bottom = pt(x, y + rim + depth);
             let col_rule = lerp_color(c.rule, c.panel, fade);
             let col_paper = lerp_color(c.paper, c.panel, fade);
-            let col_chip = lerp_color(c.chip, c.panel, fade);
+            let mut col_chip = lerp_color(c.chip, c.panel, fade);
+            // Warm amber under-glow on the standing tile while charging.
+            if charge_t > 0.02 && side.abs() < 0.18 {
+                col_chip = lerp_color(
+                    col_chip,
+                    AMBER,
+                    0.11 * charge_t * (0.72 + 0.28 * charge_pulse),
+                );
+            }
+            // Brief impact highlight on the landed tile upon touchdown / bullseye.
+            if let Some((j, age)) = jump_age {
+                if k == j.to && age >= j.flight_duration() {
+                    let post_s = (age - j.flight_duration()).as_secs_f32();
+                    if post_s < 0.32 {
+                        let k_flash = (1.0 - post_s / 0.32).powi(2);
+                        let boost = if j.bullseye { 0.26 } else { 0.09 };
+                        col_chip = lerp_color(col_chip, AMBER, boost * k_flash);
+                    }
+                    if let Some(b_start) = j.bullseye_ripple_start() {
+                        if now >= b_start {
+                            let bs = now.saturating_duration_since(b_start).as_secs_f32();
+                            if bs < 0.36 {
+                                let bf = (1.0 - bs / 0.36).powi(2);
+                                col_chip = lerp_color(col_chip, AMBER, 0.22 * bf);
+                            }
+                        }
+                    }
+                }
+            }
             face(&[left, front, bottom, pt(x - tile, y + depth)], col_rule);
             face(&[front, right, pt(x + tile, y + depth), bottom], col_paper);
             face(&[left, pt(x, y - rim), right, front], col_chip);
             if k == pose.target_tile {
-                let mark = tile * 0.13;
+                let seat_ping = if self.motion && (1.0..=1.18).contains(&side) {
+                    let sp = ((1.18 - side) / 0.18).clamp(0.0, 1.0);
+                    (std::f32::consts::PI * sp).sin()
+                } else {
+                    0.0
+                };
+                let mark = tile * 0.13 * (1.0 + 0.28 * seat_ping);
                 let col_mark = lerp_color(AMBER, c.panel, fade);
                 face(
                     &[
@@ -978,20 +1240,83 @@ impl Scene {
                     ],
                     col_mark,
                 );
+                if charge_t > 0.04 && fade < 0.2 {
+                    let target_ring = mark * (1.55 + 0.55 * charge_pulse);
+                    stroke_diamond(
+                        x,
+                        y,
+                        target_ring,
+                        lerp_color(
+                            col_chip,
+                            amber_accent,
+                            0.58 * charge_t * (1.0 - 0.35 * charge_pulse),
+                        ),
+                        1,
+                    );
+                }
             }
         }
 
         let k_size = (tile * 0.155).min(h * 0.064).min(15.);
 
-        let aa_stroke = (scale / self.layout.scale.max(0.5)).round().clamp(1.0, 3.0) as i32;
-        // Landing ripple & charging ring on the tile surface.
-        let mut mid_flight = false;
-        if let Some(jump) = self.landing.filter(|_| self.motion) {
-            let age = now.saturating_duration_since(jump.started);
+        // Subtle isometric aim sightline dots while charging.
+        if charge_t > 0.05 && self.motion {
+            let dot_r = (scale * 1.45).max(1.2);
+            for i in 0..5 {
+                let u = 0.24 + i as f32 * 0.13;
+                let (dx, dy) = ground(u);
+                let wave = 0.5 + 0.5 * (phase_s * 6.0 - i as f32 * 0.85).sin();
+                let dot_col = lerp_color(c.panel, amber_accent, charge_t * (0.22 + 0.34 * wave));
+                let p = pt(dx, dy);
+                let r = dot_r.round() as i32;
+                oval(
+                    POINT {
+                        x: p.x - r,
+                        y: p.y - r,
+                    },
+                    POINT {
+                        x: p.x + r,
+                        y: p.y + r,
+                    },
+                    dot_col,
+                );
+            }
+        }
+
+        // Landing ripple, geometric bullseye burst, and tapered parabolic flight ribbon.
+        if let Some((jump, age)) = jump_age {
             let flight = jump.flight_duration();
             if age < flight {
-                mid_flight = true;
-                let samples = [84u64, 70, 56, 42, 28, 14, 0];
+                // Takeoff motes gently dispersing from the launch pad.
+                let age_s = age.as_secs_f32();
+                if age_s < 0.18 {
+                    let mp = (age_s / 0.18).clamp(0.0, 1.0);
+                    let mease = 1.0 - (1.0 - mp).powi(2);
+                    let (ox, oy) = ground((jump.to - 1) as f32 - cam);
+                    let mote_col =
+                        lerp_color(lerp_color(c.muted, amber_accent, 0.38), c.chip, mp * mp);
+                    for (dx_dir, dy_dir) in [(-1.0_f32, 0.30_f32), (-0.45, -0.35), (0.35, 0.42)] {
+                        let mx = ox + dx_dir * tile * (0.14 + 0.26 * mease);
+                        let my = oy + dy_dir * tile * (0.09 + 0.14 * mease) - mease * 4.0;
+                        let mr = ((1.0 - 0.55 * mp) * scale * 1.3).max(1.0).round() as i32;
+                        let mp_pt = pt(mx, my);
+                        oval(
+                            POINT {
+                                x: mp_pt.x - mr,
+                                y: mp_pt.y - mr,
+                            },
+                            POINT {
+                                x: mp_pt.x + mr,
+                                y: mp_pt.y + mr,
+                            },
+                            mote_col,
+                        );
+                    }
+                }
+                // 14-sample tapered flight ribbon following the pawn's airborne trajectory.
+                let samples = [
+                    145u64, 134, 123, 112, 101, 90, 79, 68, 57, 46, 35, 24, 12, 0,
+                ];
                 let mut prev_pt: Option<POINT> = None;
                 for (idx, ms) in samples.into_iter().enumerate() {
                     let past = if ms == 0 {
@@ -1004,23 +1329,42 @@ impl Scene {
                     let p = pt(gx, gy - past.lift * h);
                     if let Some(prev) = prev_pt {
                         let frac = idx as f32 / (samples.len() - 1) as f32;
-                        let col = lerp_color(c.panel, lerp_color(c.muted, AMBER, 0.55), frac * frac);
-                        let pen = CreatePen(PS_SOLID, aa_stroke, col);
-                        if !pen.is_null() {
-                            let old_pen = SelectObject(dc, pen);
+                        let col = lerp_color(
+                            c.panel,
+                            lerp_color(c.muted, amber_accent, 0.35 + 0.65 * frac),
+                            frac * frac,
+                        );
+                        let thick =
+                            ((aa_stroke as f32) * (0.65 + 1.35 * frac)).round().max(1.0) as i32;
+                        if thick <= 1 {
+                            SelectObject(dc, GetStockObject(DC_PEN));
+                            SetDCPenColor(dc, col);
                             MoveToEx(dc, prev.x, prev.y, null_mut());
                             LineTo(dc, p.x, p.y);
-                            SelectObject(dc, old_pen);
-                            DeleteObject(pen);
+                        } else {
+                            let pen = CreatePen(PS_SOLID, thick, col);
+                            if !pen.is_null() {
+                                let old_pen = SelectObject(dc, pen);
+                                MoveToEx(dc, prev.x, prev.y, null_mut());
+                                LineTo(dc, p.x, p.y);
+                                SelectObject(dc, old_pen);
+                                DeleteObject(pen);
+                            }
                         }
                     }
                     prev_pt = Some(p);
                 }
             } else {
-                let (lx, ly) = ground(jump.to as f32 - cam);
+                let (lx, base_ly) = ground(jump.to as f32 - cam);
+                let ly = base_ly
+                    + if depressed_tile == Some(jump.to) {
+                        dip_px
+                    } else {
+                        0.0
+                    };
                 let post_s = (age - flight).as_secs_f32();
-                if post_s < 0.42 && jump.bullseye_ripple_start().is_none_or(|t| now < t) {
-                    let rp = (post_s / 0.42).clamp(0.0, 1.0);
+                if post_s < 0.44 && jump.bullseye_ripple_start().is_none_or(|t| now < t) {
+                    let rp = (post_s / 0.44).clamp(0.0, 1.0);
                     let ease = 1.0 - (1.0 - rp).powi(3);
                     stroke_diamond(
                         lx,
@@ -1040,55 +1384,90 @@ impl Scene {
                             stroke_diamond(
                                 lx,
                                 ly,
-                                tile * (0.16 + 0.72 * ease),
-                                lerp_color(AMBER, c.chip, rp * rp),
-                                aa_stroke,
+                                tile * (0.16 + 0.78 * ease),
+                                lerp_color(amber_accent, c.chip, rp * rp),
+                                (aa_stroke + 1).min(3),
                             );
                             stroke_diamond(
                                 lx,
                                 ly,
-                                tile * (0.10 + 0.46 * ease),
-                                lerp_color(AMBER, c.chip, rp),
+                                tile * (0.10 + 0.50 * ease),
+                                lerp_color(amber_accent, c.chip, rp),
                                 aa_stroke,
                             );
+                            // 6 minimal geometric spark ticks radiating cleanly in isometric space.
+                            if bs < 0.44 {
+                                let sp = (bs / 0.44).clamp(0.0, 1.0);
+                                let se = 1.0 - (1.0 - sp).powi(3);
+                                let spark_col = lerp_color(amber_accent, c.panel, sp * sp);
+                                let r_in = tile * (0.24 + 0.58 * se);
+                                let r_out = tile * (0.36 + 0.68 * se - 0.14 * sp);
+                                let pen = CreatePen(PS_SOLID, aa_stroke, spark_col);
+                                if !pen.is_null() {
+                                    let old_pen = SelectObject(dc, pen);
+                                    for i in 0..6 {
+                                        let ang = i as f32 * (std::f32::consts::TAU / 6.0) + 0.22;
+                                        let ca = ang.cos();
+                                        let sa = ang.sin() * 0.42;
+                                        let p0 = pt(lx + ca * r_in, ly + sa * r_in - se * 3.0);
+                                        let p1 = pt(lx + ca * r_out, ly + sa * r_out - se * 4.5);
+                                        MoveToEx(dc, p0.x, p0.y, null_mut());
+                                        LineTo(dc, p1.x, p1.y);
+                                    }
+                                    SelectObject(dc, old_pen);
+                                    DeleteObject(pen);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let charge_t = if !mid_flight {
-            self.charging.value.clamp(0.0, 1.0)
+        let (gx, base_gy) = ground(pose.along);
+        let standing_dip = if !mid_flight
+            && depressed_tile.is_some_and(|tk| ((tk as f32 - cam) - pose.along).abs() < 0.25)
+        {
+            dip_px
         } else {
             0.0
         };
-        let (gx, gy) = ground(pose.along);
+        let gy = base_gy + standing_dip;
         if charge_t > 0.02 {
-            let phase_s = now.saturating_duration_since(self.transition).as_secs_f32();
-            let pulse = 0.5 + 0.5 * (phase_s * 5.0).sin();
-            let ring_r = tile * (0.26 + 0.10 * charge_t + 0.045 * pulse * charge_t);
+            let ring_r = tile * (0.26 + 0.10 * charge_t + 0.045 * charge_pulse * charge_t);
             stroke_diamond(
                 gx,
                 gy,
                 ring_r,
-                lerp_color(c.chip, AMBER, 0.78 * charge_t),
+                lerp_color(c.chip, amber_accent, 0.80 * charge_t),
                 aa_stroke,
             );
             if charge_t > 0.25 {
                 stroke_diamond(
                     gx,
                     gy,
-                    ring_r * (0.68 + 0.08 * (1.0 - pulse)),
-                    lerp_color(c.chip, AMBER, 0.38 * charge_t),
+                    ring_r * (0.68 + 0.08 * (1.0 - charge_pulse)),
+                    lerp_color(c.chip, amber_accent, 0.42 * charge_t),
                     1,
                 );
             }
         }
 
-        // Ground shadow beneath the pawn.
+        // Organic pre-jump charge crouch + flight stretch + damped touchdown squash.
+        let charge_crouch = if charge_t > 0.01 && self.motion {
+            let hold_s = self
+                .charge_started
+                .map_or(0.35, |t| now.saturating_duration_since(t).as_secs_f32());
+            let build = 1.0 - (-hold_s * 2.2).exp();
+            charge_t * (0.15 * build + 0.025 * charge_pulse)
+        } else {
+            0.0
+        };
+        let eff_squash = (pose.squash + charge_crouch).clamp(-0.32, 0.95);
+
+        // Ground shadow beneath the pawn (locked to the depressing tile surface).
         let shadow_fade = (pose.lift / 0.35).clamp(0.0, 0.85);
-        let eff_squash = pose.squash + 0.08 * charge_t;
-        let sr = k_size * 0.96 * (1.0 - 0.38 * shadow_fade) * (1.0 + 0.08 * eff_squash);
+        let sr = k_size * 0.96 * (1.0 - 0.38 * shadow_fade) * (1.0 + 0.09 * eff_squash);
         let shadow_bg = if pose.along.abs() < 0.35 || (pose.along - 1.0).abs() < 0.35 {
             c.chip
         } else {
@@ -1100,10 +1479,12 @@ impl Scene {
             lerp_color(c.muted, shadow_bg, 0.50 + 0.48 * shadow_fade),
         );
 
-        let (x, y) = feet(pose);
-        let width = k_size * (1. + 0.12 * eff_squash);
-        let height = k_size * (1. - 0.16 * eff_squash);
-        let pawn = |a: f32, b: f32| pt(x + a * width, y - b * height);
+        let (x, raw_y) = feet(pose);
+        let y = raw_y + standing_dip;
+        let width = k_size * (1.0 + 0.14 * eff_squash);
+        let height = k_size * (1.0 - 0.18 * eff_squash);
+        let lean = if self.motion { pose.lean } else { 0.0 };
+        let pawn = |a: f32, b: f32| pt(x + (a + lean * b * 0.42) * width, y - b * height);
         // A rounded base and a lightly tapered neck, with the foot anchored on contact.
         BeginPath(dc);
         let top = pawn(-0.32, 1.84);
@@ -1127,7 +1508,19 @@ impl Scene {
         EndPath(dc);
         SetDCBrushColor(dc, c.ink);
         FillPath(dc);
-        oval(pawn(-0.48, 3.10), pawn(0.48, 2.14), c.ink);
+        let head_c = pawn(0.0, 2.62);
+        let head_r = (0.48 * k_size * (1.0 - 0.05 * eff_squash) * scale).round() as i32;
+        oval(
+            POINT {
+                x: head_c.x - head_r,
+                y: head_c.y - head_r,
+            },
+            POINT {
+                x: head_c.x + head_r,
+                y: head_c.y + head_r,
+            },
+            c.ink,
+        );
     }
 }
 pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
@@ -1308,6 +1701,8 @@ struct DiagramCacheKey {
     along: u32,
     lift: u32,
     squash: u32,
+    lean: u32,
+    tile_dip: u32,
     camera: u32,
     target_tile: i32,
 }
@@ -1427,7 +1822,13 @@ impl DiagramBuffer {
         }
     }
     unsafe fn downsample_2x(&self, w: i32, h: i32) {
-        if w <= 0 || h <= 0 || self.ss.w < w * 2 || self.ss.h < h * 2 || self.out.w < w || self.out.h < h {
+        if w <= 0
+            || h <= 0
+            || self.ss.w < w * 2
+            || self.ss.h < h * 2
+            || self.out.w < w
+            || self.out.h < h
+        {
             return;
         }
         let ss_stride = self.ss.w as usize;
@@ -1515,11 +1916,42 @@ unsafe fn paint_region(scene: &Scene, dc: HDC, dirty: RECT) {
 }
 
 pub unsafe fn paint(hwnd: HWND) {
+    // RGNDATA stores an aligned header followed by a variable-length RECT array.
+    #[repr(C)]
+    #[derive(Default)]
+    struct PaintRegion {
+        header: RGNDATAHEADER,
+        rects: [RECT; 16],
+    }
+    let mut region = PaintRegion::default();
+    let mut disjoint = &[][..];
+    let rgn = CreateRectRgn(0, 0, 0, 0);
+    if !rgn.is_null() {
+        if GetUpdateRgn(hwnd, rgn, 0) == COMPLEXREGION
+            && GetRegionData(
+                rgn,
+                std::mem::size_of::<PaintRegion>() as u32,
+                std::ptr::from_mut(&mut region).cast(),
+            ) != 0
+        {
+            disjoint = &region.rects[..region.header.nCount as usize];
+        }
+        DeleteObject(rgn);
+    }
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
     SCENE.with_borrow(|s| {
         if let Some(s) = s {
-            paint_region(s, dc, ps.rcPaint);
+            if disjoint.is_empty() {
+                paint_region(s, dc, ps.rcPaint);
+            } else {
+                for &r in disjoint {
+                    let mut clipped = RECT::default();
+                    if IntersectRect(&mut clipped, &r, &ps.rcPaint) != 0 {
+                        paint_region(s, dc, clipped);
+                    }
+                }
+            }
         }
     });
     EndPaint(hwnd, &ps);
@@ -1563,11 +1995,26 @@ unsafe fn chamfered_outline(dc: HDC, r: RECT, cut: i32, stroke_color: u32) {
         .min((r.bottom - r.top) / 3)
         .max(1);
     let pts = [
-        POINT { x: r.left, y: r.top },
-        POINT { x: r.right - 1, y: r.top },
-        POINT { x: r.right - 1, y: r.bottom - cut },
-        POINT { x: r.right - cut, y: r.bottom - 1 },
-        POINT { x: r.left, y: r.bottom - 1 },
+        POINT {
+            x: r.left,
+            y: r.top,
+        },
+        POINT {
+            x: r.right - 1,
+            y: r.top,
+        },
+        POINT {
+            x: r.right - 1,
+            y: r.bottom - cut,
+        },
+        POINT {
+            x: r.right - cut,
+            y: r.bottom - 1,
+        },
+        POINT {
+            x: r.left,
+            y: r.bottom - 1,
+        },
     ];
     SelectObject(dc, GetStockObject(DC_PEN));
     SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -1641,7 +2088,10 @@ unsafe fn draw_theme_slider(
     let blend = s.theme_thumb.value.clamp(0.0, 1.0);
     let thumb_cut = (left_cut as f32 + (right_cut - left_cut) as f32 * blend)
         .round()
-        .clamp(1.0, ((thumb_rect.bottom - thumb_rect.top).max(3) / 2) as f32) as i32;
+        .clamp(
+            1.0,
+            ((thumb_rect.bottom - thumb_rect.top).max(3) / 2) as f32,
+        ) as i32;
     let thumb_color = if off { c.chip } else { AMBER };
     chamfered_polygon(
         dc,
@@ -1677,7 +2127,14 @@ unsafe fn draw_theme_slider(
     );
     let active_text = if off { c.muted } else { rgb(0x171714) };
     label(dc, left_rect, s.fonts.small, active_text, "浅色", DT_CENTER);
-    label(dc, right_rect, s.fonts.small, active_text, "深色", DT_CENTER);
+    label(
+        dc,
+        right_rect,
+        s.fonts.small,
+        active_text,
+        "深色",
+        DT_CENTER,
+    );
     RestoreDC(dc, saved);
 }
 
@@ -1705,6 +2162,11 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
         } else {
             0.0
         };
+        let flash = if off || !s.motion {
+            0.0
+        } else {
+            anim.flash.value.clamp(0.0, 1.0)
+        };
         let r = d.rcItem;
         with_backbuffer(d.hDC, r, |dc| {
             if id == Id::Theme {
@@ -1728,65 +2190,90 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let mut buf = [0u16; 128];
             let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
             let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-            let copied = id == Id::LogCopy && text == "已复制";
+            let copy_t = if id == Id::LogCopy {
+                if s.motion {
+                    s.copy_flash.value.clamp(0.0, 1.0)
+                } else if text == "已复制" {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let rest_fill = if off {
                 c.chip
-            } else if copied {
-                AMBER
             } else if dark {
                 rgb(0x292824)
             } else {
-                c.chip
+                lerp_color(c.chip, AMBER, copy_t)
             };
-            let hover_fill = if copied {
-                AMBER
-            } else if dark {
+            let hover_fill = if dark {
                 rgb(0x36342e)
             } else {
-                lerp_color(c.chip, c.ink, 0.08)
+                lerp_color(lerp_color(c.chip, c.ink, 0.08), AMBER, copy_t)
             };
             let base = if off {
                 c.chip
             } else {
                 let hovered = lerp_color(rest_fill, hover_fill, hover);
-                lerp_color(hovered, AMBER, press)
+                lerp_color(hovered, AMBER, (press + 0.24 * flash).clamp(0.0, 1.0))
             };
-            let rest_border = if copied {
-                AMBER
-            } else if off || zoom {
-                c.rule
+            let rest_border = if off || zoom {
+                lerp_color(c.rule, AMBER, copy_t)
             } else {
                 c.ink
             };
             let border = if off {
                 c.rule
             } else {
-                let hb = lerp_color(rest_border, AMBER, if zoom { 0.8 * hover } else { 0.5 * hover });
-                lerp_color(hb, AMBER, press)
+                let hb = lerp_color(
+                    rest_border,
+                    AMBER,
+                    if zoom { 0.8 * hover } else { 0.5 * hover },
+                );
+                lerp_color(hb, AMBER, (press + flash).clamp(0.0, 1.0))
             };
             let cut = s.layout.px(if zoom { 4 } else { 10 });
             chamfered_polygon(dc, br, cut, base, border);
             if id == Id::Primary && !off {
-                let bar_w = s.layout.px(5) + (hover * s.layout.px(3) as f32).round() as i32;
+                let bar_w = s.layout.px(5) + (hover * s.layout.px(4) as f32).round() as i32;
+                let bar_col = if s.motion && s.primary_live {
+                    let phase_s = s
+                        .frame_time
+                        .saturating_duration_since(s.transition)
+                        .as_secs_f32();
+                    let pulse = 0.5 + 0.5 * (phase_s * 3.8).sin();
+                    lerp_color(AMBER, rgb(0xffe096), 0.36 * pulse)
+                } else {
+                    AMBER
+                };
                 fill(
                     dc,
-                    rect(br.left + 1, br.top + 1, bar_w, (br.bottom - br.top - 2).max(1)),
-                    AMBER,
+                    rect(
+                        br.left + 1,
+                        br.top + 1,
+                        bar_w,
+                        (br.bottom - br.top - 2).max(1),
+                    ),
+                    bar_col,
                 );
             }
             let rest_text = if off {
                 c.muted
-            } else if copied {
-                rgb(0x171714)
             } else if dark {
                 rgb(0xfffefa)
             } else {
-                c.ink
+                lerp_color(c.ink, rgb(0x171714), copy_t)
             };
             let text_color = if off {
                 c.muted
             } else {
-                lerp_color(rest_text, rgb(0x181815), press)
+                lerp_color(
+                    rest_text,
+                    rgb(0x181815),
+                    (press + 0.25 * flash).clamp(0.0, 1.0),
+                )
             };
             let font = if zoom { s.fonts.small } else { s.fonts.strong };
             label(dc, br, font, text_color, &text, DT_CENTER);
@@ -1877,6 +2364,23 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     let clip_top = base_y.max(r.top);
     let clip_bottom = (base_y + line_h).min(r.bottom);
     let pitch = line_h + s.layout.px(2).max(2);
+    let flash_t = if s.motion {
+        match id {
+            Id::Score => {
+                let strength = if s.score_flash_strong { 0.78 } else { 0.38 };
+                s.score_flash.value.clamp(0.0, 1.0) * strength
+            }
+            Id::Jumps => s.jumps_flash.value.clamp(0.0, 1.0) * 0.30,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let active_ink = if flash_t > 0.01 {
+        lerp_color(c.ink, accent_amber(c), flash_t)
+    } else {
+        c.ink
+    };
 
     for (slot, &slot_w) in roller.slots.iter().zip(widths) {
         match slot {
@@ -1888,7 +2392,7 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                     if *ch == '—' {
                         lerp_color(c.muted, c.rule, 0.25)
                     } else {
-                        c.ink
+                        active_ink
                     },
                 );
                 let mut sr = rect(slot_x, base_y, slot_w, line_h);
@@ -1922,7 +2426,7 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                 if spring.settled() || (v - v.round()).abs() < 0.002 {
                     let d = char::from_digit((v.round() as i32).rem_euclid(10) as u32, 10)
                         .unwrap_or('0');
-                    draw_digit(d, base_y, c.ink);
+                    draw_digit(d, base_y, active_ink);
                 } else {
                     let lo = v.floor();
                     let frac = v - lo;
@@ -1936,8 +2440,8 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
 
                     let y0 = base_y - (frac * pitch as f32).round() as i32;
                     let y1 = base_y + (rem * pitch as f32).round() as i32;
-                    draw_digit(d0, y0, lerp_color(c.ink, bg, fade0));
-                    draw_digit(d1, y1, lerp_color(c.ink, bg, fade1));
+                    draw_digit(d0, y0, lerp_color(active_ink, bg, fade0));
+                    draw_digit(d1, y1, lerp_color(active_ink, bg, fade1));
                 }
 
                 RestoreDC(dc, saved);
@@ -1990,11 +2494,15 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     left_bar,
                 );
             }
-            if let Some(ratio) = s.countdown_ratio {
+            if s.countdown_ratio.is_some() {
+                let ratio = if s.motion {
+                    s.countdown_spring.value.clamp(0.0, 1.0)
+                } else {
+                    s.countdown_ratio.unwrap_or(0.0).clamp(0.0, 1.0)
+                };
                 let bar_h = s.layout.px(3).max(2);
-                let span = ((r.right - r.left - cut - s.layout.px(2)) as f32
-                    * ratio.clamp(0.0, 1.0))
-                    .round() as i32;
+                let span =
+                    ((r.right - r.left - cut - s.layout.px(2)) as f32 * ratio).round() as i32;
                 if span > 0 {
                     fill(
                         mem,
@@ -2003,11 +2511,64 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     );
                 }
             }
+            let show_beacon = s.phase_beacon_active && (r.right - r.left) >= s.layout.px(110);
+            if show_beacon {
+                let cx = r.left + s.layout.px(14);
+                let cy = (r.top + r.bottom) / 2;
+                let dot_r = s.layout.px(3).max(2);
+                let elapsed = s
+                    .frame_time
+                    .saturating_duration_since(s.transition)
+                    .as_secs_f32();
+                SelectObject(mem, GetStockObject(DC_PEN));
+                SelectObject(mem, GetStockObject(DC_BRUSH));
+                if s.phase_tone == PhaseTone::Active {
+                    if s.motion {
+                        let cyc = (elapsed % 1.45) / 1.45;
+                        let ease = 1.0 - (1.0 - cyc).powi(2);
+                        let ring_r = (dot_r as f32 * (1.1 + 1.35 * ease)).round() as i32;
+                        let ring_col = lerp_color(fg, bg, 0.28 + 0.72 * cyc);
+                        SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
+                        SetDCPenColor(mem, ring_col);
+                        Ellipse(
+                            mem,
+                            cx - ring_r,
+                            cy - ring_r,
+                            cx + ring_r + 1,
+                            cy + ring_r + 1,
+                        );
+                        SelectObject(mem, GetStockObject(DC_BRUSH));
+                    }
+                    SetDCPenColor(mem, fg);
+                    SetDCBrushColor(mem, fg);
+                    Ellipse(mem, cx - dot_r, cy - dot_r, cx + dot_r + 1, cy + dot_r + 1);
+                } else {
+                    let breath = if s.motion {
+                        0.45 + 0.55 * (0.5 + 0.5 * (elapsed * 3.6).sin())
+                    } else {
+                        1.0
+                    };
+                    let dot_col = lerp_color(bg, AMBER, breath);
+                    SetDCPenColor(mem, dot_col);
+                    SetDCBrushColor(mem, dot_col);
+                    Ellipse(mem, cx - dot_r, cy - dot_r, cx + dot_r + 1, cy + dot_r + 1);
+                }
+            }
             let dy = ((1.0 - slide_t) * s.layout.px(3) as f32).round() as i32;
+            let text_left = if show_beacon {
+                r.left + s.layout.px(20)
+            } else {
+                r.left + s.layout.px(6)
+            };
+            let text_pad_r = if show_beacon {
+                s.layout.px(10)
+            } else {
+                s.layout.px(6)
+            };
             let tr = rect(
-                r.left + s.layout.px(6),
+                text_left,
                 r.top + dy,
-                (r.right - r.left - s.layout.px(12)).max(1),
+                (r.right - text_left - text_pad_r).max(1),
                 (r.bottom - r.top).max(1),
             );
             let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
@@ -2030,26 +2591,32 @@ pub unsafe fn notice_banner(hwnd: HWND, dc: HDC) {
             || text.contains("无法")
             || text.contains("断开");
         let cut = s.layout.px(8);
+        let anim_t = if s.motion {
+            s.notice_anim.value.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, s.colors.paper);
-            chamfered_polygon(mem, r, cut, AMBER, AMBER);
+            let banner_bg = lerp_color(s.colors.paper, AMBER, 0.55 + 0.45 * anim_t);
+            chamfered_polygon(mem, r, cut, banner_bg, banner_bg);
+            let full_h = (r.bottom - r.top - 2).max(1);
+            let bar_h = ((full_h as f32) * (0.25 + 0.75 * anim_t)).round().max(1.0) as i32;
+            let bar_y = r.top + 1 + (full_h - bar_h) / 2;
             fill(
                 mem,
-                rect(
-                    r.left + 1,
-                    r.top + 1,
-                    s.layout.px(5).max(3),
-                    (r.bottom - r.top - 2).max(1),
-                ),
+                rect(r.left + 1, bar_y, s.layout.px(5).max(3), bar_h),
                 if is_alert { ALERT } else { rgb(0x171714) },
             );
+            let dx = ((1.0 - anim_t) * s.layout.px(8) as f32).round() as i32;
             let tr = rect(
-                r.left + s.layout.px(14),
+                r.left + s.layout.px(14) + dx,
                 r.top,
-                (r.right - r.left - s.layout.px(24)).max(1),
+                (r.right - r.left - s.layout.px(24) - dx).max(1),
                 (r.bottom - r.top).max(1),
             );
-            label(mem, tr, s.fonts.body, rgb(0x171714), &text, DT_LEFT);
+            let text_col = lerp_color(banner_bg, rgb(0x171714), 0.35 + 0.65 * anim_t);
+            label(mem, tr, s.fonts.body, text_col, &text, DT_LEFT);
         });
     });
 }
@@ -2073,14 +2640,22 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
         } else {
             anim.press.value.clamp(0.0, 1.0)
         };
-        let chk = s.daemon_check.value.clamp(0.0, 1.0);
+        let chk_raw = s.daemon_check.value;
+        let chk = chk_raw.clamp(0.0, 1.0);
         let c = s.colors;
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, c.panel);
             let box_sz = s.layout.px(18).max(12);
-            let shrink = (press * s.layout.px(1) as f32).round() as i32;
-            let bx = r.left + s.layout.px(2) + shrink;
-            let by = r.top + (r.bottom - r.top - box_sz) / 2 + shrink;
+            let pop = if s.motion && !disabled {
+                ((chk_raw - 1.0).max(0.0) * s.layout.px(2) as f32 * 4.0)
+                    .round()
+                    .clamp(0.0, 2.0) as i32
+            } else {
+                0
+            };
+            let shrink = (press * s.layout.px(1) as f32).round() as i32 - pop;
+            let bx = (r.left + s.layout.px(2) + shrink).max(r.left);
+            let by = (r.top + (r.bottom - r.top - box_sz) / 2 + shrink).max(r.top);
             let sz = (box_sz - 2 * shrink).max(8);
             let box_r = rect(bx, by, sz, sz);
             let box_fill = if disabled {
@@ -2196,6 +2771,13 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
         } else {
             anim.press.value.clamp(0.0, 1.0)
         };
+        let open_t = if s.motion {
+            s.combo_open.value.clamp(0.0, 1.0)
+        } else if dropped {
+            1.0
+        } else {
+            0.0
+        };
         let c = s.colors;
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, c.panel);
@@ -2203,14 +2785,16 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             let bg = if disabled {
                 c.chip
             } else {
-                lerp_color(c.chip, hover_fill, if dropped { 1.0 } else { hover })
+                lerp_color(c.chip, hover_fill, hover.max(open_t))
             };
             let border = if disabled {
                 c.rule
-            } else if dropped {
-                AMBER
             } else {
-                lerp_color(c.ink, AMBER, (hover * 0.65 + press * 0.35).clamp(0.0, 1.0))
+                lerp_color(
+                    c.ink,
+                    AMBER,
+                    (hover * 0.65 + press * 0.35).max(open_t).clamp(0.0, 1.0),
+                )
             };
             chamfered_polygon(mem, r, s.layout.px(8), bg, border);
             let arrow_zone = s.layout.px(24);
@@ -2232,25 +2816,24 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             let cy = (r.top + r.bottom) / 2;
             let aw = s.layout.px(4).max(3);
             let ah = s.layout.px(3).max(2);
-            let tri = if dropped {
-                [
-                    POINT { x: cx - aw, y: cy + ah / 2 },
-                    POINT { x: cx + aw, y: cy + ah / 2 },
-                    POINT { x: cx, y: cy - ah },
-                ]
-            } else {
-                [
-                    POINT { x: cx - aw, y: cy - ah / 2 },
-                    POINT { x: cx + aw, y: cy - ah / 2 },
-                    POINT { x: cx, y: cy + ah },
-                ]
-            };
+            let dir = 1.0 - 2.0 * open_t;
+            let base_y = (cy as f32 - (ah as f32 * 0.5) * dir).round() as i32;
+            let tip_y = (cy as f32 + (ah as f32) * dir).round() as i32;
+            let tri = [
+                POINT {
+                    x: cx - aw,
+                    y: base_y,
+                },
+                POINT {
+                    x: cx + aw,
+                    y: base_y,
+                },
+                POINT { x: cx, y: tip_y },
+            ];
             let arrow_col = if disabled {
                 c.muted
-            } else if dropped {
-                AMBER
             } else {
-                lerp_color(c.ink, AMBER, hover * 0.7)
+                lerp_color(c.ink, AMBER, (hover * 0.7).max(open_t).clamp(0.0, 1.0))
             };
             SelectObject(mem, GetStockObject(DC_PEN));
             SelectObject(mem, GetStockObject(DC_BRUSH));
@@ -2376,32 +2959,36 @@ pub unsafe fn ledger_item(d: &DRAWITEMSTRUCT) {
                     .unwrap_or(LogTone::Normal)
                     .bar_color(c.rule)
             };
+            let mut row_bg = bg;
             let mut fg = c.ink;
             let mut slide_x = 0;
+            let mut bar_grow = 1.0_f32;
             if s.motion {
                 if let Some((_, added_at, _)) = entry {
-                    let age = s.frame_time.saturating_duration_since(added_at).as_secs_f32();
-                    if age < 0.22 {
-                        let p = age / 0.22;
+                    let age = s
+                        .frame_time
+                        .saturating_duration_since(added_at)
+                        .as_secs_f32();
+                    if age < 0.28 {
+                        let p = age / 0.28;
                         let ease = 1.0 - (1.0 - p).powi(3);
-                        slide_x = ((1.0 - ease) * s.layout.px(8) as f32).round() as i32;
-                        fg = lerp_color(bg, c.ink, ease);
-                        bar_col = lerp_color(bg, bar_col, ease);
+                        slide_x = ((1.0 - ease) * s.layout.px(10) as f32).round() as i32;
+                        row_bg = lerp_color(bg, bar_col, 0.13 * (1.0 - ease));
+                        fg = lerp_color(row_bg, c.ink, 0.25 + 0.75 * ease);
+                        bar_col = lerp_color(row_bg, bar_col, ease);
+                        bar_grow = 0.15 + 0.85 * ease;
                     }
                 }
             }
             with_backbuffer(d.hDC, r, |mem| {
-                fill(mem, r, bg);
+                fill(mem, r, row_bg);
                 let bar_w = s.layout.px(3).max(2);
                 let pad_y = s.layout.px(2).max(1);
+                let full_bar_h = (r.bottom - r.top - 2 * pad_y).max(1);
+                let bar_h = ((full_bar_h as f32) * bar_grow).round().max(1.0) as i32;
                 fill(
                     mem,
-                    rect(
-                        r.left + s.layout.px(2),
-                        r.top + pad_y,
-                        bar_w,
-                        (r.bottom - r.top - 2 * pad_y).max(1),
-                    ),
+                    rect(r.left + s.layout.px(2), r.top + pad_y, bar_w, bar_h),
                     bar_col,
                 );
                 let mut tr = rect(
@@ -2454,22 +3041,13 @@ mod tests {
     #[test]
     fn phase_tone_and_color_interpolation_match_semantics() {
         let light = Colors::new(false);
-        assert_eq!(
-            PhaseTone::for_phase("playing", false),
-            PhaseTone::Active
-        );
+        assert_eq!(PhaseTone::for_phase("playing", false), PhaseTone::Active);
         assert_eq!(
             PhaseTone::for_phase("capture_blocked", false),
             PhaseTone::Alert
         );
-        assert_eq!(
-            PhaseTone::for_phase("stopped", true),
-            PhaseTone::Alert
-        );
-        assert_eq!(
-            PhaseTone::for_phase("stopped", false),
-            PhaseTone::Idle
-        );
+        assert_eq!(PhaseTone::for_phase("stopped", true), PhaseTone::Alert);
+        assert_eq!(PhaseTone::for_phase("stopped", false), PhaseTone::Idle);
         assert_eq!(lerp_color(light.paper, light.ink, 0.0), light.paper);
         assert_eq!(lerp_color(light.paper, light.ink, 1.0), light.ink);
     }

@@ -1,3 +1,4 @@
+use crate::motion::{landing_squash, tile_dip_curve};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -9,6 +10,8 @@ pub struct Pose {
     pub along: f32,
     pub lift: f32,
     pub squash: f32,
+    pub lean: f32,
+    pub tile_dip: f32,
     pub camera: f32,
     pub target_tile: i32,
 }
@@ -19,6 +22,8 @@ impl Default for Pose {
             along: 0.0,
             lift: 0.0,
             squash: 0.0,
+            lean: 0.0,
+            tile_dip: 0.0,
             camera: 0.0,
             target_tile: 1,
         }
@@ -31,16 +36,19 @@ pub struct Jump {
     from_pawn: f32,
     from_lift: f32,
     from_squash: f32,
+    from_lean: f32,
+    from_dip: f32,
     from_cam: f32,
     pub to: i32,
+    pub score_delta: i32,
     pub bullseye: bool,
     pub bullseye_at: Option<Instant>,
 }
 
 impl Jump {
     pub const FLIGHT_DURATION: Duration = Duration::from_millis(340);
-    pub const TOTAL_DURATION: Duration = Duration::from_millis(780);
-    pub const BULLSEYE_DURATION: Duration = Duration::from_millis(480);
+    pub const TOTAL_DURATION: Duration = Duration::from_millis(800);
+    pub const BULLSEYE_DURATION: Duration = Duration::from_millis(580);
 
     pub fn next(previous: Option<Self>, now: Instant) -> Self {
         match previous {
@@ -49,8 +57,11 @@ impl Jump {
                 from_pawn: 0.0,
                 from_lift: 0.0,
                 from_squash: 0.0,
+                from_lean: 0.0,
+                from_dip: 0.0,
                 from_cam: 0.0,
                 to: 1,
+                score_delta: 0,
                 bullseye: false,
                 bullseye_at: None,
             },
@@ -61,8 +72,11 @@ impl Jump {
                     from_pawn: p.camera + p.along,
                     from_lift: p.lift,
                     from_squash: p.squash,
+                    from_lean: p.lean,
+                    from_dip: p.tile_dip,
                     from_cam: p.camera,
                     to: prev.to + 1,
+                    score_delta: 0,
                     bullseye: false,
                     bullseye_at: None,
                 }
@@ -72,6 +86,7 @@ impl Jump {
 
     #[cfg(test)]
     pub fn with_bullseye(mut self, bullseye: bool) -> Self {
+        self.score_delta = if bullseye { 2 } else { 1 };
         self.bullseye = bullseye;
         self.bullseye_at = bullseye.then_some(self.started + Self::FLIGHT_DURATION);
         self
@@ -102,6 +117,8 @@ impl Jump {
             along: 0.0,
             lift: 0.0,
             squash: 0.0,
+            lean: 0.0,
+            tile_dip: 0.0,
             camera: self.to as f32,
             target_tile: self.to + 1,
         }
@@ -115,18 +132,50 @@ impl Jump {
         }
         let flight_s = Self::FLIGHT_DURATION.as_secs_f32();
         let pan_s = total - flight_s;
-        let f = (elapsed / flight_s).min(1.0);
-        let u = f * f * (3.0 - 2.0 * f);
-        let air = 4.0 * u * (1.0 - u);
+        let f = (elapsed / flight_s).clamp(0.0, 1.0);
+        let smooth = f * f * (3.0 - 2.0 * f);
+        let u = 1.0 - (1.0 - smooth).max(0.0).powf(1.16);
+        let air_f = f.powf(0.86);
+        let air = 4.0 * air_f * (1.0 - air_f);
         let to_f = self.to as f32;
         let dist = (to_f - self.from_pawn).abs().min(1.5);
         let pawn_world = self.from_pawn + (to_f - self.from_pawn) * u;
-        let lift = self.from_lift * (1.0 - u) + (0.31 - self.from_lift).max(0.0) * dist * air;
+        let lift = self.from_lift * (1.0 - u) + (0.32 - self.from_lift).max(0.0) * dist * air;
 
-        // Foot-anchored landing squash right upon touchdown.
-        let s = ((elapsed - flight_s) / 0.14).clamp(0.0, 1.0);
-        let contact = 4.0 * s * (1.0 - s);
-        let squash = self.from_squash * (1.0 - u) + contact * contact;
+        // Expressive launch elongation, apex weightlessness, pre-contact reach, and
+        // spring-damped touchdown compression & recovery.
+        let post_s = (elapsed - flight_s).max(0.0);
+        let flight_squash = if f < 1.0 {
+            let launch = -0.26
+                * (std::f32::consts::PI * (f / 0.48).min(1.0))
+                    .sin()
+                    .max(0.0)
+                    .powf(1.2);
+            let pre_land = -0.10
+                * (std::f32::consts::PI * ((f - 0.72) / 0.28).clamp(0.0, 1.0))
+                    .sin()
+                    .max(0.0);
+            launch + pre_land
+        } else {
+            0.0
+        };
+        let squash = self.from_squash * (1.0 - u) + flight_squash + landing_squash(post_s);
+
+        // Subtle forward lean on takeoff, leveling at apex, slight brace before touchdown.
+        let flight_lean = if f < 1.0 {
+            let climb = 0.24 * (std::f32::consts::PI * (f / 0.64).min(1.0)).sin().max(0.0);
+            let brace = -0.09
+                * (std::f32::consts::PI * ((f - 0.64) / 0.36).clamp(0.0, 1.0))
+                    .sin()
+                    .max(0.0);
+            climb + brace
+        } else {
+            0.0
+        };
+        let lean = self.from_lean * (1.0 - u) + flight_lean;
+
+        // Tactile spring depression on the landed tile upon contact.
+        let tile_dip = self.from_dip * (1.0 - u) + tile_dip_curve(post_s);
 
         // Camera smoothly follows immediately upon landing so the ground recedes beneath the pawn.
         let base_cam = (self.to - 1) as f32;
@@ -147,6 +196,8 @@ impl Jump {
             along: pawn_world - camera,
             lift,
             squash,
+            lean,
+            tile_dip,
             camera,
             target_tile,
         }
@@ -266,10 +317,14 @@ impl Console {
                 let result = match s["last_result"].as_str() {
                     Some("landed") => {
                         if let (Some(prev), Some(next)) = (prev_score, next_score) {
-                            if next - prev >= 2 {
+                            let delta = (next - prev).clamp(0, i32::MAX as i64) as i32;
+                            if delta > 0 {
                                 if let Some(j) = self.landed.as_mut() {
-                                    j.bullseye = true;
-                                    j.bullseye_at = Some(self.observed);
+                                    j.score_delta = delta;
+                                    if delta >= 2 {
+                                        j.bullseye = true;
+                                        j.bullseye_at = Some(self.observed);
+                                    }
                                 }
                             }
                         }
@@ -473,12 +528,39 @@ mod tests {
         assert!(!c.is_charging());
         c.update(json!({"state":"paused","landing_pause_reason":"无法确认下一块平台"}));
         assert_eq!(c.labels().1, "无法确认下一块平台");
+        assert_eq!(c.window(), "已暂停采集");
         c.update(json!({"state": "playing", "score": 2}));
         assert!(c.is_charging());
         c.update(json!({"state": "landing", "score": 2}));
         assert!(!c.is_charging());
         c.update(json!({"state": "playing", "jump_uid": "j-1", "last_index": 1, "last_result": "landed", "last_hold_ms": 420.0, "score": 4}));
-        assert!(c.landed.is_some_and(|j| j.bullseye && j.bullseye_at.is_some()));
+        assert!(c
+            .landed
+            .is_some_and(|j| j.bullseye && j.score_delta == 2 && j.bullseye_at.is_some()));
+
+        // Verify expressive flight stretch, forward lean, and post-touchdown tile depression.
+        let takeoff = first.pose(now + Duration::from_millis(80));
+        assert!(
+            takeoff.squash < -0.10,
+            "expected launch stretch: {}",
+            takeoff.squash
+        );
+        assert!(
+            takeoff.lean > 0.10,
+            "expected forward takeoff lean: {}",
+            takeoff.lean
+        );
+        let impact = first.pose(now + first.flight_duration() + Duration::from_millis(48));
+        assert!(
+            impact.squash > 0.85,
+            "expected landing squash peak: {}",
+            impact.squash
+        );
+        assert!(
+            impact.tile_dip > 0.85,
+            "expected landing tile dip peak: {}",
+            impact.tile_dip
+        );
 
         // Delayed bullseye confirmation (>760ms after jump start) must still extend visual_end.
         let mut delayed = Jump::next(None, now);
@@ -494,8 +576,22 @@ mod tests {
             let before = first.pose(interrupt);
             let after = turn.pose(interrupt);
             assert_eq!(
-                (after.along, after.lift, after.squash, after.camera),
-                (before.along, before.lift, before.squash, before.camera)
+                (
+                    after.along,
+                    after.lift,
+                    after.squash,
+                    after.lean,
+                    after.tile_dip,
+                    after.camera
+                ),
+                (
+                    before.along,
+                    before.lift,
+                    before.squash,
+                    before.lean,
+                    before.tile_dip,
+                    before.camera
+                )
             );
             assert_eq!(after.target_tile, turn.to);
             assert_eq!(turn.pose(interrupt + turn.duration()), turn.rest());
