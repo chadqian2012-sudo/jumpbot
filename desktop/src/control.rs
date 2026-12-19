@@ -204,6 +204,9 @@ impl Controls {
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.shared.state.lock().unwrap()
     }
+    pub(crate) fn stop(&self, reason: &'static str) {
+        self.shared.request(Request::Stop(reason));
+    }
     pub(crate) fn pause_if_current(&self, g: u64, reason: &str) -> bool {
         self.shared.pause_if_current(g, reason)
     }
@@ -272,7 +275,7 @@ impl Controls {
 }
 impl Drop for Controls {
     fn drop(&mut self) {
-        self.shared.request(Request::Stop("运行结束"));
+        self.stop("运行结束");
         if let Some(t) = self.listener.take() {
             let _ = t.join();
         }

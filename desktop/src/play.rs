@@ -102,7 +102,9 @@ impl Game<'_> {
         self.status["updated_at"] = json!(chrono::Local::now().timestamp_millis() as f64 / 1000.);
         self.status["updated_monotonic_s"] = json!(monotonic_seconds());
         if self.o.worker {
-            let _ = writeln!(std::io::stdout().lock(), "@jumpbot {}", self.status);
+            if writeln!(std::io::stdout().lock(), "@jumpbot {}", self.status).is_err() {
+                self.ctl.stop("控制台状态通道已断开");
+            }
         } else {
             let dir = asset_dir().join("debug");
             if let Err(e) = publish_status(&dir, &self.status) {
