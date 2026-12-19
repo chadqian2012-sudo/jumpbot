@@ -1297,7 +1297,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":""}),
             );
             let button = (session, dead);
-            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button) {
+            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button)
+            {
                 *repeats += 1;
                 if *repeats >= retry_limit {
                     return Err("开始/重玩按钮持续未消失".into());
@@ -1373,10 +1374,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         };
         let pair = d.aim().zip(d.target.as_ref());
-        // A transient results screen or an empty board cannot rearm a button already sent.
-        if pair.is_some() {
-            pressed_button = None;
-        }
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
@@ -1589,7 +1586,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             cfg.f("press_duration_min_ms"),
             cfg.f("press_duration_max_ms"),
         );
-        records.open_log()?;
+        records.open_log(o.worker)?;
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
         if remaining_runtime(game.ctl.clock()).is_zero() {
             break End::Finished("达到最长运行时间");
@@ -1613,6 +1610,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         };
         attempts = 0;
+        // Only a sent jump proves that a new game started, not a lone stale board frame.
+        pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
         if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);

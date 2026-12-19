@@ -84,28 +84,29 @@ impl Config {
         let user: Value =
             serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
         for (k, v) in user.as_object().ok_or("config.json 需要一个对象")? {
-            let Some(default) = cfg.0.get(k) else {
+            let Some(slot) = cfg.0.get_mut(k) else {
                 eprintln!("忽略未知配置项 {k}");
                 continue;
             };
-            let valid = match default {
-                Value::Number(_) => v.is_number(),
-                Value::Bool(_) => v.is_boolean(),
-                Value::String(_) => v.is_string(),
-                Value::Array(a) => v.as_array().is_some_and(|b| {
-                    b.len() == a.len()
-                        && b.iter()
-                            .all(|x| x.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
-                }),
-                _ => false,
-            };
-            if !valid {
-                return Err(format!("配置项 {k} 类型或范围不正确"));
-            }
-            cfg.0[k] = v.clone();
+            Self::assign(k, slot, v.clone())?;
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+    fn assign(key: &str, slot: &mut Value, value: Value) -> Result<()> {
+        let valid = match slot {
+            Value::Array(a) => value.as_array().is_some_and(|b| {
+                b.len() == a.len()
+                    && b.iter()
+                        .all(|x| x.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+            }),
+            _ => std::mem::discriminant(slot) == std::mem::discriminant(&value),
+        };
+        if !valid {
+            return Err(format!("配置项 {key} 类型或范围不正确"));
+        }
+        *slot = value;
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         for key in ["window_title_pattern", "window_exe_hint"] {

@@ -169,15 +169,12 @@ fn inspect(
             .0
             .get_mut(key)
             .ok_or_else(|| format!("unknown setting {key}"))?;
-        *v = if v.is_string() {
+        let value = if v.is_string() {
             raw.into()
         } else {
-            let parsed: serde_json::Value = serde_json::from_str(raw)?;
-            if std::mem::discriminant(v) != std::mem::discriminant(&parsed) {
-                return Err(format!("invalid type for {key}").into());
-            }
-            parsed
+            serde_json::from_str(raw)?
         };
+        Config::assign(key, v, value)?;
     }
     cfg.validate()?;
     let frame = Frame::read(path)?;
