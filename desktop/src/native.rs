@@ -2587,7 +2587,9 @@ impl View {
                 .is_some_and(|sc| sc.motion && !sc.charging.settled())
         });
         let ambient_pulsing = self.motion && (ambient_live || primary_live);
-        let anim_mode = if active_motion || charge_settling {
+        let anim_mode = if IsIconic(self.hwnd) != 0 {
+            AnimateMode::Idle
+        } else if active_motion || charge_settling {
             AnimateMode::Active
         } else if charging_moving || ambient_pulsing {
             AnimateMode::Pulse
