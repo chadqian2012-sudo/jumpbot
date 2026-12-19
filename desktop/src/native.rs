@@ -610,12 +610,7 @@ unsafe fn place_controls_region(
             SendMessageW(child, WM_SETFONT, font as usize, 0);
             if id == Backend {
                 SendMessageW(child, CB_SETITEMHEIGHT, usize::MAX, layout.px(26) as isize);
-                SendMessageW(
-                    child,
-                    CB_SETITEMHEIGHT,
-                    0,
-                    layout.px(26).max(18) as isize,
-                );
+                SendMessageW(child, CB_SETITEMHEIGHT, 0, layout.px(26).max(18) as isize);
             }
         }
         let r = layout.bounds(id);
@@ -681,9 +676,7 @@ unsafe fn place_controls_region(
     }
     // Children that kept their rectangle stay valid thanks to WS_CLIPCHILDREN, so only
     // the dirty parent region and the moved controls need a new frame.
-    let dirty_ptr = parent_dirty
-        .as_ref()
-        .map_or(null(), |r| r as *const RECT);
+    let dirty_ptr = parent_dirty.as_ref().map_or(null(), |r| r as *const RECT);
     RedrawWindow(hwnd, dirty_ptr, null_mut(), RDW_INVALIDATE | RDW_NOCHILDREN);
     for &(_, child, _) in &moved {
         RedrawWindow(
@@ -788,7 +781,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                     let s = s.as_mut()?;
                     let (d, offset) = s.drag?;
                     let old = s.layout;
-                    if s.layout.move_to(d, old.logical_axis(d, x, y) - offset, s.motion) {
+                    if s.layout
+                        .move_to(d, old.logical_axis(d, x, y) - offset, s.motion)
+                    {
                         if d != Divider::RightRow && old.position(d) != s.layout.position(d) {
                             s.fast_resize = true;
                         }
@@ -856,9 +851,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
         WM_MEASUREITEM if lp != 0 => {
             let m = &mut *(lp as *mut MEASUREITEMSTRUCT);
             if m.CtlID == Backend as u32 {
-                m.itemHeight = SCENE.with_borrow(|s| {
-                    s.as_ref().map_or(24, |sc| sc.layout.px(26).max(18))
-                }) as u32;
+                m.itemHeight = SCENE
+                    .with_borrow(|s| s.as_ref().map_or(24, |sc| sc.layout.px(26).max(18)))
+                    as u32;
                 1
             } else if m.CtlID == Ledger as u32 {
                 m.itemHeight = 20;
@@ -886,12 +881,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                     let bg = s.bg(id);
                     SetBkColor(dc, bg);
                     SetDCBrushColor(dc, bg);
-                    let muted_placeholder = matches!(id, Some(Window | ActualBackend | Kernel)) && {
-                        let mut buf = [0u16; 16];
-                        let n = GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
-                        let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                        t == "—" || t == "窗口未连接"
-                    };
+                    let muted_placeholder = matches!(id, Some(Window | ActualBackend | Kernel))
+                        && {
+                            let mut buf = [0u16; 16];
+                            let n = GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
+                            let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                            t == "—" || t == "窗口未连接"
+                        };
                     SetTextColor(
                         dc,
                         if matches!(id, Some(Phase | Notice)) {
@@ -918,8 +914,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             {
                 PostMessageW(h, ACTION, id, lp);
             } else if id == Backend as usize && matches!(code, 7 | 8) && lp != 0 {
-                // CBN_DROPDOWN (7) / CBN_CLOSEUP (8): flip chevron & active border immediately.
+                // CBN_DROPDOWN (7) / CBN_CLOSEUP (8): smoothly flip chevron & active border.
+                let target = if code == 7 { 1.0 } else { 0.0 };
+                SCENE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        if s.motion {
+                            s.combo_open.set_target(target);
+                        } else {
+                            s.combo_open.snap(target);
+                        }
+                    }
+                });
                 InvalidateRect(lp as HWND, null(), 0);
+                PostMessageW(h, WAKE, 0, 0);
             }
             0
         }
@@ -945,17 +952,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                     SCENE.with_borrow_mut(|slot| {
                         if let Some(s) = slot {
                             let old = s.layout;
-                            let next = Layout::new(
-                                r.right,
-                                r.bottom,
-                                dpi,
-                                old.top,
-                                old.ratios,
-                                [0; 3],
-                            );
+                            let next =
+                                Layout::new(r.right, r.bottom, dpi, old.top, old.ratios, [0; 3]);
                             // Avoid destroying/recreating 8 GDI fonts + WM_SETFONT x24 on
                             // every single pixel during a live drag; snap exact on settle.
-                            if (next.scale - s.font_scale).abs() >= 0.08 {
+                            if (next.scale - s.font_scale).abs() >= 0.25 {
                                 old_fonts = Some(std::mem::replace(
                                     &mut s.fonts,
                                     Fonts::new(next, s.log_size),
@@ -1083,6 +1084,11 @@ struct View {
     fade: Option<Fade>,
     last_frame: Instant,
     last_charge_paint: Instant,
+    last_top_sheen_paint: Instant,
+    last_beacon_paint: Instant,
+    last_primary_paint: Instant,
+    last_score_val: Option<i64>,
+    last_jumps_val: Option<i64>,
     prefs_saved: bool,
     last_elapsed_sec: Option<Option<u64>>,
     last_caption_colors: Option<(u32, u32)>,
@@ -1130,6 +1136,11 @@ impl View {
             fade: None,
             last_frame: now,
             last_charge_paint: now,
+            last_top_sheen_paint: now,
+            last_beacon_paint: now,
+            last_primary_paint: now,
+            last_score_val: None,
+            last_jumps_val: None,
             prefs_saved: false,
             last_elapsed_sec: None,
             last_caption_colors: None,
@@ -1225,11 +1236,8 @@ impl View {
                     | Phase
                     | Notice
             ) {
-                let prev = SetWindowLongPtrW(
-                    child,
-                    GWLP_WNDPROC,
-                    control_wndproc as *const () as isize,
-                );
+                let prev =
+                    SetWindowLongPtrW(child, GWLP_WNDPROC, control_wndproc as *const () as isize);
                 if prev != 0 {
                     let proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev);
                     CONTROL_PROCS.with_borrow_mut(|m| {
@@ -1328,6 +1336,18 @@ impl View {
                             scene.phase_slide.set_target(1.0);
                         } else {
                             scene.phase_slide.snap(1.0);
+                        }
+                    }
+                });
+            }
+            if id == Notice && !s.is_empty() {
+                SCENE.with_borrow_mut(|scene| {
+                    if let Some(scene) = scene {
+                        if self.motion {
+                            scene.notice_anim.snap(0.0);
+                            scene.notice_anim.set_target(1.0);
+                        } else {
+                            scene.notice_anim.snap(1.0);
                         }
                     }
                 });
@@ -1511,7 +1531,8 @@ impl View {
             }
             return;
         }
-        let cur = SCENE.with_borrow(|s| s.as_ref().map_or(target, |sc| sc.layout.ratios[d as usize]));
+        let cur =
+            SCENE.with_borrow(|s| s.as_ref().map_or(target, |sc| sc.layout.ratios[d as usize]));
         if (cur - target).abs() > 0.002 {
             let mut sp = Spring::smooth(cur);
             sp.set_target(target);
@@ -1572,6 +1593,12 @@ impl View {
                     s.phase_slide.snap(1.0);
                     s.charging.snap(s.charging.target);
                     s.daemon_check.snap(s.daemon_check.target);
+                    s.countdown_spring.snap(s.countdown_spring.target);
+                    s.score_flash.snap(0.0);
+                    s.jumps_flash.snap(0.0);
+                    s.copy_flash.snap(s.copy_flash.target);
+                    s.combo_open.snap(s.combo_open.target);
+                    s.notice_anim.snap(1.0);
                     for h in &mut s.divider_hover {
                         h.snap(h.target);
                     }
@@ -1586,7 +1613,8 @@ impl View {
             } else {
                 let tone = PhaseTone::for_phase(&ui.phase, notice);
                 let tone_cols = tone.colors(colors);
-                let checked = SendMessageW(self.child(Daemon), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                let checked =
+                    SendMessageW(self.child(Daemon), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                 *slot = Some(Scene {
                     layout,
                     colors,
@@ -1604,13 +1632,24 @@ impl View {
                     buttons: HashMap::new(),
                     theme_thumb: Spring::bouncy(thumb_target),
                     charging: Spring::smooth(0.0),
-                    daemon_check: Spring::snappy(if checked { 1.0 } else { 0.0 }),
+                    charge_started: None,
+                    daemon_check: Spring::elastic(if checked { 1.0 } else { 0.0 }),
                     phase_tone: tone,
                     phase_prev_colors: tone_cols,
                     phase_target_colors: tone_cols,
                     phase_blend: Spring::snappy(1.0),
                     phase_slide: Spring::snappy(1.0),
+                    phase_beacon_active: false,
+                    top_sheen_active: false,
+                    primary_live: false,
                     countdown_ratio: None,
+                    countdown_spring: Spring::pulse(0.0),
+                    score_flash: Spring::pulse(0.0),
+                    score_flash_strong: false,
+                    jumps_flash: Spring::pulse(0.0),
+                    copy_flash: Spring::snappy(0.0),
+                    combo_open: Spring::snappy(0.0),
+                    notice_anim: Spring::snappy(1.0),
                     log_items: std::collections::VecDeque::new(),
                     fast_resize: false,
                     font_scale: layout.scale,
@@ -1834,7 +1873,10 @@ impl View {
                     SCENE.with_borrow(|v| v.as_ref().map_or(0, |sc| sc.layout.stretch[d as usize]));
             }
         }
-        let mut next_ratios = SCENE.with_borrow(|v| v.as_ref().map_or(self.initial_ratios, |sc| sc.layout.ratios));
+        let mut next_ratios = SCENE.with_borrow(|v| {
+            v.as_ref()
+                .map_or(self.initial_ratios, |sc| sc.layout.ratios)
+        });
         let mut ratio_changed = false;
         for (i, slot) in self.ratio_springs.iter_mut().enumerate() {
             if let Some(sp) = slot {
@@ -1909,9 +1951,8 @@ impl View {
                 .zip(dirty_stretch)
             {
                 if changed {
-                    let rect = SCENE.with_borrow(|v| {
-                        v.as_ref().map(|sc| sc.layout.pixels(sc.layout.band(d)))
-                    });
+                    let rect = SCENE
+                        .with_borrow(|v| v.as_ref().map(|sc| sc.layout.pixels(sc.layout.band(d))));
                     if let Some(rect) = rect {
                         InvalidateRect(self.hwnd, &rect, 0);
                     }
@@ -1936,6 +1977,26 @@ impl View {
         };
         let charging_target = if s.is_charging() { 1.0 } else { 0.0 };
         let target_tone = PhaseTone::for_phase(&s.phase, notice);
+        let ambient_live = s.mode != Mode::Idle
+            && matches!(target_tone, PhaseTone::Active | PhaseTone::Warm)
+            && s.phase != "paused";
+        let primary_live = s.mode == Mode::Live && s.phase != "paused";
+        let copy_active = self.copied_until.is_some_and(|until| now < until);
+        if !copy_active {
+            self.copied_until = None;
+        }
+        let next_score_val = s.status["score"].as_i64();
+        let next_jumps_val = s.status["jumps"].as_i64();
+        let score_delta = match (self.last_score_val, next_score_val) {
+            (Some(prev), Some(next)) if next > prev => Some(next - prev),
+            _ => None,
+        };
+        let jumps_bumped = matches!(
+            (self.last_jumps_val, next_jumps_val),
+            (Some(prev), Some(next)) if next > prev
+        );
+        self.last_score_val = next_score_val;
+        self.last_jumps_val = next_jumps_val;
 
         let mut thumb_dirty = false;
         let mut thumb_moving = false;
@@ -1946,11 +2007,22 @@ impl View {
         let mut daemon_moving = false;
         let mut phase_dirty = false;
         let mut phase_moving = false;
+        let mut notice_dirty = false;
+        let mut notice_moving = false;
+        let mut combo_dirty = false;
+        let mut combo_moving = false;
+        let mut copy_dirty = false;
+        let mut copy_moving = false;
+        let mut score_dirty = false;
+        let mut jumps_dirty = false;
+        let mut flash_moving = false;
+        let mut primary_pulse_dirty = false;
         let mut charging_moving = false;
         let mut dirty_dividers = [None; 3];
         let mut dirty_rollers = Vec::new();
         let mut dirty_buttons = Vec::new();
         let mut dirty_entry_bars = None;
+        let mut dirty_top_stripe = None;
         let mut dirty_diagram = None;
         let scene_moving = SCENE.with_borrow_mut(|v| {
             let scene = v.as_mut().unwrap();
@@ -1962,6 +2034,27 @@ impl View {
             let end = scene
                 .landing
                 .map_or(entry_end, |j| entry_end.max(j.visual_end()));
+
+            if s.is_charging() {
+                if changed || scene.charge_started.is_none() {
+                    scene.charge_started = Some(now);
+                }
+            } else {
+                scene.charge_started = None;
+            }
+
+            if scene.top_sheen_active != ambient_live {
+                scene.top_sheen_active = ambient_live;
+                dirty_top_stripe = Some(scene.layout.top_stripe_pixels());
+            }
+            if scene.phase_beacon_active != ambient_live {
+                scene.phase_beacon_active = ambient_live;
+                phase_dirty = true;
+            }
+            if scene.primary_live != primary_live {
+                scene.primary_live = primary_live;
+                primary_pulse_dirty = true;
+            }
 
             if (scene.charging.target - charging_target).abs() > 0.01 {
                 if scene.motion {
@@ -1982,7 +2075,7 @@ impl View {
             charging_moving = scene.motion && (!scene.charging.settled() || s.is_charging());
 
             // Include the first tick past the deadline so the resting frame is painted.
-            // Throttle pure steady-state charging pulse to ~60 Hz so live play uses minimal CPU.
+            // Repaint steady pulses at 30 Hz, independently of the active animation rate.
             if scene.motion && previous < entry_end {
                 dirty_entry_bars = Some(scene.layout.entry_bar_pixels());
                 dirty_diagram = Some(scene.layout.diagram_pixels());
@@ -1990,10 +2083,108 @@ impl View {
                 dirty_diagram = Some(scene.layout.diagram_pixels());
             } else if charge_pulsing
                 && now.saturating_duration_since(self.last_charge_paint)
-                    >= Duration::from_millis(16)
+                    >= Duration::from_millis(32)
             {
                 dirty_diagram = Some(scene.layout.diagram_pixels());
                 self.last_charge_paint = now;
+            }
+
+            if scene.motion
+                && ambient_live
+                && dirty_entry_bars.is_none()
+                && previous >= entry_end
+                && now.saturating_duration_since(self.last_top_sheen_paint)
+                    >= Duration::from_millis(32)
+            {
+                dirty_top_stripe = Some(scene.layout.top_stripe_pixels());
+                self.last_top_sheen_paint = now;
+            }
+            if scene.motion
+                && ambient_live
+                && !phase_dirty
+                && now.saturating_duration_since(self.last_beacon_paint)
+                    >= Duration::from_millis(32)
+            {
+                phase_dirty = true;
+                self.last_beacon_paint = now;
+            }
+            if scene.motion
+                && primary_live
+                && now.saturating_duration_since(self.last_primary_paint)
+                    >= Duration::from_millis(48)
+            {
+                primary_pulse_dirty = true;
+                self.last_primary_paint = now;
+            }
+
+            if let Some(delta) = score_delta {
+                if scene.motion {
+                    scene.score_flash_strong = delta >= 2;
+                    scene.score_flash.snap(1.0);
+                    scene.score_flash.set_target(0.0);
+                    score_dirty = true;
+                }
+            }
+            if !scene.score_flash.settled() {
+                if scene.motion {
+                    scene.score_flash.step(dt);
+                } else {
+                    scene.score_flash.snap(0.0);
+                }
+                score_dirty = true;
+            }
+            if jumps_bumped && scene.motion {
+                scene.jumps_flash.snap(1.0);
+                scene.jumps_flash.set_target(0.0);
+                jumps_dirty = true;
+            }
+            if !scene.jumps_flash.settled() {
+                if scene.motion {
+                    scene.jumps_flash.step(dt);
+                } else {
+                    scene.jumps_flash.snap(0.0);
+                }
+                jumps_dirty = true;
+            }
+            flash_moving = !scene.score_flash.settled() || !scene.jumps_flash.settled();
+
+            let copy_target = if copy_active { 1.0 } else { 0.0 };
+            if (scene.copy_flash.target - copy_target).abs() > 0.01 {
+                if scene.motion {
+                    scene.copy_flash.set_target(copy_target);
+                } else {
+                    scene.copy_flash.snap(copy_target);
+                    copy_dirty = true;
+                }
+            }
+            if !scene.copy_flash.settled() {
+                if scene.motion {
+                    scene.copy_flash.step(dt);
+                } else {
+                    scene.copy_flash.snap(copy_target);
+                }
+                copy_dirty = true;
+                copy_moving = !scene.copy_flash.settled();
+            }
+
+            if !scene.combo_open.settled() {
+                if scene.motion {
+                    scene.combo_open.step(dt);
+                } else {
+                    scene.combo_open.snap(scene.combo_open.target);
+                }
+                combo_dirty = true;
+                combo_moving = !scene.combo_open.settled();
+            }
+
+            if !scene.notice_anim.settled() {
+                if scene.motion {
+                    scene.notice_anim.step(dt);
+                } else {
+                    scene.notice_anim.snap(1.0);
+                }
+                notice_dirty = true;
+                notice_moving = !scene.notice_anim.settled();
             }
 
             let d_target = if daemon_checked { 1.0 } else { 0.0 };
@@ -2044,10 +2235,29 @@ impl View {
                 phase_dirty = true;
             }
             if scene.countdown_ratio != next_cd_ratio {
+                if let Some(r) = next_cd_ratio {
+                    if scene.countdown_ratio.is_none() || !scene.motion {
+                        scene.countdown_spring.snap(r);
+                    } else {
+                        scene.countdown_spring.set_target(r);
+                    }
+                } else {
+                    scene.countdown_spring.snap(0.0);
+                }
                 scene.countdown_ratio = next_cd_ratio;
                 phase_dirty = true;
             }
-            phase_moving = !scene.phase_blend.settled() || !scene.phase_slide.settled();
+            if !scene.countdown_spring.settled() {
+                if scene.motion {
+                    scene.countdown_spring.step(dt);
+                } else {
+                    scene.countdown_spring.snap(scene.countdown_spring.target);
+                }
+                phase_dirty = true;
+            }
+            phase_moving = !scene.phase_blend.settled()
+                || !scene.phase_slide.settled()
+                || !scene.countdown_spring.settled();
 
             for (i, d) in [Divider::Columns, Divider::LeftRow, Divider::RightRow]
                 .into_iter()
@@ -2108,6 +2318,8 @@ impl View {
             for bar in bars {
                 InvalidateRect(self.hwnd, &bar, 0);
             }
+        } else if let Some(stripe) = dirty_top_stripe {
+            InvalidateRect(self.hwnd, &stripe, 0);
         }
         if let Some(board) = dirty_diagram {
             InvalidateRect(self.hwnd, &board, 0);
@@ -2118,32 +2330,35 @@ impl View {
         if let Some(mix) = caption_mix {
             self.sync_caption_colors(mix);
         }
-        if daemon_dirty {
-            InvalidateRect(self.child(Daemon), null(), 0);
-        }
-        if phase_dirty {
-            InvalidateRect(self.child(Phase), null(), 0);
-        }
-        for id in dirty_buttons {
-            if id != Theme && id != Daemon {
+        for (id, dirty) in [
+            (Daemon, daemon_dirty),
+            (Phase, phase_dirty),
+            (Notice, notice_dirty && notice),
+            (Backend, combo_dirty),
+            (LogCopy, copy_dirty),
+            (Primary, primary_pulse_dirty),
+            (Score, score_dirty),
+            (Jumps, jumps_dirty),
+        ] {
+            if dirty && !dirty_buttons.contains(&id) && !dirty_rollers.contains(&id) {
                 InvalidateRect(self.child(id), null(), 0);
-            } else if id == Daemon && !daemon_dirty {
-                InvalidateRect(self.child(Daemon), null(), 0);
             }
         }
-        for id in dirty_rollers {
-            InvalidateRect(self.child(id), null(), 0);
+        for id in dirty_buttons.into_iter().chain(dirty_rollers) {
+            if id != Theme {
+                InvalidateRect(self.child(id), null(), 0);
+            }
         }
 
         let mut end_fade = false;
         if let Some(fade) = &mut self.fade {
             let alive = FADE_SURFACE.with_borrow(Option::is_some);
             let elapsed = fade.start.elapsed().as_secs_f32();
-            let p = elapsed / 0.35;
+            let p = elapsed / 0.38;
             if !alive || !self.motion || p >= 1.0 {
                 end_fade = true;
             } else {
-                let r = (spring_curve(elapsed, 0.30, 1.0) * fade.max_r).round() as i32;
+                let r = (spring_curve(elapsed, 0.34, 1.0) * fade.max_r).round() as i32;
                 if r != fade.last_r {
                     fade.last_r = r;
                     let outer = CreateRectRgn(0, 0, fade.w, fade.h);
@@ -2198,12 +2413,7 @@ impl View {
         self.enabled(Backend, s.mode == Mode::Idle);
         self.enabled(Daemon, s.mode == Mode::Idle);
         self.enabled(LogCopy, !s.logs.is_empty());
-        let copy_label = if self.copied_until.is_some_and(|until| now < until) {
-            "已复制"
-        } else {
-            self.copied_until = None;
-            "复制"
-        };
+        let copy_label = if copy_active { "已复制" } else { "复制" };
         self.text(LogCopy, copy_label);
         let st = &s.status;
         for (id, key) in [
@@ -2292,12 +2502,7 @@ impl View {
                 self.wide_scratch.clear();
                 self.wide_scratch.extend(line.encode_utf16());
                 self.wide_scratch.push(0);
-                self.send(
-                    Ledger,
-                    LB_ADDSTRING,
-                    0,
-                    self.wide_scratch.as_ptr() as isize,
-                );
+                self.send(Ledger, LB_ADDSTRING, 0, self.wide_scratch.as_ptr() as isize);
                 let seq = start_seq + idx as u64 + 1;
                 let tone = LogTone::classify(line);
                 SCENE.with_borrow_mut(|v| {
@@ -2323,7 +2528,7 @@ impl View {
         SCENE.with_borrow(|sc| {
             if let Some(sc) = sc.as_ref().filter(|sc| sc.motion && !s.logs.is_empty()) {
                 for (idx, (_, added_at, _)) in sc.log_items.iter().enumerate() {
-                    if now.saturating_duration_since(*added_at) < Duration::from_millis(220) {
+                    if now.saturating_duration_since(*added_at) < Duration::from_millis(280) {
                         fading_indices.push(idx);
                     }
                 }
@@ -2364,6 +2569,10 @@ impl View {
         let active_motion = scene_moving
             || daemon_moving
             || phase_moving
+            || notice_moving
+            || combo_moving
+            || copy_moving
+            || flash_moving
             || dividers_moving
             || logs_fading
             || rollers_active
@@ -2377,9 +2586,10 @@ impl View {
             sc.as_ref()
                 .is_some_and(|sc| sc.motion && !sc.charging.settled())
         });
+        let ambient_pulsing = self.motion && (ambient_live || primary_live);
         let anim_mode = if active_motion || charge_settling {
             AnimateMode::Active
-        } else if charging_moving {
+        } else if charging_moving || ambient_pulsing {
             AnimateMode::Pulse
         } else {
             AnimateMode::Idle
@@ -2500,8 +2710,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
         // Keep the window cloaked (DWMWA_CLOAK = 13) until the first complete frame is
         // painted, so it never flashes an unpainted (white) client area on open.
         let cloak = 1i32;
-        let cloaked =
-            DwmSetWindowAttribute(hwnd, 13, (&cloak as *const i32).cast(), 4) == 0;
+        let cloaked = DwmSetWindowAttribute(hwnd, 13, (&cloak as *const i32).cast(), 4) == 0;
         ShowWindow(hwnd, SW_SHOWNORMAL);
         RedrawWindow(
             hwnd,
@@ -2533,6 +2742,17 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     if v.child(id) != msg.lParam as HWND || IsWindowEnabled(v.child(id)) == 0 {
                         return false;
                     }
+                    if matches!(
+                        id,
+                        Primary | Stop | Check | LogCopy | LogSmaller | LogLarger
+                    ) {
+                        SCENE.with_borrow_mut(|slot| {
+                            if let Some(s) = slot {
+                                s.buttons.entry(id).or_default().trigger_flash(v.motion);
+                            }
+                        });
+                        InvalidateRect(v.child(id), null(), 0);
+                    }
                     match id {
                         Primary => {
                             let index = v.send(Backend, CB_GETCURSEL, 0, 0) as usize;
@@ -2553,8 +2773,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                                 .collect::<Vec<_>>()
                                 .join("\r\n");
                             if copy_to_clipboard(hwnd, &text) {
-                                v.copied_until =
-                                    Some(Instant::now() + Duration::from_millis(1200));
+                                v.copied_until = Some(Instant::now() + Duration::from_millis(1200));
                             }
                         }
                         LogSmaller => v.zoom_log(-1, &host.ui),
@@ -2699,7 +2918,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let active_frame = frame_interval(hwnd);
-        let pulse_frame = Duration::from_millis(20);
+        let pulse_frame = Duration::from_millis(33);
         let mut hires = HiResTimer(false);
         let mut next_frame = Instant::now() + active_frame;
         loop {
