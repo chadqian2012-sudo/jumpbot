@@ -334,6 +334,24 @@ impl Records {
         data["run_uid"] = json!(self.run_uid);
         data
     }
+    pub(crate) fn open_log(&mut self) -> Result<&mut csv::Writer<fs::File>> {
+        if self.writer.is_none() {
+            use std::io::Write;
+            let failure = |e| format!("无法写入跳跃日志 {}: {e}", self.path.display());
+            fs::create_dir_all(self.path.parent().unwrap()).map_err(failure)?;
+            let mut file = fs::File::create_new(&self.path).map_err(failure)?;
+            file.write_all(b"\xef\xbb\xbf").map_err(failure)?;
+            let mut writer = csv::WriterBuilder::new()
+                .terminator(csv::Terminator::CRLF)
+                .from_writer(file);
+            writer.write_record("index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit,actual_hold_ms,jitter_ms,along_err_px,cross_err_px,bonus_delta".split(',')).map_err(|e| e.to_string())?;
+            writer.flush().map_err(failure)?;
+            self.writer = Some(writer);
+            let _ = writeln!(std::io::stdout().lock(), "日志 {}", self.path.display());
+        }
+        Ok(self.writer.as_mut().unwrap())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn emit(
         &mut self,
@@ -385,22 +403,6 @@ impl Records {
         bonus_delta: i32,
     ) -> Result<()> {
         let now = Local::now();
-        if self.writer.is_none() {
-            use std::io::Write;
-            fs::create_dir_all(self.path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.path)
-                .map_err(|e| e.to_string())?;
-            file.write_all(b"\xef\xbb\xbf").map_err(|e| e.to_string())?;
-            let mut writer = csv::WriterBuilder::new()
-                .terminator(csv::Terminator::CRLF)
-                .from_writer(file);
-            writer.write_record("index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit,actual_hold_ms,jitter_ms,along_err_px,cross_err_px,bonus_delta".split(',')).map_err(|e|e.to_string())?;
-            self.writer = Some(writer);
-            let _ = writeln!(std::io::stdout().lock(), "日志 {}", self.path.display());
-        }
         let mut note = match o.hit {
             Some(true) => format!("[center x{}]", self.streak),
             Some(false) => "[miss]".into(),
@@ -457,7 +459,7 @@ impl Records {
             fmt(cross_err_px),
             bonus_delta.to_string(),
         ];
-        let w = self.writer.as_mut().unwrap();
+        let w = self.open_log()?;
         w.write_record(row).map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
         self.index += 1;
@@ -554,6 +556,12 @@ mod tests {
             dot: None,
         };
         assert!(!r.path.exists());
+        let mut blocked = Records::new(dir.path().join("occupied"));
+        fs::write(blocked.path.parent().unwrap(), b"keep").unwrap();
+        assert!(blocked.open_log().is_err());
+        assert_eq!(blocked.index, 0);
+        r.open_log()?;
+        assert!(fs::read(&r.path).unwrap().ends_with(b"bonus_delta\r\n"));
         for i in 0..102 {
             let result = match i {
                 0 => "dead",
