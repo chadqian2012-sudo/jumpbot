@@ -186,8 +186,12 @@ fn point_is_target(hwnd: HWND, point: POINT) -> bool {
 struct Search<'a> {
     pattern: &'a Regex,
     exe_hint: String,
-    min_size: (usize, usize),
-    largest: Option<Window>,
+    matches: Vec<Window>,
+}
+
+pub(crate) struct WindowChoice {
+    pub selected: Option<Window>,
+    pub multiple: bool,
 }
 
 unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
@@ -202,21 +206,10 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
     let Ok(Some(rect)) = client_rect(hwnd) else {
         return 1;
     };
-    let (width, height) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
-    let area = width as u64 * height as u64;
-    if width < search.min_size.0
-        || height < search.min_size.1
-        || search
-            .largest
-            .as_ref()
-            .is_some_and(|old| old.width() as u64 * old.height() as u64 >= area)
-    {
-        return 1;
-    }
     let id = pid(hwnd);
     let exe = executable(id);
     if id != 0 && exe.to_lowercase().contains(&search.exe_hint) {
-        search.largest = Some(Window {
+        search.matches.push(Window {
             hwnd: hwnd as isize,
             pid: id,
             title: name,
@@ -228,21 +221,28 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
 }
 
 impl Window {
-    /// Match title regex, case-insensitive executable path substring and minimum
-    /// client size. None means "wait for window"; malformed regex is an error.
-    pub fn find(cfg: &Config, min_size: (usize, usize)) -> Result<Option<Self>> {
+    pub(crate) fn find(cfg: &Config, background: bool) -> Result<WindowChoice> {
         let _dpi = PhysicalPixels::enter()?;
         let pattern = compiled_regex(cfg.s("window_title_pattern"))?;
         let mut search = Search {
             pattern: &pattern,
             exe_hint: cfg.s("window_exe_hint").to_lowercase(),
-            min_size,
-            largest: None,
+            matches: Vec::new(),
         };
         if unsafe { EnumWindows(Some(candidate), &mut search as *mut _ as LPARAM) } == 0 {
             return Err(os_error("EnumWindows"));
         }
-        Ok(search.largest)
+        let multiple = search.matches.len() > 1;
+        let selected = if !multiple {
+            search.matches.pop()
+        } else if background {
+            // Background mode keeps the first largest match, independent of focus.
+            search.matches.into_iter().rev().max_by_key(|w| w.width() * w.height())
+        } else {
+            let front = unsafe { GetForegroundWindow() };
+            search.matches.into_iter().find(|w| w.handle() == front)
+        };
+        Ok(WindowChoice { selected, multiple })
     }
 
     pub fn width(&self) -> usize {

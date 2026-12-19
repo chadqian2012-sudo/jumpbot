@@ -139,16 +139,20 @@ impl Game<'_> {
                 continue;
             }
             let now = self.ctl.wait_clock();
-            let mut reason = "等待用户打开游戏窗口";
-            let window = Window::find(self.c, (1, 1))?;
-            let missing = window.is_none();
+            let choice = Window::find(self.c, self.o.background)?;
+            let missing = choice.selected.is_none() && !choice.multiple;
+            let mut reason = if missing {
+                "等待用户打开游戏窗口"
+            } else {
+                "找到多个游戏窗口，请点选要运行的那个窗口的标题栏。"
+            };
             if missing {
                 observed_window = None;
             } else {
                 wait = now;
             }
             let elapsed = now.saturating_sub(wait);
-            if let Some(w) = window {
+            if let Some(w) = choice.selected {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
@@ -156,7 +160,7 @@ impl Game<'_> {
                 let id = (g, w.hwnd, w.pid);
                 let arrived = observed_window.replace(id) != Some(id);
                 let foreground =
-                    self.o.background || w.is_foreground() || (arrived && w.activate().is_ok());
+                    self.o.background || w.is_foreground() || (arrived && !choice.multiple && w.activate().is_ok());
                 drop(guard);
                 if foreground {
                     let id = (g, w.hwnd, w.pid, w.client_rect);
@@ -728,7 +732,12 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     if o.click_xy.is_some() && (!o.probe || o.jump_test || o.dry_run) {
         return Err("--click-xy 仅用于独立的 --probe".into());
     }
-    let find = || Window::find(cfg, (1, 1))?.ok_or_else(|| "未找到游戏窗口".to_string());
+    let find = || {
+        let choice = Window::find(cfg, o.background)?;
+        choice.selected.ok_or_else(|| {
+            if choice.multiple { "请先选中要检测的游戏窗口" } else { "未找到游戏窗口" }.to_string()
+        })
+    };
     let g = game.ctl.generation();
     let mut w = find()?;
     let raw_frame = |w: &Window| {
