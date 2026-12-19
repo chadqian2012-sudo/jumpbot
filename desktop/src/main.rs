@@ -70,14 +70,18 @@ fn read_worker(
     notifier: Option<Arc<native::WorkerNotifier>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            let event = if let Some(body) = line.strip_prefix("@jumpbot ") {
-                let Ok(status) = serde_json::from_str(body) else {
+        for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            let event = if let Some(body) = line.strip_prefix(b"@jumpbot ") {
+                let Ok(status) = serde_json::from_slice(body) else {
                     continue;
                 };
                 Event::Status(status)
             } else {
-                Event::Log { line, stderr }
+                Event::Log {
+                    line: String::from_utf8_lossy(line).into_owned(),
+                    stderr,
+                }
             };
             if tx.send(event).is_err() {
                 break;
@@ -243,4 +247,16 @@ fn main() {
         native::startup_error(&format!("无法打开跳一跳控制台。\n\n{e}"));
         std::process::exit(1);
     }
+}
+
+#[test]
+fn worker_keeps_reading_after_invalid_utf8() {
+    let (tx, rx) = mpsc::channel();
+    let stream =
+        &b"log\xff\r\n@jumpbot {\"state\":\"bad\xff\"}\n@jumpbot {\"state\":\"paused\"}\r\n"[..];
+    read_worker(stream, tx, false, None).join().unwrap();
+    let mut events = rx.into_iter();
+    assert!(matches!(events.next(), Some(Event::Log { line, .. }) if line == "log\u{fffd}"));
+    assert!(matches!(events.next(), Some(Event::Status(s)) if s["state"] == "paused"));
+    assert!(events.next().is_none());
 }
