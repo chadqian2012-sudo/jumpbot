@@ -506,6 +506,24 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn waiting_for_focus_keeps_only_the_current_match() {
+        let mut c = Console::new(None);
+        c.started(false);
+        let mut status = json!({"state":"waiting_window","game_state":"waiting_focus",
+            "window":{"title":"跳一跳","pid":17,"hwnd":1,"client":[50,30,596,1072]}});
+        c.update(status.clone());
+        assert_eq!(c.labels().0, "等待切回游戏");
+        assert_eq!(c.window(), "跳一跳  /  546 × 1042");
+        status["window"]["pid"] = 18.into();
+        c.update(status);
+        assert!(c.logs.back().unwrap().ends_with("18"));
+        c.update(json!({"state":"waiting_window","game_state":"multiple_windows"}));
+        assert_eq!(c.window(), "多个窗口待选择");
+        c.update(json!({"state":"waiting_window"}));
+        assert_eq!(c.window(), "窗口未连接");
+    }
+
+    #[test]
     fn forward_jump_recedes_ground_and_retargeting_preserves_the_pose() {
         let now = Instant::now();
         let first = Jump::next(None, now);

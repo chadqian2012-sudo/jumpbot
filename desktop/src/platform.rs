@@ -1801,6 +1801,14 @@ mod tests {
                 }
             }
             assert_eq!(WindowFromPoint(press), pawn_hwnd);
+            // Both match. The larger, topmost HUD must not displace the active board.
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = "^JumpBotCi(Board|HudHost)$".into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple);
+            assert_eq!(found.selected.unwrap().handle(), board);
+            assert_eq!(Window::find(&lookup, true).unwrap().selected.unwrap().handle(), hud);
             assert_ne!(DestroyWindow(hud), 0);
             let pawn_bounds = [press.x - 8, press.y - 10, press.x + 8, press.y + 10];
             let ime = pane(
@@ -1962,6 +1970,14 @@ mod tests {
             let hwnd = make_window(caption, 0, 30, 30);
             let window = fixture_window(hwnd);
             assert_eq!(window.title, caption);
+            let second = make_window(caption, 0, 200, 30);
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = format!("^{caption}$").into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple && found.selected.is_none());
+            assert_ne!(DestroyWindow(second), 0);
+            assert_eq!(Window::find(&lookup, false).unwrap().selected.unwrap().handle(), hwnd);
             ShowWindow(hwnd, SW_HIDE);
             assert!(window.same_instance_exists());
             assert_eq!(window.still_current(), Ok(false));
