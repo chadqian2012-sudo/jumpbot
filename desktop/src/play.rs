@@ -1303,6 +1303,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     return Err("开始/重玩按钮持续未消失".into());
                 }
             } else {
+                if remaining_runtime(game.ctl.clock()).is_zero() {
+                    break End::Finished("达到最长运行时间");
+                }
                 match game
                     .press(&w, g, (p[0] / f.width as f64, rows.fraction(p[1])), 60.)?
                     .0
