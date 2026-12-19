@@ -286,10 +286,16 @@ impl Console {
         }
         if matches!(self.mode, Mode::Live | Mode::Stopping) {
             let phase = s["state"].as_str().unwrap_or("starting");
-            if s["state"] != self.status["state"] || s["stop_reason"] != self.status["stop_reason"]
+            if s["state"] != self.status["state"]
+                || s["stop_reason"] != self.status["stop_reason"]
+                || s["window"]["hwnd"] != self.status["window"]["hwnd"]
+                || s["window"]["pid"] != self.status["window"]["pid"]
             {
                 let reason = s["stop_reason"].as_str().unwrap_or("");
                 match phase {
+                    "waiting_window" if s["window"].is_object() => {
+                        self.log(format!("{} 进程 {}", reason, s["window"]["pid"]))
+                    }
                     "waiting_window" | "capture_blocked" | "blocked_modal" | "result_pending"
                     | "unrecognized_dark"
                         if !reason.is_empty() =>
@@ -297,6 +303,10 @@ impl Console {
                         self.log(reason.to_owned())
                     }
                     "paused" => self.log("已暂停，可以切换窗口。".into()),
+                    "resuming" if s["window"]["pid"].is_u64() => self.log(format!(
+                        "正在恢复，重新确认游戏画面。进程 {}",
+                        s["window"]["pid"]
+                    )),
                     "resuming" => self.log("正在恢复，重新确认游戏画面。".into()),
                     "countdown" => self.log(format!(
                         "已找到游戏窗口，准备开始。进程 {}",
@@ -412,7 +422,11 @@ impl Console {
         match self.phase.as_str() {
             "idle" => ("待机", "启动后会等待你手动打开小游戏。"),
             "waiting_window" => (
-                "等待游戏窗口",
+                match self.status["game_state"].as_str() {
+                    Some("waiting_focus") => "等待切回游戏",
+                    Some("multiple_windows") => "请选择游戏窗口",
+                    _ => "等待游戏窗口",
+                },
                 self.status["stop_reason"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -467,12 +481,12 @@ impl Console {
         if self.phase == "paused" {
             return "已暂停采集".into();
         }
+        if self.phase == "waiting_window" && self.status["game_state"] == "multiple_windows" {
+            return "多个窗口待选择".into();
+        }
         let w = &self.status["window"];
         let Some(title) = w["title"].as_str().filter(|_| {
-            !matches!(
-                self.phase.as_str(),
-                "starting" | "waiting_window" | "stopped"
-            )
+            !matches!(self.phase.as_str(), "starting" | "stopped")
         }) else {
             return "窗口未连接".into();
         };

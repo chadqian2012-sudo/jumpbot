@@ -141,18 +141,13 @@ impl Game<'_> {
             let now = self.ctl.wait_clock();
             let choice = Window::find(self.c, self.o.background)?;
             let missing = choice.selected.is_none() && !choice.multiple;
-            let mut reason = if missing {
-                "等待用户打开游戏窗口"
-            } else {
-                "找到多个游戏窗口，请点选要运行的那个窗口的标题栏。"
-            };
             if missing {
                 self.observed_window = None;
             } else {
                 wait = now;
             }
             let elapsed = now.saturating_sub(wait);
-            if let Some(w) = choice.selected {
+            let (state, reason) = if let Some(w) = choice.selected {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
@@ -163,6 +158,9 @@ impl Game<'_> {
                     || w.is_foreground()
                     || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
                 drop(guard);
+                self.status["window"] = json!({
+                    "pid":w.pid, "exe":w.exe, "title":w.title, "hwnd":w.hwnd, "client":w.client_rect
+                });
                 if foreground {
                     let id = (id, w.client_rect);
                     let (old, start) = countdown.get_or_insert((id, Instant::now()));
@@ -171,7 +169,10 @@ impl Game<'_> {
                         *start = Instant::now()
                     }
                     let left = sec(self.c.f("start_delay_s")).saturating_sub(start.elapsed());
-                    self.report(if initial && g==0{"countdown"}else{"resuming"},json!({"window":{"pid":w.pid,"exe":w.exe,"title":w.title,"hwnd":w.hwnd,"client":w.client_rect},"countdown_s":left.as_secs_f64(),"stop_reason":""}));
+                    self.report(
+                        if initial && g == 0 { "countdown" } else { "resuming" },
+                        json!({"countdown_s":left.as_secs_f64(),"stop_reason":"","game_state":null}),
+                    );
                     if left.is_zero() {
                         if self.ctl.ready(g).is_ok() {
                             return Ok(Some((w, g)));
@@ -181,8 +182,15 @@ impl Game<'_> {
                     self.ctl.sleep(g, left.min(ms(100.)));
                     continue;
                 }
-                reason = "请将游戏窗口切到前台";
-            }
+                ("waiting_focus", "已找到游戏，请点一下游戏窗口的标题栏。")
+            } else {
+                self.status["window"] = Value::Null;
+                if choice.multiple {
+                    ("multiple_windows", "找到多个游戏窗口，请点选要运行的那个窗口的标题栏。")
+                } else {
+                    ("waiting_window", "等待用户打开游戏窗口")
+                }
+            };
             countdown = None;
             let timeout = timeout.filter(|_| missing);
             if timeout.is_some_and(|t| elapsed >= t) {
@@ -195,7 +203,10 @@ impl Game<'_> {
                     Err("等待游戏窗口超时".into())
                 };
             }
-            self.report("waiting_window",json!({"window":null,"countdown_s":null,"waited_s":elapsed.as_secs_f64(),"stop_reason":reason}));
+            self.report(
+                "waiting_window",
+                json!({"game_state":state,"countdown_s":null,"waited_s":elapsed.as_secs_f64(),"stop_reason":reason}),
+            );
             let poll = timeout.map_or(ms(200.), |t| ms(200.).min(t.saturating_sub(elapsed)));
             self.ctl.sleep(g, poll);
         }
