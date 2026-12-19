@@ -133,7 +133,10 @@ impl Game<'_> {
             }
             if paused {
                 self.ctl.acknowledge();
-                self.report("paused", json!({"countdown_s":null,"window":null}));
+                self.report(
+                    "paused",
+                    json!({"countdown_s":null,"window":null,"game_state":null,"stop_reason":""}),
+                );
                 self.ctl.sleep(g, sec(1.));
                 countdown = None;
                 continue;
@@ -186,7 +189,7 @@ impl Game<'_> {
             } else {
                 self.status["window"] = Value::Null;
                 if choice.multiple {
-                    ("multiple_windows", "找到多个游戏窗口，请点选要运行的那个窗口的标题栏。")
+                    ("multiple_windows", "请点击要运行的游戏窗口标题栏。")
                 } else {
                     ("waiting_window", "等待用户打开游戏窗口")
                 }
@@ -747,7 +750,11 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     let find = || {
         let choice = Window::find(cfg, o.background)?;
         choice.selected.ok_or_else(|| {
-            if choice.multiple { "请先选中要检测的游戏窗口" } else { "未找到游戏窗口" }.to_string()
+            if choice.multiple {
+                "请先选中要检测的游戏窗口".to_string()
+            } else {
+                "未找到游戏窗口".to_string()
+            }
         })
     };
     let g = game.ctl.generation();
@@ -756,13 +763,13 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
         w.capture(game.mode)?
             .ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
     };
-    if !o.dry_run && !o.no_activate && !o.background {
+    let activate = !o.dry_run && !o.no_activate && !o.background;
+    if activate {
         {
             let _guard = game.ctl.guard(g, true)?;
             w.activate()?
         }
         game.ctl.sleep(g, ms(400.));
-        w = find()?;
     }
     if let Some(xy) = &o.click_xy {
         let (x, y) = xy.split_once(',').ok_or("click-xy 需要两个比例")?;
@@ -803,11 +810,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     };
     for i in 0..count {
         drop(game.ctl.guard(g, true)?);
-        let fresh = find()?;
-        if !same_window(&w, &fresh) {
-            game.vision.reset_prior()
+        // Only a read-only series may follow a different game window.
+        if !jump && o.click_xy.is_none() && (i > 0 || activate) {
+            let fresh = find()?;
+            if !same_window(&w, &fresh) {
+                game.vision.reset_prior()
+            }
+            w = fresh;
         }
-        w = fresh;
         let raw = raw_frame(&w)?;
         if o.dry_run || jump {
             let (mut f, f_rows) = raw.mapped_for_recognition(cfg)?;

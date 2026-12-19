@@ -248,7 +248,11 @@ impl Window {
             search.matches.pop()
         } else if background {
             // Background mode keeps the first largest match, independent of focus.
-            search.matches.into_iter().rev().max_by_key(|w| w.width() * w.height())
+            search
+                .matches
+                .into_iter()
+                .rev()
+                .max_by_key(|w| w.width() * w.height())
         } else {
             let front = unsafe { GetForegroundWindow() };
             search.matches.into_iter().find(|w| w.handle() == front)
@@ -274,8 +278,12 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_cloaked(hwnd) }
-            || !self.same_instance_exists()
+        if unsafe {
+            IsWindow(hwnd) == 0
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || is_cloaked(hwnd)
+        } || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
             return Ok(false);
@@ -1808,7 +1816,8 @@ mod tests {
             let found = Window::find(&lookup, false).unwrap();
             assert!(found.multiple);
             assert_eq!(found.selected.unwrap().handle(), board);
-            assert_eq!(Window::find(&lookup, true).unwrap().selected.unwrap().handle(), hud);
+            let background = Window::find(&lookup, true).unwrap();
+            assert_eq!(background.selected.unwrap().handle(), hud);
             assert_ne!(DestroyWindow(hud), 0);
             let pawn_bounds = [press.x - 8, press.y - 10, press.x + 8, press.y + 10];
             let ime = pane(
@@ -1977,7 +1986,8 @@ mod tests {
             let found = Window::find(&lookup, false).unwrap();
             assert!(found.multiple && found.selected.is_none());
             assert_ne!(DestroyWindow(second), 0);
-            assert_eq!(Window::find(&lookup, false).unwrap().selected.unwrap().handle(), hwnd);
+            let single = Window::find(&lookup, false).unwrap();
+            assert_eq!(single.selected.unwrap().handle(), hwnd);
             ShowWindow(hwnd, SW_HIDE);
             assert!(window.same_instance_exists());
             assert_eq!(window.still_current(), Ok(false));

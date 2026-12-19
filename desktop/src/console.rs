@@ -291,28 +291,26 @@ impl Console {
                 || s["window"]["hwnd"] != self.status["window"]["hwnd"]
                 || s["window"]["pid"] != self.status["window"]["pid"]
             {
-                let reason = s["stop_reason"].as_str().unwrap_or("");
-                match phase {
-                    "waiting_window" if s["window"].is_object() => {
-                        self.log(format!("{} 进程 {}", reason, s["window"]["pid"]))
-                    }
+                let message = match phase {
                     "waiting_window" | "capture_blocked" | "blocked_modal" | "result_pending"
-                    | "unrecognized_dark"
-                        if !reason.is_empty() =>
+                    | "unrecognized_dark" => s["stop_reason"].as_str().unwrap_or(""),
+                    "paused" => "已暂停，可以切换窗口。",
+                    "resuming" => "正在恢复，重新确认游戏画面。",
+                    "countdown" => "已找到游戏窗口，准备开始。",
+                    _ => "",
+                };
+                if !message.is_empty() {
+                    let window = &s["window"];
+                    if matches!(phase, "waiting_window" | "countdown" | "resuming")
+                        && window.is_object()
                     {
-                        self.log(reason.to_owned())
+                        self.log(format!(
+                            "{message} 窗口 {}，进程 {}",
+                            window["hwnd"], window["pid"]
+                        ))
+                    } else {
+                        self.log(message.to_owned())
                     }
-                    "paused" => self.log("已暂停，可以切换窗口。".into()),
-                    "resuming" if s["window"]["pid"].is_u64() => self.log(format!(
-                        "正在恢复，重新确认游戏画面。进程 {}",
-                        s["window"]["pid"]
-                    )),
-                    "resuming" => self.log("正在恢复，重新确认游戏画面。".into()),
-                    "countdown" => self.log(format!(
-                        "已找到游戏窗口，准备开始。进程 {}",
-                        s["window"]["pid"]
-                    )),
-                    _ => {}
                 }
             }
             if s["mask_backend"] != self.status["mask_backend"] {
@@ -485,9 +483,10 @@ impl Console {
             return "多个窗口待选择".into();
         }
         let w = &self.status["window"];
-        let Some(title) = w["title"].as_str().filter(|_| {
-            !matches!(self.phase.as_str(), "starting" | "stopped")
-        }) else {
+        let Some(title) = w["title"]
+            .as_str()
+            .filter(|_| !matches!(self.phase.as_str(), "starting" | "stopped"))
+        else {
             return "窗口未连接".into();
         };
         if let Some([x, y, r, b]) = w["client"]
@@ -510,13 +509,13 @@ mod tests {
         let mut c = Console::new(None);
         c.started(false);
         let mut status = json!({"state":"waiting_window","game_state":"waiting_focus",
-            "window":{"title":"跳一跳","pid":17,"hwnd":1,"client":[50,30,596,1072]}});
+            "stop_reason":"请点游戏标题栏。","window":{"title":"跳一跳","pid":17,"hwnd":1,"client":[50,30,596,1072]}});
         c.update(status.clone());
         assert_eq!(c.labels().0, "等待切回游戏");
         assert_eq!(c.window(), "跳一跳  /  546 × 1042");
-        status["window"]["pid"] = 18.into();
+        status["window"]["hwnd"] = 2.into();
         c.update(status);
-        assert!(c.logs.back().unwrap().ends_with("18"));
+        assert!(c.logs.back().unwrap().contains("窗口 2，进程 17"));
         c.update(json!({"state":"waiting_window","game_state":"multiple_windows"}));
         assert_eq!(c.window(), "多个窗口待选择");
         c.update(json!({"state":"waiting_window"}));
