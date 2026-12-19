@@ -48,7 +48,11 @@ pub fn run() -> Result<()> {
     let o = Options::parse();
     let root = asset_dir();
     let path = o.config.clone().unwrap_or_else(|| root.join("config.json"));
-    let mut cfg = if path.exists() || o.config.is_some() {
+    let mut cfg = if o.config.is_some()
+        || path
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+    {
         Config::load(&path)?
     } else {
         Config::default()

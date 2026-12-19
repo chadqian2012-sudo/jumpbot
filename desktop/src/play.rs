@@ -102,7 +102,9 @@ impl Game<'_> {
         self.status["updated_at"] = json!(chrono::Local::now().timestamp_millis() as f64 / 1000.);
         self.status["updated_monotonic_s"] = json!(monotonic_seconds());
         if self.o.worker {
-            let _ = writeln!(std::io::stdout().lock(), "@jumpbot {}", self.status);
+            if writeln!(std::io::stdout().lock(), "@jumpbot {}", self.status).is_err() {
+                self.ctl.stop("控制台状态通道已断开");
+            }
         } else {
             let dir = asset_dir().join("debug");
             if let Err(e) = publish_status(&dir, &self.status) {
@@ -420,6 +422,7 @@ impl Game<'_> {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
                     self.recycle_frame(frame);
                     outcome.error = Some(reason);
+                    departed = false;
                     has_prev = false;
                     anchor = None;
                     stable = 0;
@@ -514,15 +517,18 @@ impl Game<'_> {
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
                 match self.reread_landing(w, &mut reread, floor) {
-                    None => break,
+                    None => {
+                        outcome.settled = false;
+                        break;
+                    }
                     Some(LandingReadout::Dead) => {
                         if let Some(old) = outcome.replace_with_dead_frame(reread) {
                             self.recycle_frame(old);
                         }
                         break;
                     }
-                    Some(LandingReadout::Board(Some(n))) => outcome.score = Some(n),
-                    _ => {}
+                    Some(LandingReadout::Unclear) => outcome.settled = false,
+                    Some(LandingReadout::Board(score)) => outcome.score = score.or(outcome.score),
                 }
             }
         }
@@ -959,6 +965,7 @@ fn evaluate_confirm_gate(
 
 pub(crate) enum DwellPoll {
     Score(Option<i32>),
+    Unclear,
     Dead(Frame),
     Stop,
 }
@@ -1015,7 +1022,14 @@ pub(crate) fn run_bonus_dwell(
         }
         let started = Instant::now();
         match poll_fn(step) {
-            DwellPoll::Stop => break,
+            DwellPoll::Stop => {
+                *landed_settled = false;
+                break;
+            }
+            DwellPoll::Unclear => {
+                *landed_settled = false;
+                reading = None;
+            }
             DwellPoll::Dead(dead_frame) => {
                 *landed_result = "dead";
                 *landed_settled = false;
@@ -1283,18 +1297,22 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":""}),
             );
             let button = (session, dead);
-            if pressed_button == Some(button) {
-                attempts += 1;
-                if attempts >= retry_limit {
+            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button)
+            {
+                *repeats += 1;
+                if *repeats >= retry_limit {
                     return Err("开始/重玩按钮持续未消失".into());
                 }
             } else {
+                if remaining_runtime(game.ctl.clock()).is_zero() {
+                    break End::Finished("达到最长运行时间");
+                }
                 match game
                     .press(&w, g, (p[0] / f.width as f64, rows.fraction(p[1])), 60.)?
                     .0
                 {
                     PressOutcome::Sent => {
-                        pressed_button = Some(button);
+                        pressed_button = Some((button, 0_i64));
                         attempts = 0;
                         score_window = None;
                     }
@@ -1346,7 +1364,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 game.debug("last_unrecognized_dark.png", &f);
             }
             game.report(phase, json!({"game_state":phase,"stop_reason":reason}));
-            pressed_button = None;
             attempts = 0;
             previous_confirm = None;
             ripple_wait_start = None;
@@ -1356,9 +1373,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         };
-        if pressed_button.take().is_some() {
-            attempts = 0;
-        }
         let pair = d.aim().zip(d.target.as_ref());
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
@@ -1572,6 +1586,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             cfg.f("press_duration_min_ms"),
             cfg.f("press_duration_max_ms"),
         );
+        records.open_log(o.worker)?;
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
         if remaining_runtime(game.ctl.clock()).is_zero() {
             break End::Finished("达到最长运行时间");
@@ -1595,6 +1610,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         };
         attempts = 0;
+        // Only a sent jump proves that a new game started, not a lone stale board frame.
+        pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
         if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);
@@ -1708,7 +1725,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }
                     Some(LandingReadout::Board(score)) => DwellPoll::Score(score),
-                    Some(LandingReadout::Unclear) => DwellPoll::Score(None),
+                    Some(LandingReadout::Unclear) => DwellPoll::Unclear,
                     None => DwellPoll::Stop,
                 }
             },
@@ -2766,12 +2783,13 @@ mod tests {
         assert_eq!((mid, paid), (None, Some(5242)));
 
         let mut ambiguous = Some(112);
+        let mut reusable = true;
         let mut polls = 0;
         let (mid, _) = run_bonus_dwell(
             Some(10),
             32,
             &mut "landed",
-            &mut true,
+            &mut reusable,
             &mut ambiguous,
             Some(100),
             ms(2800.),
@@ -2782,6 +2800,7 @@ mod tests {
             },
         );
         assert_eq!((mid, ambiguous, polls), (Some(112), Some(112), 1));
+        assert!(!reusable);
     }
 
     #[test]
