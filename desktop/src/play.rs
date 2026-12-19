@@ -85,6 +85,7 @@ struct Game<'a> {
     mode: CaptureMode,
     frame_period: Duration,
     round_start: Option<Duration>,
+    observed_window: Option<(u64, isize, u32)>,
     status: Value,
 }
 fn copy_frame_into(src: &Frame, dst: &mut Frame) {
@@ -122,7 +123,6 @@ impl Game<'_> {
         self.vision.reset_prior();
         let mut wait = self.ctl.wait_clock();
         let mut countdown = None;
-        let mut observed_window = None;
         loop {
             let (g, stopped, paused) = {
                 let s = self.ctl.state();
@@ -147,7 +147,7 @@ impl Game<'_> {
                 "找到多个游戏窗口，请点选要运行的那个窗口的标题栏。"
             };
             if missing {
-                observed_window = None;
+                self.observed_window = None;
             } else {
                 wait = now;
             }
@@ -156,14 +156,15 @@ impl Game<'_> {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
-                // Request focus on arrival or resume. Subsequent polls only observe the user.
+                // A focus loss can re-enter gate without a new window or a resume.
                 let id = (g, w.hwnd, w.pid);
-                let arrived = observed_window.replace(id) != Some(id);
-                let foreground =
-                    self.o.background || w.is_foreground() || (arrived && !choice.multiple && w.activate().is_ok());
+                let arrived = self.observed_window.replace(id) != Some(id);
+                let foreground = self.o.background
+                    || w.is_foreground()
+                    || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
                 drop(guard);
                 if foreground {
-                    let id = (g, w.hwnd, w.pid, w.client_rect);
+                    let id = (id, w.client_rect);
                     let (old, start) = countdown.get_or_insert((id, Instant::now()));
                     if *old != id {
                         *old = id;
@@ -1984,6 +1985,7 @@ pub(crate) fn run(
         mode,
         frame_period: refresh_period(),
         round_start: None,
+        observed_window: None,
         status: json!({}),
     };
     if o.probe || o.dry_run || o.jump_test {
