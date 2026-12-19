@@ -286,23 +286,31 @@ impl Console {
         }
         if matches!(self.mode, Mode::Live | Mode::Stopping) {
             let phase = s["state"].as_str().unwrap_or("starting");
-            if s["state"] != self.status["state"] || s["stop_reason"] != self.status["stop_reason"]
+            if s["state"] != self.status["state"]
+                || s["stop_reason"] != self.status["stop_reason"]
+                || s["window"]["hwnd"] != self.status["window"]["hwnd"]
+                || s["window"]["pid"] != self.status["window"]["pid"]
             {
-                let reason = s["stop_reason"].as_str().unwrap_or("");
-                match phase {
+                let message = match phase {
                     "waiting_window" | "capture_blocked" | "blocked_modal" | "result_pending"
-                    | "unrecognized_dark"
-                        if !reason.is_empty() =>
+                    | "unrecognized_dark" => s["stop_reason"].as_str().unwrap_or(""),
+                    "paused" => "已暂停，可以切换窗口。",
+                    "resuming" => "正在恢复，重新确认游戏画面。",
+                    "countdown" => "已找到游戏窗口，准备开始。",
+                    _ => "",
+                };
+                if !message.is_empty() {
+                    let window = &s["window"];
+                    if matches!(phase, "waiting_window" | "countdown" | "resuming")
+                        && window.is_object()
                     {
-                        self.log(reason.to_owned())
+                        self.log(format!(
+                            "{message} 窗口 {}，进程 {}",
+                            window["hwnd"], window["pid"]
+                        ))
+                    } else {
+                        self.log(message.to_owned())
                     }
-                    "paused" => self.log("已暂停，可以切换窗口。".into()),
-                    "resuming" => self.log("正在恢复，重新确认游戏画面。".into()),
-                    "countdown" => self.log(format!(
-                        "已找到游戏窗口，准备开始。进程 {}",
-                        s["window"]["pid"]
-                    )),
-                    _ => {}
                 }
             }
             if s["mask_backend"] != self.status["mask_backend"] {
@@ -412,7 +420,11 @@ impl Console {
         match self.phase.as_str() {
             "idle" => ("待机", "启动后会等待你手动打开小游戏。"),
             "waiting_window" => (
-                "等待游戏窗口",
+                match self.status["game_state"].as_str() {
+                    Some("waiting_focus") => "等待切回游戏",
+                    Some("multiple_windows") => "请选择游戏窗口",
+                    _ => "等待游戏窗口",
+                },
                 self.status["stop_reason"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -467,13 +479,14 @@ impl Console {
         if self.phase == "paused" {
             return "已暂停采集".into();
         }
+        if self.phase == "waiting_window" && self.status["game_state"] == "multiple_windows" {
+            return "多个窗口待选择".into();
+        }
         let w = &self.status["window"];
-        let Some(title) = w["title"].as_str().filter(|_| {
-            !matches!(
-                self.phase.as_str(),
-                "starting" | "waiting_window" | "stopped"
-            )
-        }) else {
+        let Some(title) = w["title"]
+            .as_str()
+            .filter(|_| !matches!(self.phase.as_str(), "starting" | "stopped"))
+        else {
             return "窗口未连接".into();
         };
         if let Some([x, y, r, b]) = w["client"]
@@ -491,6 +504,24 @@ impl Console {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn waiting_for_focus_keeps_only_the_current_match() {
+        let mut c = Console::new(None);
+        c.started(false);
+        let mut status = json!({"state":"waiting_window","game_state":"waiting_focus",
+            "stop_reason":"请点游戏标题栏。","window":{"title":"跳一跳","pid":17,"hwnd":1,"client":[50,30,596,1072]}});
+        c.update(status.clone());
+        assert_eq!(c.labels().0, "等待切回游戏");
+        assert_eq!(c.window(), "跳一跳  /  546 × 1042");
+        status["window"]["hwnd"] = 2.into();
+        c.update(status);
+        assert!(c.logs.back().unwrap().contains("窗口 2，进程 17"));
+        c.update(json!({"state":"waiting_window","game_state":"multiple_windows"}));
+        assert_eq!(c.window(), "多个窗口待选择");
+        c.update(json!({"state":"waiting_window"}));
+        assert_eq!(c.window(), "窗口未连接");
+    }
+
     #[test]
     fn forward_jump_recedes_ground_and_retargeting_preserves_the_pose() {
         let now = Instant::now();

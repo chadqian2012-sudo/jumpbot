@@ -85,6 +85,7 @@ struct Game<'a> {
     mode: CaptureMode,
     frame_period: Duration,
     round_start: Option<Duration>,
+    observed_window: Option<(u64, isize, u32)>,
     status: Value,
 }
 fn copy_frame_into(src: &Frame, dst: &mut Frame) {
@@ -122,7 +123,6 @@ impl Game<'_> {
         self.vision.reset_prior();
         let mut wait = self.ctl.wait_clock();
         let mut countdown = None;
-        let mut observed_window = None;
         loop {
             let (g, stopped, paused) = {
                 let s = self.ctl.state();
@@ -133,40 +133,49 @@ impl Game<'_> {
             }
             if paused {
                 self.ctl.acknowledge();
-                self.report("paused", json!({"countdown_s":null,"window":null}));
+                self.report(
+                    "paused",
+                    json!({"countdown_s":null,"window":null,"game_state":null,"stop_reason":""}),
+                );
                 self.ctl.sleep(g, sec(1.));
                 countdown = None;
                 continue;
             }
             let now = self.ctl.wait_clock();
-            let mut reason = "等待用户打开游戏窗口";
-            let window = Window::find(self.c, (1, 1))?;
-            let missing = window.is_none();
+            let choice = Window::find(self.c, self.o.background)?;
+            let missing = choice.selected.is_none() && !choice.multiple;
             if missing {
-                observed_window = None;
+                self.observed_window = None;
             } else {
                 wait = now;
             }
             let elapsed = now.saturating_sub(wait);
-            if let Some(w) = window {
+            let (state, reason) = if let Some(w) = choice.selected {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
-                // Request focus on arrival or resume. Subsequent polls only observe the user.
+                // A focus loss can re-enter gate without a new window or a resume.
                 let id = (g, w.hwnd, w.pid);
-                let arrived = observed_window.replace(id) != Some(id);
-                let foreground =
-                    self.o.background || w.is_foreground() || (arrived && w.activate().is_ok());
+                let arrived = self.observed_window.replace(id) != Some(id);
+                let foreground = self.o.background
+                    || w.is_foreground()
+                    || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
                 drop(guard);
+                self.status["window"] = json!({
+                    "pid":w.pid, "exe":w.exe, "title":w.title, "hwnd":w.hwnd, "client":w.client_rect
+                });
                 if foreground {
-                    let id = (g, w.hwnd, w.pid, w.client_rect);
+                    let id = (id, w.client_rect);
                     let (old, start) = countdown.get_or_insert((id, Instant::now()));
                     if *old != id {
                         *old = id;
                         *start = Instant::now()
                     }
                     let left = sec(self.c.f("start_delay_s")).saturating_sub(start.elapsed());
-                    self.report(if initial && g==0{"countdown"}else{"resuming"},json!({"window":{"pid":w.pid,"exe":w.exe,"title":w.title,"hwnd":w.hwnd,"client":w.client_rect},"countdown_s":left.as_secs_f64(),"stop_reason":""}));
+                    self.report(
+                        if initial && g == 0 { "countdown" } else { "resuming" },
+                        json!({"countdown_s":left.as_secs_f64(),"stop_reason":"","game_state":null}),
+                    );
                     if left.is_zero() {
                         if self.ctl.ready(g).is_ok() {
                             return Ok(Some((w, g)));
@@ -176,8 +185,15 @@ impl Game<'_> {
                     self.ctl.sleep(g, left.min(ms(100.)));
                     continue;
                 }
-                reason = "请将游戏窗口切到前台";
-            }
+                ("waiting_focus", "已找到游戏，请点一下游戏窗口的标题栏。")
+            } else {
+                self.status["window"] = Value::Null;
+                if choice.multiple {
+                    ("multiple_windows", "请点击要运行的游戏窗口标题栏。")
+                } else {
+                    ("waiting_window", "等待用户打开游戏窗口")
+                }
+            };
             countdown = None;
             let timeout = timeout.filter(|_| missing);
             if timeout.is_some_and(|t| elapsed >= t) {
@@ -190,7 +206,10 @@ impl Game<'_> {
                     Err("等待游戏窗口超时".into())
                 };
             }
-            self.report("waiting_window",json!({"window":null,"countdown_s":null,"waited_s":elapsed.as_secs_f64(),"stop_reason":reason}));
+            self.report(
+                "waiting_window",
+                json!({"game_state":state,"countdown_s":null,"waited_s":elapsed.as_secs_f64(),"stop_reason":reason}),
+            );
             let poll = timeout.map_or(ms(200.), |t| ms(200.).min(t.saturating_sub(elapsed)));
             self.ctl.sleep(g, poll);
         }
@@ -728,20 +747,29 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     if o.click_xy.is_some() && (!o.probe || o.jump_test || o.dry_run) {
         return Err("--click-xy 仅用于独立的 --probe".into());
     }
-    let find = || Window::find(cfg, (1, 1))?.ok_or_else(|| "未找到游戏窗口".to_string());
+    let find = || {
+        let choice = Window::find(cfg, o.background)?;
+        choice.selected.ok_or_else(|| {
+            if choice.multiple {
+                "请先选中要检测的游戏窗口".to_string()
+            } else {
+                "未找到游戏窗口".to_string()
+            }
+        })
+    };
     let g = game.ctl.generation();
     let mut w = find()?;
     let raw_frame = |w: &Window| {
         w.capture(game.mode)?
             .ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
     };
-    if !o.dry_run && !o.no_activate && !o.background {
+    let activate = !o.dry_run && !o.no_activate && !o.background;
+    if activate {
         {
             let _guard = game.ctl.guard(g, true)?;
             w.activate()?
         }
         game.ctl.sleep(g, ms(400.));
-        w = find()?;
     }
     if let Some(xy) = &o.click_xy {
         let (x, y) = xy.split_once(',').ok_or("click-xy 需要两个比例")?;
@@ -782,11 +810,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     };
     for i in 0..count {
         drop(game.ctl.guard(g, true)?);
-        let fresh = find()?;
-        if !same_window(&w, &fresh) {
-            game.vision.reset_prior()
+        // Only a read-only series may follow a different game window.
+        if !jump && o.click_xy.is_none() && (i > 0 || activate) {
+            let fresh = find()?;
+            if !same_window(&w, &fresh) {
+                game.vision.reset_prior()
+            }
+            w = fresh;
         }
-        w = fresh;
         let raw = raw_frame(&w)?;
         if o.dry_run || jump {
             let (mut f, f_rows) = raw.mapped_for_recognition(cfg)?;
@@ -1975,6 +2006,7 @@ pub(crate) fn run(
         mode,
         frame_period: refresh_period(),
         round_start: None,
+        observed_window: None,
         status: json!({}),
     };
     if o.probe || o.dry_run || o.jump_test {

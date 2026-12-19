@@ -179,6 +179,17 @@ fn client_rect(hwnd: HWND) -> Result<Option<[i32; 4]>> {
     ]))
 }
 
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        mem::size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+}
+
 fn point_is_target(hwnd: HWND, point: POINT) -> bool {
     unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd }
 }
@@ -186,8 +197,12 @@ fn point_is_target(hwnd: HWND, point: POINT) -> bool {
 struct Search<'a> {
     pattern: &'a Regex,
     exe_hint: String,
-    min_size: (usize, usize),
-    largest: Option<Window>,
+    matches: Vec<Window>,
+}
+
+pub(crate) struct WindowChoice {
+    pub selected: Option<Window>,
+    pub multiple: bool,
 }
 
 unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
@@ -196,27 +211,16 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
         return 1;
     }
     let name = title(hwnd);
-    if name.is_empty() || !search.pattern.is_match(&name) {
+    if name.is_empty() || !search.pattern.is_match(&name) || is_cloaked(hwnd) {
         return 1;
     }
     let Ok(Some(rect)) = client_rect(hwnd) else {
         return 1;
     };
-    let (width, height) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
-    let area = width as u64 * height as u64;
-    if width < search.min_size.0
-        || height < search.min_size.1
-        || search
-            .largest
-            .as_ref()
-            .is_some_and(|old| old.width() as u64 * old.height() as u64 >= area)
-    {
-        return 1;
-    }
     let id = pid(hwnd);
     let exe = executable(id);
     if id != 0 && exe.to_lowercase().contains(&search.exe_hint) {
-        search.largest = Some(Window {
+        search.matches.push(Window {
             hwnd: hwnd as isize,
             pid: id,
             title: name,
@@ -228,21 +232,32 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
 }
 
 impl Window {
-    /// Match title regex, case-insensitive executable path substring and minimum
-    /// client size. None means "wait for window"; malformed regex is an error.
-    pub fn find(cfg: &Config, min_size: (usize, usize)) -> Result<Option<Self>> {
+    pub(crate) fn find(cfg: &Config, background: bool) -> Result<WindowChoice> {
         let _dpi = PhysicalPixels::enter()?;
         let pattern = compiled_regex(cfg.s("window_title_pattern"))?;
         let mut search = Search {
             pattern: &pattern,
             exe_hint: cfg.s("window_exe_hint").to_lowercase(),
-            min_size,
-            largest: None,
+            matches: Vec::new(),
         };
         if unsafe { EnumWindows(Some(candidate), &mut search as *mut _ as LPARAM) } == 0 {
             return Err(os_error("EnumWindows"));
         }
-        Ok(search.largest)
+        let multiple = search.matches.len() > 1;
+        let selected = if !multiple {
+            search.matches.pop()
+        } else if background {
+            // Background mode keeps the first largest match, independent of focus.
+            search
+                .matches
+                .into_iter()
+                .rev()
+                .max_by_key(|w| w.width() * w.height())
+        } else {
+            let front = unsafe { GetForegroundWindow() };
+            search.matches.into_iter().find(|w| w.handle() == front)
+        };
+        Ok(WindowChoice { selected, multiple })
     }
 
     pub fn width(&self) -> usize {
@@ -263,8 +278,12 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
-            || !self.same_instance_exists()
+        if unsafe {
+            IsWindow(hwnd) == 0
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || is_cloaked(hwnd)
+        } || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
             return Ok(false);
@@ -632,15 +651,7 @@ unsafe extern "system" fn check_cover(hwnd: HWND, data: LPARAM) -> i32 {
     }
     // Cloaked windows still satisfy IsWindowVisible. A click-through overlay,
     // on the other hand, can corrupt pixels without winning WindowFromPoint.
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED as u32,
-        (&mut cloaked as *mut u32).cast(),
-        mem::size_of::<u32>() as u32,
-    ) >= 0
-        && cloaked != 0
-    {
+    if is_cloaked(hwnd) {
         return 1;
     }
     let mut visible = rect;
@@ -1798,6 +1809,15 @@ mod tests {
                 }
             }
             assert_eq!(WindowFromPoint(press), pawn_hwnd);
+            // Both match. The larger, topmost HUD must not displace the active board.
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = "^JumpBotCi(Board|HudHost)$".into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple);
+            assert_eq!(found.selected.unwrap().handle(), board);
+            let background = Window::find(&lookup, true).unwrap();
+            assert_eq!(background.selected.unwrap().handle(), hud);
             assert_ne!(DestroyWindow(hud), 0);
             let pawn_bounds = [press.x - 8, press.y - 10, press.x + 8, press.y + 10];
             let ime = pane(
@@ -1959,6 +1979,15 @@ mod tests {
             let hwnd = make_window(caption, 0, 30, 30);
             let window = fixture_window(hwnd);
             assert_eq!(window.title, caption);
+            let second = make_window(caption, 0, 200, 30);
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = format!("^{caption}$").into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple && found.selected.is_none());
+            assert_ne!(DestroyWindow(second), 0);
+            let single = Window::find(&lookup, false).unwrap();
+            assert_eq!(single.selected.unwrap().handle(), hwnd);
             ShowWindow(hwnd, SW_HIDE);
             assert!(window.same_instance_exists());
             assert_eq!(window.still_current(), Ok(false));
