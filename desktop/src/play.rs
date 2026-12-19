@@ -1285,9 +1285,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":""}),
             );
             let button = (session, dead);
-            if pressed_button == Some(button) {
-                attempts += 1;
-                if attempts >= retry_limit {
+            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button) {
+                *repeats += 1;
+                if *repeats >= retry_limit {
                     return Err("开始/重玩按钮持续未消失".into());
                 }
             } else {
@@ -1296,7 +1296,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     .0
                 {
                     PressOutcome::Sent => {
-                        pressed_button = Some(button);
+                        pressed_button = Some((button, 0_i64));
                         attempts = 0;
                         score_window = None;
                     }
@@ -1348,7 +1348,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 game.debug("last_unrecognized_dark.png", &f);
             }
             game.report(phase, json!({"game_state":phase,"stop_reason":reason}));
-            pressed_button = None;
             attempts = 0;
             previous_confirm = None;
             ripple_wait_start = None;
@@ -1358,10 +1357,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         };
-        if pressed_button.take().is_some() {
-            attempts = 0;
-        }
         let pair = d.aim().zip(d.target.as_ref());
+        // A transient results screen or an empty board cannot rearm a button already sent.
+        if pair.is_some() {
+            pressed_button = None;
+        }
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
