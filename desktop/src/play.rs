@@ -517,15 +517,18 @@ impl Game<'_> {
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
                 match self.reread_landing(w, &mut reread, floor) {
-                    None => break,
+                    None => {
+                        outcome.settled = false;
+                        break;
+                    }
                     Some(LandingReadout::Dead) => {
                         if let Some(old) = outcome.replace_with_dead_frame(reread) {
                             self.recycle_frame(old);
                         }
                         break;
                     }
-                    Some(LandingReadout::Board(Some(n))) => outcome.score = Some(n),
-                    _ => {}
+                    Some(LandingReadout::Unclear) => outcome.settled = false,
+                    Some(LandingReadout::Board(score)) => outcome.score = score.or(outcome.score),
                 }
             }
         }
@@ -962,6 +965,7 @@ fn evaluate_confirm_gate(
 
 pub(crate) enum DwellPoll {
     Score(Option<i32>),
+    Unclear,
     Dead(Frame),
     Stop,
 }
@@ -1018,7 +1022,14 @@ pub(crate) fn run_bonus_dwell(
         }
         let started = Instant::now();
         match poll_fn(step) {
-            DwellPoll::Stop => break,
+            DwellPoll::Stop => {
+                *landed_settled = false;
+                break;
+            }
+            DwellPoll::Unclear => {
+                *landed_settled = false;
+                reading = None;
+            }
             DwellPoll::Dead(dead_frame) => {
                 *landed_result = "dead";
                 *landed_settled = false;
@@ -1712,7 +1723,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }
                     Some(LandingReadout::Board(score)) => DwellPoll::Score(score),
-                    Some(LandingReadout::Unclear) => DwellPoll::Score(None),
+                    Some(LandingReadout::Unclear) => DwellPoll::Unclear,
                     None => DwellPoll::Stop,
                 }
             },
@@ -2770,12 +2781,13 @@ mod tests {
         assert_eq!((mid, paid), (None, Some(5242)));
 
         let mut ambiguous = Some(112);
+        let mut reusable = true;
         let mut polls = 0;
         let (mid, _) = run_bonus_dwell(
             Some(10),
             32,
             &mut "landed",
-            &mut true,
+            &mut reusable,
             &mut ambiguous,
             Some(100),
             ms(2800.),
@@ -2786,6 +2798,7 @@ mod tests {
             },
         );
         assert_eq!((mid, ambiguous, polls), (Some(112), Some(112), 1));
+        assert!(!reusable);
     }
 
     #[test]
