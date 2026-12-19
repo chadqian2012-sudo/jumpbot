@@ -422,6 +422,7 @@ impl Game<'_> {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
                     self.recycle_frame(frame);
                     outcome.error = Some(reason);
+                    departed = false;
                     has_prev = false;
                     anchor = None;
                     stable = 0;
