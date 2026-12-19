@@ -179,6 +179,17 @@ fn client_rect(hwnd: HWND) -> Result<Option<[i32; 4]>> {
     ]))
 }
 
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        mem::size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+}
+
 fn point_is_target(hwnd: HWND, point: POINT) -> bool {
     unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd }
 }
@@ -200,7 +211,7 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
         return 1;
     }
     let name = title(hwnd);
-    if name.is_empty() || !search.pattern.is_match(&name) {
+    if name.is_empty() || !search.pattern.is_match(&name) || is_cloaked(hwnd) {
         return 1;
     }
     let Ok(Some(rect)) = client_rect(hwnd) else {
@@ -263,7 +274,7 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_cloaked(hwnd) }
             || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
@@ -632,15 +643,7 @@ unsafe extern "system" fn check_cover(hwnd: HWND, data: LPARAM) -> i32 {
     }
     // Cloaked windows still satisfy IsWindowVisible. A click-through overlay,
     // on the other hand, can corrupt pixels without winning WindowFromPoint.
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED as u32,
-        (&mut cloaked as *mut u32).cast(),
-        mem::size_of::<u32>() as u32,
-    ) >= 0
-        && cloaked != 0
-    {
+    if is_cloaked(hwnd) {
         return 1;
     }
     let mut visible = rect;
