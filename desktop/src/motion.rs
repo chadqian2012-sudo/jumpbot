@@ -1,89 +1,245 @@
-//! Apple-inspired physical motion primitives: damped springs, rubber-banding, and LED rollers.
-use std::f32::consts::TAU;
+//! Apple-inspired physical motion primitives: analytical damped springs,
+//! guarded smooth curves, rubber-banding, and velocity-preserving LED rollers.
+use std::f32::consts::{PI, TAU};
+
+/// Finite-guarded power function that never returns `NaN` or infinity.
+///
+/// For `base <= 0.0`, returns `1.0` if `base == 0.0 && exp == 0.0`, else `0.0`.
+pub fn safe_powf(base: f32, exp: f32) -> f32 {
+    if !base.is_finite() || !exp.is_finite() {
+        return 0.0;
+    }
+    if base <= 0.0 {
+        return if base == 0.0 && exp == 0.0 { 1.0 } else { 0.0 };
+    }
+    let out = base.powf(exp);
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
+}
+
+/// Finite-guarded Hermite smoothstep in `[0.0, 1.0]`.
+///
+/// Supports both ascending (`edge0 < edge1`) and descending (`edge0 > edge1`) edges.
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !edge0.is_finite() || !edge1.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
+    let span = edge1 - edge0;
+    if !span.is_finite() || span.abs() <= 1e-12 {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let raw = (x - edge0) / span;
+    if !raw.is_finite() {
+        return if (x >= edge0) == (span > 0.0) { 1.0 } else { 0.0 };
+    }
+    let t = raw.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0)
+}
+
+/// Finite-guarded Ken Perlin quintic smootherstep in `[0.0, 1.0]` with zero
+/// first and second derivatives at both boundaries.
+///
+/// Supports both ascending (`edge0 < edge1`) and descending (`edge0 > edge1`) edges.
+pub fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !edge0.is_finite() || !edge1.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
+    let span = edge1 - edge0;
+    if !span.is_finite() || span.abs() <= 1e-12 {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let raw = (x - edge0) / span;
+    if !raw.is_finite() {
+        return if (x >= edge0) == (span > 0.0) { 1.0 } else { 0.0 };
+    }
+    let t = raw.clamp(0.0, 1.0);
+    (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)).clamp(0.0, 1.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spring {
     pub value: f32,
     pub velocity: f32,
     pub target: f32,
-    stiffness: f32,
-    damping: f32,
+    omega: f32,
+    zeta: f32,
 }
 
 impl Spring {
     pub fn new(value: f32, response_s: f32, damping_fraction: f32) -> Self {
-        let omega = TAU / response_s.max(1e-4);
+        let value = if value.is_finite() { value } else { 0.0 };
+        let response = if response_s.is_finite() {
+            response_s.max(1e-4)
+        } else {
+            0.35
+        };
+        let zeta = if damping_fraction.is_finite() {
+            damping_fraction.max(0.0)
+        } else {
+            1.0
+        };
         Self {
             value,
             velocity: 0.0,
             target: value,
-            stiffness: omega * omega,
-            damping: 2.0 * damping_fraction * omega,
+            omega: TAU / response,
+            zeta,
         }
     }
 
     pub fn snappy(value: f32) -> Self {
-        Self::new(value, 0.30, 0.86)
+        Self::new(value, 0.28, 0.88)
     }
 
     pub fn bouncy(value: f32) -> Self {
-        Self::new(value, 0.40, 0.80)
+        Self::new(value, 0.38, 0.76)
     }
 
     pub fn smooth(value: f32) -> Self {
-        Self::new(value, 0.40, 0.92)
+        Self::new(value, 0.38, 0.94)
     }
 
     pub fn roll(value: f32) -> Self {
-        Self::new(value, 0.26, 0.98)
+        Self::new(value, 0.25, 0.99)
     }
 
     pub fn hover(value: f32) -> Self {
-        Self::new(value, 0.20, 0.92)
+        Self::new(value, 0.18, 0.94)
     }
 
     pub fn press(value: f32) -> Self {
-        Self::new(value, 0.20, 0.84)
+        Self::new(value, 0.16, 0.82)
     }
 
     pub fn elastic(value: f32) -> Self {
-        Self::new(value, 0.28, 0.72)
+        Self::new(value, 0.28, 0.70)
     }
 
     pub fn pulse(value: f32) -> Self {
         Self::new(value, 0.34, 0.94)
     }
 
+    pub fn reveal(value: f32) -> Self {
+        Self::new(value, 0.36, 0.96)
+    }
+
+    pub fn pop(value: f32) -> Self {
+        Self::new(value, 0.30, 0.72)
+    }
+
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        }
     }
 
     pub fn snap(&mut self, value: f32) {
-        self.value = value;
-        self.target = value;
+        let v = if value.is_finite() { value } else { 0.0 };
+        self.value = v;
+        self.target = v;
         self.velocity = 0.0;
     }
 
+    pub fn impulse(&mut self, delta_v: f32) {
+        if delta_v.is_finite() {
+            let next = self.velocity + delta_v;
+            if next.is_finite() {
+                self.velocity = next;
+            }
+        }
+    }
+
     pub fn settled(&self) -> bool {
+        if !self.value.is_finite() || !self.velocity.is_finite() || !self.target.is_finite() {
+            return false;
+        }
         let scale = self.target.abs().clamp(1.0, 4.0);
         self.velocity.abs() < 2e-3 * scale && (self.value - self.target).abs() < 1e-3 * scale
     }
 
+    /// Exact closed-form analytical damped harmonic oscillator integration step.
+    ///
+    /// Unconditionally stable across arbitrary refresh rates (60Hz–240Hz+) and
+    /// frame-drop spikes, clamping `dt` to `(0.0, 1.0 / 30.0]`.
     pub fn step(&mut self, dt: f32) {
+        if !self.value.is_finite()
+            || !self.velocity.is_finite()
+            || !self.target.is_finite()
+            || !self.omega.is_finite()
+            || !self.zeta.is_finite()
+        {
+            let target = if self.target.is_finite() {
+                self.target
+            } else {
+                0.0
+            };
+            self.snap(target);
+            return;
+        }
         if self.settled() {
             self.value = self.target;
             self.velocity = 0.0;
             return;
         }
-        const SUBSTEP: f32 = 1.0 / 480.0;
-        let mut remaining = dt.clamp(0.0, 1.0 / 30.0);
-        while remaining > 0.0 {
-            let h = remaining.min(SUBSTEP);
-            let accel = self.stiffness * (self.target - self.value) - self.damping * self.velocity;
-            self.velocity += accel * h;
-            self.value += self.velocity * h;
-            remaining -= h;
+        if !dt.is_finite() {
+            if dt.is_sign_positive() && dt.is_infinite() {
+                // Treat +inf elapsed time as a single clamped maximum frame step.
+            } else {
+                self.snap(self.target);
+                return;
+            }
         }
+        if dt <= 0.0 {
+            return;
+        }
+
+        let h = dt.clamp(0.0, 1.0 / 30.0) as f64;
+        let omega = (self.omega as f64).max(1e-4);
+        let zeta = (self.zeta as f64).max(0.0);
+        let target = self.target as f64;
+        let y0 = self.value as f64 - target;
+        let v0 = self.velocity as f64;
+
+        let (y, v) = if zeta < 1.0 - 1e-5 {
+            let root = (1.0 - zeta * zeta).sqrt();
+            let omega_d = omega * root;
+            let decay = (-zeta * omega * h).exp();
+            let (s, c) = (omega_d * h).sin_cos();
+            let y = decay * (y0 * c + (v0 + zeta * omega * y0) / omega_d * s);
+            let v = decay * (v0 * c - (omega * omega * y0 + zeta * omega * v0) / omega_d * s);
+            (y, v)
+        } else if zeta <= 1.0 + 1e-5 {
+            let decay = (-omega * h).exp();
+            let b = v0 + omega * y0;
+            let y = decay * (y0 + b * h);
+            let v = decay * (v0 - omega * b * h);
+            (y, v)
+        } else {
+            let root = (zeta * zeta - 1.0).sqrt();
+            let sum = zeta + root;
+            let r1 = -omega / sum;
+            let r2 = -omega * sum;
+            let two_gamma = 2.0 * omega * root;
+            let c1 = (v0 - r2 * y0) / two_gamma;
+            let c2 = y0 - c1;
+            let e1 = (r1 * h).exp();
+            let e2 = (r2 * h).exp();
+            let y = c1 * e1 + c2 * e2;
+            let v = c1 * r1 * e1 + c2 * r2 * e2;
+            (y, v)
+        };
+
+        let next_value = (target + y) as f32;
+        let next_velocity = v as f32;
+        if !next_value.is_finite() || !next_velocity.is_finite() {
+            self.snap(self.target);
+            return;
+        }
+        self.value = next_value;
+        self.velocity = next_velocity;
         if self.settled() {
             self.value = self.target;
             self.velocity = 0.0;
@@ -91,63 +247,219 @@ impl Spring {
     }
 }
 
+/// Coupled 2D analytical spring for inertia-following studio lighting and spatial motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring2D {
+    pub x: Spring,
+    pub y: Spring,
+}
+
+impl Spring2D {
+    pub fn new(x: f32, y: f32, response_s: f32, damping_fraction: f32) -> Self {
+        Self {
+            x: Spring::new(x, response_s, damping_fraction),
+            y: Spring::new(y, response_s, damping_fraction),
+        }
+    }
+
+    pub fn set_target(&mut self, tx: f32, ty: f32) {
+        self.x.set_target(tx);
+        self.y.set_target(ty);
+    }
+
+    pub fn snap(&mut self, x: f32, y: f32) {
+        self.x.snap(x);
+        self.y.snap(y);
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.x.step(dt);
+        self.y.step(dt);
+    }
+
+    pub fn settled(&self) -> bool {
+        self.x.settled() && self.y.settled()
+    }
+
+    pub fn value(&self) -> (f32, f32) {
+        (self.x.value, self.y.value)
+    }
+}
+
 /// Closed-form unit step response (`0 -> 1`) for an oscillator parameterized by `(response, zeta)`.
 pub fn spring_curve(t_s: f32, response: f32, zeta: f32) -> f32 {
-    if t_s <= 0.0 {
+    if !t_s.is_finite() || !response.is_finite() || !zeta.is_finite() || t_s <= 0.0 {
         return 0.0;
     }
-    let omega = TAU / response.max(1e-4);
-    let zeta = zeta.max(0.0);
-    if zeta < 1.0 - 1e-5 {
+    let t = t_s as f64;
+    let omega = (TAU as f64) / (response.max(1e-4) as f64);
+    let zeta = (zeta.max(0.0)) as f64;
+    let out = if zeta < 1.0 - 1e-5 {
         let root = (1.0 - zeta * zeta).sqrt();
         let omega_d = omega * root;
-        let decay = (-zeta * omega * t_s).exp();
-        1.0 - decay * ((omega_d * t_s).cos() + (zeta / root) * (omega_d * t_s).sin())
-    } else if (zeta - 1.0).abs() <= 1e-5 {
-        let decay = (-omega * t_s).exp();
-        1.0 - decay * (1.0 + omega * t_s)
+        let decay = (-zeta * omega * t).exp();
+        let (s, c) = (omega_d * t).sin_cos();
+        1.0 - decay * (c + (zeta / root) * s)
+    } else if zeta <= 1.0 + 1e-5 {
+        let decay = (-omega * t).exp();
+        1.0 - decay * (1.0 + omega * t)
     } else {
         let root = (zeta * zeta - 1.0).sqrt();
-        let r1 = -omega * (zeta - root);
-        let r2 = -omega * (zeta + root);
-        1.0 - (r2 * (r1 * t_s).exp() - r1 * (r2 * t_s).exp()) / (r2 - r1)
+        let sum = zeta + root;
+        let r1 = -omega / sum;
+        let r2 = -omega * sum;
+        let e1 = (r1 * t).exp();
+        let e2 = (r2 * t).exp();
+        1.0 - (sum * e1 - e2 / sum) / (2.0 * root)
+    };
+    if out.is_finite() {
+        out as f32
+    } else {
+        1.0
     }
 }
 
 /// Bounded monotonic rubber-band displacement matching iOS/macOS overscroll physics.
 pub fn rubber_band(excess: f32, dim: f32) -> f32 {
-    if excess == 0.0 || dim <= 0.0 {
+    if !excess.is_finite() || !dim.is_finite() || excess == 0.0 || dim <= 0.0 {
         return 0.0;
     }
     (1.0 - 1.0 / (excess.abs() * 0.55 / dim + 1.0)) * dim * excess.signum()
 }
 
+/// Micro pre-launch anticipation coil in `[0.0, 1.0]` over `f in (0.0, 0.12)`.
+///
+/// Peaking smoothly at `f = 0.048` (`1.0`) with zero slope at launch and zero first/second
+/// derivatives at release (`f = 0.12`). Exact `0.0` for `f <= 0.0`, `f >= 0.12`, or non-finite.
+pub fn anticipation_dip(f: f32) -> f32 {
+    if !f.is_finite() || f <= 0.0 || f >= 0.12 {
+        return 0.0;
+    }
+    let u = (f / 0.12).clamp(0.0, 1.0);
+    let rem = 1.0 - u;
+    // Normalized beta pulse u^2 * (1 - u)^3, maximum 0.4^2 * 0.6^3 = 0.03456 at u = 0.4.
+    ((u * u * rem * rem * rem) / 0.03456).clamp(0.0, 1.0)
+}
+
+/// Expressive flight pitch angle (radians) over normalized flight progress `f in (0.0, 1.0)`.
+///
+/// Forward pitch climbs smoothly to `+0.26` rad around `f = 0.22`, levels through exact `0.0`
+/// near apex (`f = 0.52`), and settles into a subtle `-0.12` rad pre-touchdown brace around
+/// `f = 0.74`. Exact `0.0` for `f <= 0.0`, `f >= 1.0`, or non-finite.
+pub fn flight_tilt(f: f32) -> f32 {
+    if !f.is_finite() || f <= 0.0 || f >= 1.0 {
+        return 0.0;
+    }
+    let raw = 1.62 * (PI * f).sin() * (0.52 - f) * (1.0 - 0.72 * f);
+    if raw.is_finite() {
+        raw.clamp(-0.35, 0.35)
+    } else {
+        0.0
+    }
+}
+
+/// Circular theme reveal wavefront curve returning `(radius_frac, rim_glow)` in `[0.0, 1.0]`.
+///
+/// Uses a critically damped ease-out expansion normalized to reach exact `1.0` at `duration_s`,
+/// paired with a smooth bell-shaped luminous rim peaking at mid-sweep and returning to `0.0`.
+pub fn reveal_wave(elapsed_s: f32, duration_s: f32) -> (f32, f32) {
+    if !elapsed_s.is_finite() || !duration_s.is_finite() || duration_s <= 0.0 || elapsed_s <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if elapsed_s >= duration_s {
+        return (1.0, 0.0);
+    }
+    let t = (elapsed_s / duration_s).clamp(0.0, 1.0);
+    let end_norm = spring_curve(1.0, 1.0, 1.0).max(1e-6);
+    let radius_frac = (spring_curve(t, 1.0, 1.0) / end_norm).clamp(0.0, 1.0);
+    let s = (PI * t).sin();
+    let rim_glow = (s * s).clamp(0.0, 1.0);
+    (radius_frac, rim_glow)
+}
+
 /// Damped touchdown squash-and-rebound curve (`0 -> +1.0` peak around 47ms, slight `-0.22`
 /// elastic rebound around 177ms, smoothly returning to exact `0.0` at 360ms).
 pub fn landing_squash(post_s: f32) -> f32 {
-    if post_s <= 0.0 || post_s >= 0.36 {
+    if !post_s.is_finite() || post_s <= 0.0 || post_s >= 0.36 {
         return 0.0;
     }
-    let w = std::f32::consts::PI / 0.13;
+    let w = PI / 0.13;
     let d = 11.5_f32;
     let raw = (-d * post_s).exp() * (w * post_s).sin() / 0.528;
-    let tail = ((post_s - 0.24) / 0.12).clamp(0.0, 1.0);
-    let fade = 1.0 - tail * tail * (3.0 - 2.0 * tail);
+    let fade = 1.0 - smoothstep(0.24, 0.36, post_s);
     (raw * fade).clamp(-0.30, 1.05)
 }
 
 /// Tactile landing-tile spring depression (`0 -> +1.0` downward dip peaking around 50ms,
 /// gentle `-0.14` elastic spring-back, settling cleanly to `0.0` at 380ms).
 pub fn tile_dip_curve(post_s: f32) -> f32 {
-    if post_s <= 0.0 || post_s >= 0.38 {
+    if !post_s.is_finite() || post_s <= 0.0 || post_s >= 0.38 {
         return 0.0;
     }
-    let w = std::f32::consts::PI / 0.155;
+    let w = PI / 0.155;
     let d = 12.5_f32;
     let raw = (-d * post_s).exp() * (w * post_s).sin() / 0.455;
-    let tail = ((post_s - 0.26) / 0.12).clamp(0.0, 1.0);
-    let fade = 1.0 - tail * tail * (3.0 - 2.0 * tail);
+    let fade = 1.0 - smoothstep(0.26, 0.38, post_s);
     (raw * fade).clamp(-0.18, 1.05)
+}
+
+/// Finite-guarded cubic ease-out in `[0.0, 1.0]` (`0.0` for non-finite inputs).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(3)
+}
+
+/// Finite-guarded symmetric cubic ease-in-out in `[0.0, 1.0]` (`0.0` for non-finite inputs).
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - 4.0 * (1.0 - u).powi(3)
+    }
+}
+
+/// Smooth charging compression coil factor (`0.0` for non-finite/non-positive hold,
+/// saturating cleanly toward `1.0` via `1.0 - exp(-hold_s * 1.9)`).
+pub fn charge_coil(hold_s: f32) -> f32 {
+    if !hold_s.is_finite() || hold_s <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - (-hold_s * 1.9).exp()).clamp(0.0, 1.0)
+}
+
+/// Smooth periodic breathing wave in `[0.0, 1.0]` (`1.0` when `period_s <= 0.0` or non-finite).
+pub fn breath_wave(elapsed_s: f32, period_s: f32) -> f32 {
+    if !elapsed_s.is_finite() || !period_s.is_finite() || period_s <= 0.0 {
+        return 1.0;
+    }
+    let phase = TAU * (elapsed_s / period_s);
+    if !phase.is_finite() {
+        return 1.0;
+    }
+    (0.5 - 0.5 * phase.cos()).clamp(0.0, 1.0)
+}
+
+/// Expanding touchdown shockwave curve returning `(radius_ease, alpha)` in `[0.0, 1.0]`.
+pub fn impact_ring_curve(post_s: f32, duration_s: f32) -> (f32, f32) {
+    if !post_s.is_finite()
+        || !duration_s.is_finite()
+        || duration_s <= 0.0
+        || post_s <= 0.0
+        || post_s >= duration_s
+    {
+        return (0.0, 0.0);
+    }
+    let t = (post_s / duration_s).clamp(0.0, 1.0);
+    let radius_ease = ease_out_cubic(t);
+    let alpha = ((1.0 - t) * (1.0 - t)).clamp(0.0, 1.0);
+    (radius_ease, alpha)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +538,11 @@ impl Roller {
                     let new_d = d as i32;
                     if let Some(Slot::Digit(prev_spring)) = old_slot {
                         let mut spring = *prev_spring;
+                        if spring.value.abs() > 1000.0 && spring.target.abs() > 1000.0 {
+                            let shift = (spring.value / 10.0).trunc() * 10.0;
+                            spring.value -= shift;
+                            spring.target -= shift;
+                        }
                         let old_d = (spring.target.round() as i32).rem_euclid(10);
                         if new_d != old_d {
                             let back_step = (old_d - new_d).rem_euclid(10);
@@ -283,6 +600,24 @@ impl Roller {
             .iter()
             .any(|slot| matches!(slot, Slot::Digit(s) if !s.settled()))
     }
+
+    /// Normalized `[0.0, 1.0]` rolling speed energy across active digit slots for subtle
+    /// specular/amber sheen during odometer spins. Exact `0.0` at rest.
+    pub fn velocity_energy(&self) -> f32 {
+        let mut max_v = 0.0_f32;
+        for slot in &self.slots {
+            if let Slot::Digit(s) = slot {
+                if !s.settled() && s.velocity.is_finite() {
+                    max_v = max_v.max(s.velocity.abs());
+                }
+            }
+        }
+        if max_v <= 0.0 {
+            0.0
+        } else {
+            (1.0 - (-max_v / 7.5).exp()).clamp(0.0, 1.0)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,12 +633,10 @@ mod tests {
             underdamped.step(1.0 / 60.0);
             max_val = max_val.max(underdamped.value);
         }
-        assert!(
-            max_val > 1.0,
-            "underdamped spring should overshoot: {max_val}"
-        );
+        assert!(max_val > 1.0, "underdamped spring should overshoot: {max_val}");
         assert!(underdamped.settled());
         assert_eq!(underdamped.value, 1.0);
+        assert_eq!(underdamped.velocity, 0.0);
 
         let mut critical = Spring::new(0.0, 0.35, 1.0);
         critical.set_target(1.0);
@@ -313,10 +646,28 @@ mod tests {
             crit_max = crit_max.max(critical.value);
         }
         assert!(
-            crit_max <= 1.0005,
+            crit_max <= 1.0001,
             "critically damped should not overshoot: {crit_max}"
         );
         assert!(critical.settled());
+        assert_eq!(critical.value, 1.0);
+
+        let mut overdamped = Spring::new(0.0, 0.35, 1.6);
+        overdamped.set_target(1.0);
+        let mut over_max = 0.0_f32;
+        let mut prev = 0.0_f32;
+        for _ in 0..240 {
+            overdamped.step(1.0 / 60.0);
+            assert!(
+                overdamped.value + 1e-6 >= prev,
+                "overdamped spring must be monotonic"
+            );
+            prev = overdamped.value;
+            over_max = over_max.max(overdamped.value);
+        }
+        assert!(over_max <= 1.0001, "overdamped should not overshoot: {over_max}");
+        assert!(overdamped.settled());
+        assert_eq!(overdamped.value, 1.0);
 
         let mut interrupted = Spring::snappy(0.0);
         interrupted.set_target(10.0);
@@ -330,6 +681,227 @@ mod tests {
     }
 
     #[test]
+    fn analytical_spring_is_dt_invariant_and_matches_closed_form_curve() {
+        for zeta in [0.65_f32, 0.999995, 1.0, 1.000005, 1.5] {
+            let mut s60 = Spring::new(0.0, 0.36, zeta);
+            let mut s120 = Spring::new(0.0, 0.36, zeta);
+            let mut s240 = Spring::new(0.0, 0.36, zeta);
+            s60.set_target(1.0);
+            s120.set_target(1.0);
+            s240.set_target(1.0);
+
+            for frame in 1..=20 {
+                s60.step(1.0 / 60.0);
+                for _ in 0..2 {
+                    s120.step(1.0 / 120.0);
+                }
+                for _ in 0..4 {
+                    s240.step(1.0 / 240.0);
+                }
+                let t = frame as f32 / 60.0;
+                let exact = spring_curve(t, 0.36, zeta);
+                assert!(
+                    (s60.value - s120.value).abs() < 1e-4,
+                    "zeta={zeta} frame={frame}: s60={} s120={}",
+                    s60.value,
+                    s120.value
+                );
+                assert!(
+                    (s60.value - s240.value).abs() < 1e-4,
+                    "zeta={zeta} frame={frame}: s60={} s240={}",
+                    s60.value,
+                    s240.value
+                );
+                assert!(
+                    (s60.value - exact).abs() < 1e-4,
+                    "zeta={zeta} frame={frame}: s60={} exact={exact}",
+                    s60.value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spring_impulse_presets_and_extreme_dt_are_finite_and_settle() {
+        let presets = [
+            Spring::snappy(0.0),
+            Spring::bouncy(0.0),
+            Spring::smooth(0.0),
+            Spring::roll(0.0),
+            Spring::hover(0.0),
+            Spring::press(0.0),
+            Spring::elastic(0.0),
+            Spring::pulse(0.0),
+            Spring::reveal(0.0),
+            Spring::pop(0.0),
+        ];
+        for mut sp in presets {
+            sp.set_target(1.0);
+            for _ in 0..180 {
+                sp.step(1.0 / 60.0);
+                assert!(sp.value.is_finite() && sp.velocity.is_finite());
+            }
+            assert!(sp.settled(), "preset failed to settle: {sp:?}");
+            assert_eq!(sp.value, 1.0);
+            assert_eq!(sp.velocity, 0.0);
+        }
+
+        // Pop impulse kicks a settled spring into motion and settles cleanly back to rest.
+        let mut badge = Spring::pop(1.0);
+        assert!(badge.settled());
+        badge.impulse(3.8);
+        assert!(!badge.settled());
+        let mut peak = 1.0_f32;
+        for _ in 0..120 {
+            badge.step(1.0 / 60.0);
+            peak = peak.max(badge.value);
+        }
+        assert!(peak > 1.05, "impulse should cause upward pop: {peak}");
+        assert!(badge.settled());
+        assert_eq!(badge.value, 1.0);
+        assert_eq!(badge.velocity, 0.0);
+
+        // Non-finite inputs and extreme dt / stiffness stay finite and never explode.
+        let mut stiff = Spring::new(0.0, 1e-4, 0.5);
+        stiff.set_target(1.0);
+        for dt in [0.0, -0.5, 1.0 / 1000.0, 1.0 / 30.0, 5.0, f32::INFINITY] {
+            stiff.step(dt);
+            assert!(stiff.value.is_finite() && stiff.velocity.is_finite());
+        }
+        let mut nan_dt = Spring::snappy(0.0);
+        nan_dt.set_target(1.0);
+        nan_dt.step(f32::NAN);
+        assert!(nan_dt.settled() && nan_dt.value == 1.0 && nan_dt.velocity == 0.0);
+
+        let mut bad_state = Spring::snappy(0.0);
+        bad_state.value = f32::NAN;
+        assert!(!bad_state.settled());
+        bad_state.step(1.0 / 60.0);
+        assert!(bad_state.settled() && bad_state.value == 0.0 && bad_state.velocity == 0.0);
+
+        let mut guarded = Spring::new(f32::NAN, f32::NAN, f32::NEG_INFINITY);
+        guarded.set_target(f32::INFINITY);
+        guarded.impulse(f32::NAN);
+        assert!(guarded.settled() && guarded.value == 0.0 && guarded.velocity == 0.0);
+    }
+
+    #[test]
+    fn spring2d_tracks_interrupts_and_settles() {
+        let mut spot = Spring2D::new(0.23, 0.72, 0.34, 0.90);
+        assert!(spot.settled());
+        assert_eq!(spot.value(), (0.23, 0.72));
+
+        spot.set_target(0.75, 0.40);
+        assert!(!spot.settled());
+        for _ in 0..8 {
+            spot.step(1.0 / 120.0);
+        }
+        let vx = spot.x.velocity;
+        let vy = spot.y.velocity;
+        assert!(vx > 0.0 && vy < 0.0);
+
+        // Interrupt mid-flight: velocity must be preserved on both axes.
+        spot.set_target(0.23, 0.72);
+        assert_eq!(spot.x.velocity, vx);
+        assert_eq!(spot.y.velocity, vy);
+
+        for _ in 0..180 {
+            spot.step(1.0 / 60.0);
+        }
+        assert!(spot.settled());
+        assert_eq!(spot.value(), (0.23, 0.72));
+
+        spot.snap(0.5, 0.5);
+        assert!(spot.settled());
+        assert_eq!(spot.value(), (0.5, 0.5));
+    }
+
+    #[test]
+    fn safe_powf_and_smooth_steps_handle_all_boundaries() {
+        assert_eq!(safe_powf(0.0, 0.0), 1.0);
+        assert_eq!(safe_powf(-0.0, 0.0), 1.0);
+        assert_eq!(safe_powf(0.0, 2.0), 0.0);
+        assert_eq!(safe_powf(0.0, -1.0), 0.0);
+        assert_eq!(safe_powf(-0.5, 1.16), 0.0);
+        assert_eq!(safe_powf(-2.0, 0.5), 0.0);
+        assert_eq!(safe_powf(f32::NAN, 2.0), 0.0);
+        assert_eq!(safe_powf(2.0, f32::NAN), 0.0);
+        assert_eq!(safe_powf(2.0, f32::INFINITY), 0.0);
+        assert_eq!(safe_powf(1e30, 10.0), 0.0);
+        assert!((safe_powf(0.25, 0.5) - 0.5).abs() < 1e-6);
+
+        assert_eq!(smoothstep(0.0, 1.0, -0.5), 0.0);
+        assert_eq!(smoothstep(0.0, 1.0, 0.0), 0.0);
+        assert!((smoothstep(0.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(smoothstep(0.0, 1.0, 1.0), 1.0);
+        assert_eq!(smoothstep(0.0, 1.0, 1.5), 1.0);
+        assert_eq!(smoothstep(1.0, 0.0, 1.0), 0.0);
+        assert_eq!(smoothstep(1.0, 0.0, 0.0), 1.0);
+        assert!((smoothstep(1.0, 0.0, 0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(smoothstep(0.5, 0.5, 0.4), 0.0);
+        assert_eq!(smoothstep(0.5, 0.5, 0.5), 1.0);
+        assert_eq!(smoothstep(f32::NAN, 1.0, 0.5), 0.0);
+        assert_eq!(smoothstep(0.0, f32::INFINITY, 0.5), 0.0);
+
+        assert_eq!(smootherstep(0.0, 1.0, -0.2), 0.0);
+        assert_eq!(smootherstep(0.0, 1.0, 0.0), 0.0);
+        assert!((smootherstep(0.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(smootherstep(0.0, 1.0, 1.0), 1.0);
+        assert_eq!(smootherstep(0.0, 1.0, 1.2), 1.0);
+        assert_eq!(smootherstep(100.0, 68.0, 100.0), 0.0);
+        assert_eq!(smootherstep(100.0, 68.0, 68.0), 1.0);
+        assert!((smootherstep(100.0, 68.0, 84.0) - 0.5).abs() < 1e-6);
+        assert_eq!(smootherstep(0.0, 1.0, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn anticipation_flight_tilt_and_reveal_wave_match_choreography() {
+        // anticipation_dip: exact 0 outside (0, 0.12), peaks at 1.0 around 0.048.
+        assert_eq!(anticipation_dip(-0.1), 0.0);
+        assert_eq!(anticipation_dip(0.0), 0.0);
+        assert_eq!(anticipation_dip(0.12), 0.0);
+        assert_eq!(anticipation_dip(0.5), 0.0);
+        assert_eq!(anticipation_dip(f32::NAN), 0.0);
+        let peak_ant = anticipation_dip(0.048);
+        assert!((peak_ant - 1.0).abs() < 1e-4, "peak_ant={peak_ant}");
+        for i in 1..12 {
+            let v = anticipation_dip(i as f32 * 0.01);
+            assert!(v > 0.0 && v <= 1.0);
+        }
+
+        // flight_tilt: exact 0 at <=0, 0.52, >=1; positive climb, negative brace.
+        assert_eq!(flight_tilt(-0.1), 0.0);
+        assert_eq!(flight_tilt(0.0), 0.0);
+        assert_eq!(flight_tilt(1.0), 0.0);
+        assert_eq!(flight_tilt(1.5), 0.0);
+        assert_eq!(flight_tilt(f32::NAN), 0.0);
+        assert!(flight_tilt(0.52).abs() < 1e-6);
+        let climb = flight_tilt(0.22);
+        let brace = flight_tilt(0.75);
+        assert!(climb > 0.20 && climb < 0.30, "climb={climb}");
+        assert!(brace < -0.08 && brace > -0.18, "brace={brace}");
+
+        // reveal_wave: monotonic critically-damped radius 0->1, bell rim_glow 0->1->0.
+        assert_eq!(reveal_wave(0.0, 0.38), (0.0, 0.0));
+        assert_eq!(reveal_wave(-0.1, 0.38), (0.0, 0.0));
+        assert_eq!(reveal_wave(0.38, 0.38), (1.0, 0.0));
+        assert_eq!(reveal_wave(0.80, 0.38), (1.0, 0.0));
+        assert_eq!(reveal_wave(0.1, 0.0), (0.0, 0.0));
+        assert_eq!(reveal_wave(f32::NAN, 0.38), (0.0, 0.0));
+        let mut prev_r = 0.0_f32;
+        for i in 1..=20 {
+            let t = 0.38 * (i as f32 / 20.0);
+            let (r, glow) = reveal_wave(t, 0.38);
+            assert!(r >= prev_r && r <= 1.0, "non-monotonic radius at i={i}: {prev_r} -> {r}");
+            assert!((0.0..=1.0).contains(&glow));
+            prev_r = r;
+        }
+        let (mid_r, mid_glow) = reveal_wave(0.19, 0.38);
+        assert!(mid_r > 0.70 && mid_r < 0.92, "mid_r={mid_r}");
+        assert!((mid_glow - 1.0).abs() < 1e-5, "mid_glow={mid_glow}");
+    }
+
+    #[test]
     fn rubber_band_is_odd_monotonic_and_bounded() {
         let dim = 48.0;
         let mut prev = 0.0;
@@ -340,13 +912,17 @@ mod tests {
             prev = y;
         }
         assert_eq!(rubber_band(0.0, dim), 0.0);
+        assert_eq!(rubber_band(f32::NAN, dim), 0.0);
+        assert_eq!(rubber_band(10.0, f32::INFINITY), 0.0);
     }
 
     #[test]
-    fn roller_rolls_odometer_from_nine_to_ten() {
+    fn roller_rolls_odometer_from_nine_to_ten_with_velocity_energy() {
         let mut roller = Roller::default();
+        assert_eq!(roller.velocity_energy(), 0.0);
         roller.set("9", false);
         assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
 
         roller.set("10", true);
         assert!(roller.active());
@@ -361,10 +937,16 @@ mod tests {
             other => panic!("unexpected slots: {other:?}"),
         }
 
+        let mut max_energy = 0.0_f32;
         for _ in 0..120 {
             roller.step(1.0 / 60.0);
+            let e = roller.velocity_energy();
+            assert!((0.0..=1.0).contains(&e));
+            max_energy = max_energy.max(e);
         }
+        assert!(max_energy > 0.5, "expected noticeable spin energy: {max_energy}");
         assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
         let displayed: String = roller
             .slots
             .iter()
@@ -379,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn roller_rate_takes_shortest_path_without_overshoot() {
+    fn roller_rate_takes_shortest_path_without_overshoot_and_preserves_velocity() {
         let mut roller = Roller::default();
         roller.set("90.9%", false);
         roller.set("91.7%", true);
@@ -397,23 +979,112 @@ mod tests {
             }
         }
         assert!(
-            min_val >= 6.99,
+            min_val >= 6.999,
             "roller should not noticeably overshoot: {min_val}"
         );
         assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
+
+        // Mid-roll interrupt preserves slot velocity cleanly.
+        roller.set("95.0%", true);
+        for _ in 0..3 {
+            roller.step(1.0 / 60.0);
+        }
+        let v_before = match &roller.slots[1] {
+            Slot::Digit(ones) => ones.velocity,
+            other => panic!("expected ones digit, got {other:?}"),
+        };
+        assert!(v_before > 0.0);
+        roller.set("93.0%", true);
+        let v_after = match &roller.slots[1] {
+            Slot::Digit(ones) => ones.velocity,
+            other => panic!("expected ones digit, got {other:?}"),
+        };
+        assert_eq!(v_after, v_before);
+        for _ in 0..120 {
+            roller.step(1.0 / 60.0);
+        }
+        assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
+    }
+
+    #[test]
+    fn roller_respects_reduced_motion_and_handles_countdown_elapsed_and_rapid_wrap() {
+        let mut roller = Roller::default();
+        roller.set("—", true);
+        assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
+
+        // Reduced motion (animate = false) snaps immediately with zero residual activity.
+        roller.set("42", false);
+        assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
+        roller.set("128", false);
+        assert!(!roller.active());
+        assert_eq!(roller.velocity_energy(), 0.0);
+
+        // Countdown and HH:MM:SS elapsed transitions settle cleanly.
+        let mut cd = Roller::default();
+        cd.set("3.0 s", false);
+        cd.set("2.9 s", true);
+        assert!(cd.active());
+        for _ in 0..120 {
+            cd.step(1.0 / 60.0);
+        }
+        assert!(!cd.active());
+        assert_eq!(cd.velocity_energy(), 0.0);
+
+        let mut clock = Roller::default();
+        clock.set("00:00:59", false);
+        clock.set("00:01:00", true);
+        assert!(clock.active());
+        for _ in 0..120 {
+            clock.step(1.0 / 60.0);
+        }
+        assert!(!clock.active());
+        assert_eq!(clock.velocity_energy(), 0.0);
+
+        // Rapid continuous increments exceeding 1000 wrap cleanly without losing precision.
+        let mut rapid = Roller::default();
+        rapid.set("0", false);
+        for n in 1..=1205 {
+            rapid.set(&n.to_string(), true);
+            rapid.step(1.0 / 240.0);
+        }
+        for _ in 0..180 {
+            rapid.step(1.0 / 60.0);
+        }
+        assert!(!rapid.active());
+        assert_eq!(rapid.velocity_energy(), 0.0);
+        let displayed: String = rapid
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                Slot::Digit(s) => {
+                    char::from_digit((s.value.round() as i32).rem_euclid(10) as u32, 10).unwrap()
+                }
+                Slot::Static(c) => *c,
+            })
+            .collect();
+        assert_eq!(displayed, "1205");
     }
 
     #[test]
     fn spring_curve_starts_at_zero_and_settles_near_one() {
         assert_eq!(spring_curve(0.0, 0.45, 0.78), 0.0);
+        assert_eq!(spring_curve(f32::NAN, 0.45, 0.78), 0.0);
+        assert_eq!(spring_curve(0.5, f32::NAN, 0.78), 0.0);
         let settled = spring_curve(5.0, 0.45, 0.78);
         assert!((settled - 1.0).abs() < 1e-4, "settled={settled}");
+        let over_settled = spring_curve(5.0, 0.45, 1.5);
+        assert!((over_settled - 1.0).abs() < 1e-4, "over_settled={over_settled}");
     }
 
     #[test]
     fn landing_squash_and_tile_dip_peak_rebound_and_settle() {
         assert_eq!(landing_squash(0.0), 0.0);
         assert_eq!(landing_squash(0.36), 0.0);
+        assert_eq!(landing_squash(f32::NAN), 0.0);
         let peak_sq = landing_squash(0.047);
         let rebound_sq = landing_squash(0.175);
         assert!(peak_sq > 0.92 && peak_sq <= 1.05, "peak_sq={peak_sq}");
@@ -421,9 +1092,96 @@ mod tests {
 
         assert_eq!(tile_dip_curve(0.0), 0.0);
         assert_eq!(tile_dip_curve(0.38), 0.0);
+        assert_eq!(tile_dip_curve(f32::NAN), 0.0);
         let peak_dip = tile_dip_curve(0.050);
         let rebound_dip = tile_dip_curve(0.205);
         assert!(peak_dip > 0.92 && peak_dip <= 1.05, "peak_dip={peak_dip}");
         assert!(rebound_dip < -0.05, "rebound_dip={rebound_dip}");
+    }
+
+    #[test]
+    fn cubic_easings_are_bounded_monotonic_and_finite_guarded() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert_eq!(ease_out_cubic(f32::NAN), 0.0);
+        assert_eq!(ease_out_cubic(f32::INFINITY), 0.0);
+        assert_eq!(ease_out_cubic(f32::NEG_INFINITY), 0.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert_eq!(ease_in_out_cubic(0.5), 0.5);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert_eq!(ease_in_out_cubic(-0.5), 0.0);
+        assert_eq!(ease_in_out_cubic(1.5), 1.0);
+        assert_eq!(ease_in_out_cubic(f32::NAN), 0.0);
+        assert_eq!(ease_in_out_cubic(f32::INFINITY), 0.0);
+        assert_eq!(ease_in_out_cubic(f32::NEG_INFINITY), 0.0);
+
+        let mut prev_out = 0.0;
+        let mut prev_in_out = 0.0;
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            let o = ease_out_cubic(t);
+            let io = ease_in_out_cubic(t);
+            assert!(o >= prev_out && o <= 1.0);
+            assert!(io >= prev_in_out && io <= 1.0);
+            prev_out = o;
+            prev_in_out = io;
+        }
+    }
+
+    #[test]
+    fn charge_coil_saturates_monotonically_and_guards_invalid_inputs() {
+        assert_eq!(charge_coil(0.0), 0.0);
+        assert_eq!(charge_coil(-0.25), 0.0);
+        assert_eq!(charge_coil(f32::NAN), 0.0);
+        assert_eq!(charge_coil(f32::INFINITY), 0.0);
+        assert_eq!(charge_coil(f32::NEG_INFINITY), 0.0);
+
+        let mut prev = 0.0;
+        for hold in [0.1, 0.25, 0.5, 1.0, 2.0, 5.0] {
+            let v = charge_coil(hold);
+            assert!(v > prev && v <= 1.0, "charge_coil({hold}) = {v}");
+            prev = v;
+        }
+        assert!((charge_coil(0.5) - (1.0 - (-0.95_f32).exp())).abs() < 1e-6);
+    }
+
+    #[test]
+    fn breath_wave_oscillates_in_unit_interval_and_guards_bad_inputs() {
+        assert_eq!(breath_wave(0.0, 2.0), 0.0);
+        assert!((breath_wave(1.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(breath_wave(2.0, 2.0).abs() < 1e-6);
+        assert!((breath_wave(0.5, 2.0) - 0.5).abs() < 1e-6);
+
+        assert_eq!(breath_wave(0.5, 0.0), 1.0);
+        assert_eq!(breath_wave(0.5, -1.5), 1.0);
+        assert_eq!(breath_wave(f32::NAN, 2.0), 1.0);
+        assert_eq!(breath_wave(1.0, f32::NAN), 1.0);
+        assert_eq!(breath_wave(f32::INFINITY, 2.0), 1.0);
+        assert_eq!(breath_wave(1.0, f32::INFINITY), 1.0);
+        assert_eq!(breath_wave(f32::MAX, 1e-30), 1.0);
+    }
+
+    #[test]
+    fn impact_ring_curve_expands_fades_and_guards_boundaries() {
+        assert_eq!(impact_ring_curve(0.0, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(-0.1, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.5, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.8, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.2, 0.0), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.2, -0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(f32::NAN, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.2, f32::NAN), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(f32::INFINITY, 0.5), (0.0, 0.0));
+        assert_eq!(impact_ring_curve(0.2, f32::INFINITY), (0.0, 0.0));
+
+        let (r1, a1) = impact_ring_curve(0.1, 0.5);
+        let (r2, a2) = impact_ring_curve(0.25, 0.5);
+        let (r3, a3) = impact_ring_curve(0.45, 0.5);
+        assert!(r1 > 0.0 && r1 < r2 && r2 < r3 && r3 <= 1.0);
+        assert!(a1 <= 1.0 && a1 > a2 && a2 > a3 && a3 > 0.0);
     }
 }
