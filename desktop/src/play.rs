@@ -1294,7 +1294,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             let dead = state.is_result();
             game.report(
                 "acquiring",
-                json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":""}),
+                json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
             );
             let button = (session, dead);
             if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button)
@@ -1314,7 +1314,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     PressOutcome::Sent => {
                         pressed_button = Some((button, 0_i64));
                         attempts = 0;
-                        score_window = None;
+                        records.resync(None);
                     }
                     PressOutcome::WindowChanged | PressOutcome::Suppressed => {
                         attempts += 1;
@@ -1381,16 +1381,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             baseline = true;
             game.vision.reset_prior();
         } else if baseline {
-            // After Start/Restart a stale board can flash. Let the confirmed takeoff set the score.
-            let score = if pressed_button.is_some() {
-                None
-            } else {
-                dark_score.or_else(|| game.screen.score(&f, cfg))
-            };
-            if score_window.replace(session) == Some(session) {
-                records.resync_same_game(score);
-            } else {
-                records.resync(score);
+            let same_game = score_window.replace(session) == Some(session);
+            // A board from the previous game can flash until the first confirmed takeoff.
+            if pressed_button.is_none() {
+                let score = dark_score.or_else(|| game.screen.score(&f, cfg));
+                if same_game {
+                    records.resync_same_game(score);
+                } else {
+                    records.resync(score);
+                }
             }
             baseline = false
         }
@@ -1401,7 +1400,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             "playing"
         };
-        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":game_state,"stop_reason":"","score":records.prev}));
+        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":game_state,"stop_reason":"","score":records.prev,"streak":records.streak}));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
@@ -1621,12 +1620,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);
         }
+        let score_floor = records.score_floor();
+        let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
         let jitter_ms = actual_hold_ms - hold;
         game.vision.reset_prior();
         ripple_wait_start = None;
         game.report(
             "landing",
             json!({
+                "score": pre_score,
+                "streak": records.streak,
                 "last_hold_ms": hold,
                 "last_actual_hold_ms": actual_hold_ms,
                 "last_jitter_ms": jitter_ms,
@@ -1634,8 +1637,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }),
         );
         let land_start = Instant::now();
-        let score_floor = records.score_floor();
-        let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
         let floor = pre_score.or(score_floor);
         let mut observation = game.settle(&w, g, pre_score, floor, &f, None);
         let mut hidden = None;
