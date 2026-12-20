@@ -249,7 +249,6 @@ pub struct Console {
     pub logs: VecDeque<String>,
     pub log_sequence: u64,
     pub log_epoch: u64,
-    pub combo_streak: u32,
     pub landed: Option<Jump>,
 }
 impl Console {
@@ -265,7 +264,6 @@ impl Console {
             logs: VecDeque::new(),
             log_sequence: 0,
             log_epoch: 0,
-            combo_streak: 0,
             landed: None,
         }
     }
@@ -357,7 +355,6 @@ impl Console {
                 let score = next_score.map_or_else(|| "待判定".to_owned(), |v| v.to_string());
                 let result = match s["last_result"].as_str() {
                     Some("landed") => {
-                        self.combo_streak = s["streak"].as_u64().unwrap_or_default() as u32;
                         if let Some(j) = self.landed.as_mut() {
                             if let (Some(prev), Some(next)) = (prev_score, next_score) {
                                 j.score_delta = (next - prev).clamp(0, i32::MAX as i64) as i32;
@@ -366,17 +363,14 @@ impl Console {
                             if s["hits"].as_u64().unwrap_or_default()
                                 > self.status["hits"].as_u64().unwrap_or_default()
                             {
-                                j.combo = self.combo_streak;
+                                j.combo = s["streak"].as_u64().unwrap_or_default() as u32;
                                 j.bullseye = true;
                                 j.bullseye_at = Some(self.observed);
                             }
                         }
                         "已落地"
                     }
-                    Some("dead") => {
-                        self.combo_streak = 0;
-                        "本局结束"
-                    }
+                    Some("dead") => "本局结束",
                     _ => "落点待判定",
                 };
                 self.log(format!(
@@ -418,7 +412,6 @@ impl Console {
     pub fn exited(&mut self, test: bool, ok: bool, code: Option<i32>, stderr: Option<&str>) {
         self.mode = Mode::Idle;
         self.pending = None;
-        self.combo_streak = 0;
         if let Some(v) = self.elapsed(Instant::now()) {
             self.status["active_elapsed_s"] = v.into();
         }
@@ -532,6 +525,13 @@ impl Console {
             .filter(|v| v.is_finite() && *v > 0.0)
     }
 
+    pub fn combo_streak(&self) -> u32 {
+        match self.mode {
+            Mode::Live => self.status["streak"].as_u64().unwrap_or_default() as u32,
+            _ => 0,
+        }
+    }
+
     pub fn telemetry_summary(&self) -> Option<String> {
         if self.mode != Mode::Live {
             return None;
@@ -542,7 +542,7 @@ impl Console {
         if hold.is_none() && dist.is_none() && k.is_none() {
             return None;
         }
-        let streak = self.combo_streak;
+        let streak = self.combo_streak();
         Some(if let Some(hold) = hold {
             if streak >= 2 {
                 format!("蓄力 {hold:.0} ms · 连击 ×{streak}")
@@ -1048,7 +1048,7 @@ mod tests {
             .landed
             .is_some_and(|j| j.bullseye && j.score_delta == 4 && j.combo == 2));
         c.update(json!({"state": "playing", "jump_uid": "j-3", "last_index": 3, "last_result": "landed", "last_hold_ms": 410.0, "score": 9, "hits": 2, "streak": 0}));
-        assert_eq!(c.combo_streak, 0);
+        assert_eq!(c.combo_streak(), 0);
 
         // Verify expressive flight stretch, forward lean, and post-touchdown tile depression.
         let takeoff = first.pose(now + Duration::from_millis(80));
@@ -1107,7 +1107,7 @@ mod tests {
         c.update(json!({"state":"playing", "jump_uid":"new-2", "last_result":"landed",
             "score":8, "hits":1, "streak":0}));
         assert!(c.landed.is_some_and(|j| !j.bullseye && j.score_delta == 6));
-        assert_eq!(c.combo_streak, 0);
+        assert_eq!(c.combo_streak(), 0);
     }
 
     #[test]
@@ -1259,12 +1259,13 @@ mod tests {
         assert_eq!(c.telemetry_summary(), None);
 
         // Even with combo_streak >= 2, no positive finite telemetry yields None.
-        c.combo_streak = 3;
+        c.status["streak"] = json!(3);
         assert_eq!(c.telemetry_summary(), None);
 
         // Combo streak >= 2 takes priority alongside hold.
         c.update(json!({
             "state": "playing",
+            "streak": 3,
             "last_hold_ms": 540.4,
             "last_dist_px": 210.0,
             "k": 2.61
@@ -1275,7 +1276,7 @@ mod tests {
         );
 
         // Without streak >= 2, hold pairs with gain k, then dist, then standalone.
-        c.combo_streak = 1;
+        c.status["streak"] = json!(1);
         assert_eq!(
             c.telemetry_summary().as_deref(),
             Some("蓄力 540 ms · k 2.61")
@@ -1314,9 +1315,9 @@ mod tests {
         c.mode = Mode::Stopping;
         assert_eq!(c.telemetry_summary(), None);
         c.mode = Mode::Live;
-        c.combo_streak = 4;
+        c.status["streak"] = json!(4);
         c.exited(false, true, Some(0), None);
-        assert_eq!(c.combo_streak, 0);
+        assert_eq!(c.combo_streak(), 0);
         assert_eq!(c.telemetry_summary(), None);
     }
 

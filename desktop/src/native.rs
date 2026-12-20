@@ -1563,7 +1563,7 @@ fn sync_scene_stage_fields(s: &Console, motion: bool) -> StageFields {
     let tone = PhaseTone::for_phase(&s.phase, notice);
     StageFields {
         conn_state,
-        combo_streak: if s.mode == Mode::Live { s.combo_streak } else { 0 },
+        combo_streak: s.combo_streak(),
         footer_telemetry: s.telemetry_summary().unwrap_or_default(),
         conn_pulse_active: motion
             && s.mode == Mode::Live
@@ -3974,8 +3974,8 @@ mod tests {
         use serde_json::json;
 
         let mut c = Console::new(None);
-        c.combo_streak = 4;
         c.status = json!({
+            "streak": 4,
             "state": "playing",
             "last_hold_ms": 540.0,
             "k": 2.61,
@@ -4002,8 +4002,8 @@ mod tests {
         assert_eq!(waiting_rm.conn_state, ConnState::Waiting);
         assert!(!waiting_rm.conn_pulse_active);
 
-        c.combo_streak = 3;
         c.update(json!({
+            "streak": 3,
             "state": "playing",
             "last_hold_ms": 540.0,
             "k": 2.61,
@@ -4039,6 +4039,27 @@ mod tests {
         assert_eq!(stopped_alert.footer_telemetry, "");
         assert!(!stopped_alert.conn_pulse_active);
         assert!(stopped_alert.stage_alert);
+    }
+
+    #[test]
+    fn stale_combo_clears_on_unknown_landing_or_window_restart() {
+        use serde_json::json;
+        for (transition, phase) in [
+            (json!({"state":"playing","jump_uid":"3","last_result":"unknown","hits":2,"streak":0}), "paused"),
+            (json!({"state":"starting","run_uid":"next","jumps":0,"streak":0}), "waiting_window"),
+        ] {
+            let mut c = Console::new(None);
+            c.started(false);
+            c.update(json!({"state":"playing","jump_uid":"2","last_result":"landed",
+                "hits":2,"streak":2,"last_hold_ms":420}));
+            assert_eq!(sync_scene_stage_fields(&c, true).combo_streak, 2);
+            c.update(transition);
+            assert_eq!(sync_scene_stage_fields(&c, true).combo_streak, 0);
+            c.update(json!({"state":phase,"last_hold_ms":420,"streak":0}));
+            let scene = sync_scene_stage_fields(&c, true);
+            assert_eq!(scene.combo_streak, 0);
+            assert!(!scene.footer_telemetry.contains("连击"));
+        }
     }
 
     #[test]
@@ -4420,7 +4441,6 @@ mod tests {
                 c.log(format!(
                     "第 {jumps} 跳　已落地　分数 {score}　蓄力 {hold_ms:.0} ms"
                 ));
-                c.combo_streak = combo;
                 c.phase = "playing".into();
                 c.observed = now;
                 c.status = json!({
@@ -4432,6 +4452,7 @@ mod tests {
                     "mask_backend": "cuda",
                     "background_kernel": "rust",
                     "score": score,
+                    "streak": combo,
                     "jumps": jumps,
                     "hit_rate": 92.8,
                     "landing_rate": 96.4,
