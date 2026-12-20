@@ -1381,7 +1381,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             baseline = true;
             game.vision.reset_prior();
         } else if baseline {
-            let score = dark_score.or_else(|| game.screen.score(&f, cfg));
+            // After Start/Restart a stale board can flash. Let the confirmed takeoff set the score.
+            let score = if pressed_button.is_some() {
+                None
+            } else {
+                dark_score.or_else(|| game.screen.score(&f, cfg))
+            };
             if score_window.replace(session) == Some(session) {
                 records.resync_same_game(score);
             } else {
