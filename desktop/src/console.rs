@@ -357,22 +357,18 @@ impl Console {
                 let score = next_score.map_or_else(|| "待判定".to_owned(), |v| v.to_string());
                 let result = match s["last_result"].as_str() {
                     Some("landed") => {
-                        if let (Some(prev), Some(next)) = (prev_score, next_score) {
-                            let delta = (next - prev).clamp(0, i32::MAX as i64) as i32;
-                            if delta >= 2 {
-                                self.combo_streak = self.combo_streak.saturating_add(1);
-                            } else if delta == 1 {
-                                self.combo_streak = 0;
+                        self.combo_streak = s["streak"].as_u64().unwrap_or_default() as u32;
+                        if let Some(j) = self.landed.as_mut() {
+                            if let (Some(prev), Some(next)) = (prev_score, next_score) {
+                                j.score_delta = (next - prev).clamp(0, i32::MAX as i64) as i32;
                             }
-                            if delta > 0 {
-                                if let Some(j) = self.landed.as_mut() {
-                                    j.score_delta = delta;
-                                    if delta >= 2 {
-                                        j.combo = self.combo_streak;
-                                        j.bullseye = true;
-                                        j.bullseye_at = Some(self.observed);
-                                    }
-                                }
+                            // Bonuses also change the score. Only the worker confirms a center hit.
+                            if s["hits"].as_u64().unwrap_or_default()
+                                > self.status["hits"].as_u64().unwrap_or_default()
+                            {
+                                j.combo = self.combo_streak;
+                                j.bullseye = true;
+                                j.bullseye_at = Some(self.observed);
                             }
                         }
                         "已落地"
@@ -1040,18 +1036,18 @@ mod tests {
         assert_eq!(c.window(), "已暂停采集");
         c.update(json!({"state": "playing", "score": 2}));
         assert!(c.is_charging());
-        c.update(json!({"state": "landing", "score": 2}));
+        c.update(json!({"state": "landing", "score": 2, "hits": 0}));
         assert!(!c.is_charging());
-        c.update(json!({"state": "playing", "jump_uid": "j-1", "last_index": 1, "last_result": "landed", "last_hold_ms": 420.0, "score": 4}));
+        c.update(json!({"state": "playing", "jump_uid": "j-1", "last_index": 1, "last_result": "landed", "last_hold_ms": 420.0, "score": 4, "hits": 1, "streak": 1}));
         assert!(c
             .landed
             .is_some_and(|j| j.bullseye && j.score_delta == 2 && j.combo == 1 && j.bullseye_at.is_some()));
-        c.update(json!({"state": "landing", "score": 4}));
-        c.update(json!({"state": "playing", "jump_uid": "j-2", "last_index": 2, "last_result": "landed", "last_hold_ms": 460.0, "score": 8}));
+        c.update(json!({"state": "landing", "score": 4, "hits": 1}));
+        c.update(json!({"state": "playing", "jump_uid": "j-2", "last_index": 2, "last_result": "landed", "last_hold_ms": 460.0, "score": 8, "hits": 2, "streak": 2}));
         assert!(c
             .landed
             .is_some_and(|j| j.bullseye && j.score_delta == 4 && j.combo == 2));
-        c.update(json!({"state": "playing", "jump_uid": "j-3", "last_index": 3, "last_result": "landed", "last_hold_ms": 410.0, "score": 9}));
+        c.update(json!({"state": "playing", "jump_uid": "j-3", "last_index": 3, "last_result": "landed", "last_hold_ms": 410.0, "score": 9, "hits": 2, "streak": 0}));
         assert_eq!(c.combo_streak, 0);
 
         // Verify expressive flight stretch, forward lean, and post-touchdown tile depression.
@@ -1099,6 +1095,21 @@ mod tests {
             assert_eq!(turn.pose(interrupt + turn.duration()), turn.rest());
         }
     }
+    #[test]
+    fn restart_and_bonus_feedback_follow_confirmed_hits() {
+        let mut c = Console::new(None);
+        c.started(false);
+        c.update(json!({"state":"landing", "score":null, "hits":0}));
+        c.update(json!({"state":"playing", "jump_uid":"new-1", "last_result":"landed",
+            "score":2, "hits":1, "streak":1}));
+        assert!(c.landed.is_some_and(|j| j.bullseye && j.combo == 1));
+        c.update(json!({"state":"landing", "score":2, "hits":1}));
+        c.update(json!({"state":"playing", "jump_uid":"new-2", "last_result":"landed",
+            "score":8, "hits":1, "streak":0}));
+        assert!(c.landed.is_some_and(|j| !j.bullseye && j.score_delta == 6));
+        assert_eq!(c.combo_streak, 0);
+    }
+
     #[test]
     fn generation_conflict_and_stop_gate_controls() {
         let mut s = Console::new(None);
