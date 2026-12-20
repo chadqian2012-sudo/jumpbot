@@ -165,16 +165,20 @@ impl Records {
                 && is_base_award(gain, cap)
                 && is_base_award(paid_base, cap)
             {
-                // Only a later total of now + reward proves the base-only interpretation.
+                let hit = (paid_base > 1).then_some(true);
                 let next = self.streak.saturating_add(1);
-                let streak_if_paid = if next.saturating_mul(2).min(cap) == gain {
+                let next_center = next.saturating_mul(2).min(cap);
+                // Both readings imply a center. Continue a known streak without guessing a bonus.
+                if self.streak > 0 && hit.is_some() && [gain, paid_base].contains(&next_center) {
+                    self.streak = next;
+                }
+                let streak_if_paid = if next_center == gain {
                     next
                 } else {
                     gain / 2 + gain % 2
                 };
                 self.delayed_bonus = now.checked_add(reward).map(|total| (total, streak_if_paid));
                 self.record_landing_score(now, true);
-                let hit = (paid_base > 1).then_some(true);
                 return (Outcome { result, score, hit }, 0);
             }
         }
@@ -801,6 +805,25 @@ mod tests {
             assert_eq!((r.prev, r.streak), (Some(start), prior_streak));
             let (next, bonus) = r.judge_live("landed", Some(start + 1), Some(start), None, 32, None);
             assert_eq!((next.score, next.hit, bonus), (Some(start + 1), Some(false), 0));
+        }
+    }
+
+    #[test]
+    fn a_certain_center_continues_the_streak_while_a_reward_is_pending() {
+        for (prior, gain, reward, hit, streak, after_payment) in [
+            (10, 22, 10, Some(true), 11, 11),
+            (20, 32, 10, Some(true), 21, 21),
+            (2, 16, 10, Some(true), 3, 8),
+            (2, 6, 5, None, 2, 3),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(1000));
+            r.streak = prior;
+            let now = Some(1000 + gain);
+            let (o, bonus) = r.judge_live("landed", now, Some(1000), now, 32, Some(reward));
+            assert_eq!((o.hit, bonus, r.streak), (hit, 0, streak));
+            r.confirm_takeoff(1000 + gain + reward);
+            assert_eq!(r.streak, after_payment);
         }
     }
 
