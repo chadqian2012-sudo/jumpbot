@@ -349,6 +349,11 @@ impl Console {
                     self.log(format!("本轮实际识别后端：{backend}"));
                 }
             }
+            if phase == "starting"
+                || matches!(s["game_state"].as_str(), Some("game_over" | "start_page"))
+            {
+                self.landed = None;
+            }
             if s["jump_uid"].is_string() && s["jump_uid"] != self.status["jump_uid"] {
                 let prev_score = self.status["score"].as_i64();
                 let next_score = s["score"].as_i64();
@@ -1102,10 +1107,18 @@ mod tests {
         c.update(json!({"state":"landing", "score":null, "hits":0}));
         c.update(json!({"state":"playing", "jump_uid":"new-1", "last_result":"landed",
             "score":2, "hits":1, "streak":1}));
-        assert!(c.landed.is_some_and(|j| j.bullseye && j.combo == 1));
-        c.update(json!({"state":"landing", "score":2, "hits":1}));
+        assert!(c.landed.is_some_and(|j| j.bullseye && j.combo == 1 && j.score_delta == 0));
+        c.update(json!({"state":"acquiring", "game_state":"playing", "score":2, "hits":1}));
+        assert!(c.landed.is_some());
+        c.update(json!({"state":"acquiring", "game_state":"game_over", "score":null, "hits":1}));
+        assert!(c.landed.is_none());
+        c.update(json!({"state":"landing", "score":0, "hits":1}));
         c.update(json!({"state":"playing", "jump_uid":"new-2", "last_result":"landed",
-            "score":8, "hits":1, "streak":0}));
+            "score":2, "hits":2, "streak":1}));
+        assert!(c.landed.is_some_and(|j| j.bullseye && j.combo == 1 && j.score_delta == 2));
+        c.update(json!({"state":"landing", "score":2, "hits":2}));
+        c.update(json!({"state":"playing", "jump_uid":"new-3", "last_result":"landed",
+            "score":8, "hits":2, "streak":0}));
         assert!(c.landed.is_some_and(|j| !j.bullseye && j.score_delta == 6));
         assert_eq!(c.combo_streak(), 0);
     }
