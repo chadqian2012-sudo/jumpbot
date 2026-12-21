@@ -381,17 +381,24 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
 }
 
 fn decompose_error(
+    target: &Block,
     d_target: f64,
     p1: &Piece,
     c1: (f64, f64),
     u_hat: (f64, f64),
     v_hat: (f64, f64),
-) -> (f64, f64, f64) {
+) -> Option<(f64, f64, f64)> {
     let err_vec = (p1.x - c1.0, p1.y - c1.1);
+    // A connected outline can span both platforms. The foot must still be
+    // within the projected top, with the same margin as the old outline test.
+    let half = 0.55 * target.top_width.min(f64::from(target.bbox[2]));
+    if err_vec.0.abs() > half || err_vec.1.abs() * u_hat.0.abs() > half * u_hat.1.abs() {
+        return None;
+    }
     let along_err = err_vec.0 * u_hat.0 + err_vec.1 * u_hat.1;
     let cross_err = err_vec.0 * v_hat.0 + err_vec.1 * v_hat.1;
     let d_actual = d_target + along_err;
-    (along_err, cross_err, d_actual)
+    (d_actual.is_finite() && d_actual > 0.).then_some((along_err, cross_err, d_actual))
 }
 
 /// E1: Camera-shift-compensated closed-loop displacement measurement.
@@ -497,8 +504,8 @@ fn try_dot_truth(
         }
     }
     let c1 = (dot_x, dot_y);
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if cross_err.abs() >= 20.0 || !d_actual.is_finite() || d_actual <= 0.0 {
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
+    if cross_err.abs() >= 20.0 {
         return None;
     }
     Some(ClosedLoopResult {
@@ -1028,10 +1035,7 @@ fn try_background_zncc(
 
     let mean_zncc = inliers.iter().map(|m| m.zncc).sum::<f64>() / inliers.len() as f64;
     let c1 = (t0.x + cam_dx, t0.y + cam_dy);
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if !d_actual.is_finite() || d_actual <= 0.0 {
-        return None;
-    }
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     let confidence = (mean_zncc * (inliers.len() as f64 / 10.0).min(1.0)).clamp(0.0, 1.0);
     Some(ClosedLoopResult {
         d_target,
@@ -1106,13 +1110,11 @@ fn try_target_track(
                 if (bw1 - bw0).abs() <= 0.20 * bw0 {
                     if let Some((cx1, cy1, tw1)) = face_center(&regions, comp_id, stats, slope) {
                         let tw_ok = tw0 <= 10.0 || (tw1 - tw0).abs() <= 0.25 * tw0;
-                        let pos_ok =
-                            (cx1 - p1.x).abs() <= 0.55 * bw0 && (cy1 - p1.y).abs() <= 0.55 * bw0;
-                        if tw_ok && pos_ok {
+                        if tw_ok {
                             let c1 = (cx1, cy1);
-                            let (along_err, cross_err, d_actual) =
-                                decompose_error(d_target, p1, c1, u_hat, v_hat);
-                            if d_actual.is_finite() && d_actual > 0.0 {
+                            if let Some((along_err, cross_err, d_actual)) =
+                                decompose_error(t0, d_target, p1, c1, u_hat, v_hat)
+                            {
                                 return Some(ClosedLoopResult {
                                     d_target,
                                     d_actual,
@@ -1305,10 +1307,7 @@ fn try_target_track(
             return None;
         }
     }
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if !d_actual.is_finite() || d_actual <= 0.0 {
-        return None;
-    }
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     Some(ClosedLoopResult {
         d_target,
         d_actual,
@@ -1638,6 +1637,13 @@ mod tests {
         assert!(res.reg_trusted);
         assert_eq!(res.method, "target_track");
         assert!((res.along_err - (-6.0)).abs() < 2.0, "along_err={}", res.along_err);
+
+        // Two connected platforms can pass the outline check even when the
+        // inferred landing is on the other platform, far outside the top.
+        let joined = Block { top_width: 208., bbox: [0, 430, 457, 298], ..t0 };
+        let other = (p1.x + 130., p1.y - 75.);
+        let v_hat = (-u_hat.1, u_hat.0);
+        assert!(decompose_error(&joined, 220., &p1, other, u_hat, v_hat).is_none());
     }
 
     #[test]
