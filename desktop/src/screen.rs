@@ -5009,16 +5009,24 @@ impl Screen {
     }
 
     pub fn score(&self, f: &Frame, c: &Config) -> Option<i32> {
+        self.read_score(f, std::array::from_fn(|i| c.at("score_roi", i)), false)
+    }
+
+    pub(crate) fn result_score(&self, f: &Frame) -> Option<i32> {
+        // Both the leaderboard and the personal-best panel use large, light digits.
+        self.read_score(f, [0.08, 0.19, 0.92, 0.43], true)
+    }
+
+    fn read_score(&self, f: &Frame, bounds: [f64; 4], light: bool) -> Option<i32> {
         if !f.valid() {
             return None;
         }
-        let roi = [
-            (c.at("score_roi", 0) * f.width as f64) as isize,
-            (c.at("score_roi", 1) * f.height as f64) as isize,
-            (c.at("score_roi", 2) * f.width as f64) as isize,
-            (c.at("score_roi", 3) * f.height as f64) as isize,
+        let [l, t, r, b] = [
+            (bounds[0] * f.width as f64) as isize,
+            (bounds[1] * f.height as f64) as isize,
+            (bounds[2] * f.width as f64) as isize,
+            (bounds[3] * f.height as f64) as isize,
         ];
-        let [l, t, r, b] = roi;
         if l < 0 || t < 0 || l >= r || t >= b || r > f.width as isize || b > f.height as isize {
             return None;
         }
@@ -5039,6 +5047,9 @@ impl Screen {
                 avx2,
             );
         }
+        if light {
+            hud.gray.iter_mut().for_each(|p| *p = !*p);
+        }
         let thresh = otsu_threshold_u8(&hud.gray);
         let mut mask = crate::regions::Mask::from_le_threshold_into(
             &hud.gray,
@@ -5049,7 +5060,12 @@ impl Screen {
         );
         // 3x3 MORPH_CLOSE with BORDER_CONSTANT matches OpenCV's default kernel & border semantics bit-for-bit.
         mask.close_rect(1, &mut hud.morph_scratch);
-        let min_height = 6.max((0.35 * rh as f64) as i32);
+        if light {
+            // Colored confetti can touch a digit on the results panel.
+            mask.open_rect((rh / 60).max(1), &mut hud.morph_scratch);
+        }
+        let height_ratio = if light { 0.25 } else { 0.35 };
+        let min_height = 6.max((height_ratio * rh as f64) as i32);
         hud.boxes.clear();
         {
             let regions = mask.spans_with(&mut hud.cc_scratch);

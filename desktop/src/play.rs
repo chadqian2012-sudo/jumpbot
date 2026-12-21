@@ -1203,6 +1203,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut last_error = None;
     let mut acquisition = Instant::now();
     let mut pressed_button = None;
+    let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
     let mut band_ok = 0;
@@ -1286,9 +1287,18 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
             score_window = None;
             pressed_button = None;
+            finished_board = None;
             records.resync(None);
         }
         let state = game.screen.state(&f, cfg)?;
+        if state.is_result() && finished_board.is_none() {
+            score_window.get_or_insert(session);
+            finished_board = game
+                .screen
+                .result_score(&f)
+                .filter(|&s| s > 0)
+                .map(|s| (s, None));
+        }
         if let ScreenState::Start(p) | ScreenState::Restart(p) = state {
             missing_under_overlay = None;
             previous_confirm = None;
@@ -1315,6 +1325,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     .0
                 {
                     PressOutcome::Sent => {
+                        if !dead {
+                            finished_board = None;
+                        }
                         pressed_button = Some((button, 0_i64));
                         score_window = Some(session);
                         attempts = 0;
@@ -1393,7 +1406,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             score_window = Some(session);
             records.resync(curr_score);
         }
-        let game_state = if d.piece.is_none() {
+        // A frozen previous board can pass both stability reads. Its score is
+        // evidence against a replay, never the new game's scoring baseline.
+        let stale = finished_board.is_some_and(|(score, previous)| {
+            curr_score == Some(score)
+                && pair.is_some_and(|(aim, _)| previous.is_none() || aim.confirmed(previous, cfg))
+        });
+        let game_state = if stale {
+            "waiting_new_board"
+        } else if d.piece.is_none() {
             "missing_piece"
         } else if pair.is_none() {
             "missing_target"
@@ -1404,10 +1425,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
+        let pair = pair.filter(|_| !stale);
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
-            if !overlay {
+            if !overlay && !stale {
                 game.vision.retry_piece();
             }
             attempts += 1;
@@ -1439,7 +1461,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
                 &f,
             );
-            let reason = if d.piece.is_some() {
+            let reason = if stale {
+                "重玩后仍是上一局的画面，请确认新棋盘已出现"
+            } else if d.piece.is_some() {
                 "已找到棋子，无法确认下一块平台"
             } else if cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
@@ -1829,6 +1853,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
             }
         }
+        finished_board = takeoff_score
+            .filter(|_| landed.result == "dead")
+            .map(|score| (score, Some(aim)));
         let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,

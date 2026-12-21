@@ -480,6 +480,7 @@ impl Console {
             "acquiring" => match self.status["game_state"].as_str() {
                 Some("missing_piece") => ("未找到棋子", "已连接游戏，正在重新识别棋子。"),
                 Some("missing_target") => ("未确认落点", "已找到棋子，正在确认下一块平台。"),
+                Some("waiting_new_board") => ("等待新棋盘", "已点重玩，画面仍停在上一局。"),
                 Some("start_page" | "game_over") => ("等待开局", "正在确认开始或重玩按钮。"),
                 _ => ("正在识别", "正在核对棋子和落点。"),
             },
