@@ -2238,6 +2238,22 @@ fn find_target_dot(
     Some((rx, ry, best.dot.2))
 }
 
+/// A bright fragment is not a displacement reference. Only accept a unique
+/// filled marker in the original ink, using the same shape check as takeoff.
+pub(crate) fn landing_marker(frame: &Frame, p: &Piece, cfg: &Config) -> Option<(f64, f64)> {
+    let query = DotQuery {
+        cx: p.x,
+        cy: p.y,
+        radius: cfg.f("center_dot_landing_radius_px"),
+        painted: true,
+    };
+    let (x, y, _) = find_dot_if(
+        frame, query, cfg, &mut RegionScratch::default(), &mut Vec::new(),
+        |_, y| y > cfg.f("top_bar_ratio") * frame.height as f64,
+    ).ok()??;
+    Some((x, y))
+}
+
 pub fn find_dot_near(
     frame: &Frame,
     x: f64,
