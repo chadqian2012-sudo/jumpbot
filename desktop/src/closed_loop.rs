@@ -621,8 +621,15 @@ fn try_background_zncc(
     let s_b = (cfg.at("score_roi", 3) * h as f64).ceil() as isize;
     mark_rect(&mut excl_before, w, h, s_l, s_t, s_r, s_b);
 
-    // Mask out p0.bbox (+12 px) and t0.bbox (+12 px).
-    for bbox in [p0.bbox, t0.bbox] {
+    // A shadow can join two platforms. Keep scenery beyond the landing face
+    // available for registration, with the usual margin around the face.
+    let mut footprint = t0.bbox;
+    let half = (t0.top_width * 0.5).ceil() as i32;
+    if half > 0 && half < footprint[2] / 2 {
+        footprint[0] = t0.x.round() as i32 - half;
+        footprint[2] = 2 * half;
+    }
+    for bbox in [p0.bbox, footprint] {
         if bbox[2] > 0 && bbox[3] > 0 {
             mark_rect(
                 &mut excl_before,
@@ -679,10 +686,18 @@ fn try_background_zncc(
         return None;
     }
 
+    let expected_cam_x = (p1.x - t0.x).round() as isize;
+    let expected_cam_y = (p1.y - t0.y).round() as isize;
     let step = 3usize;
     for cy in (y_lo..y_hi).step_by(step) {
+        if !(y_lo as isize..y_hi as isize).contains(&(cy as isize + expected_cam_y)) {
+            continue;
+        }
         let gy_cell = ((cy - y_lo) * GRID_Y / (y_hi - y_lo).max(1)).min(GRID_Y - 1);
         for cx in (x_lo..x_hi).step_by(step) {
+            if !(x_lo as isize..x_hi as isize).contains(&(cx as isize + expected_cam_x)) {
+                continue;
+            }
             if sat_sum_u32(
                 &sat_excl,
                 stride,
@@ -726,15 +741,17 @@ fn try_background_zncc(
             if grad_energy < MIN_GRAD_ENERGY || var_i < 4.0 {
                 continue;
             }
+            // A long edge can match almost perfectly at many offsets along
+            // its length. Rank corners by their weaker gradient direction.
             let min_eig = 0.5 * ((sxx + syy) - (sxx - syy).hypot(2.0 * sxy)) / PATCH_N;
-            if min_eig < 3.0 {
+            if min_eig < 3.0 || min_eig < 0.04 * grad_energy {
                 continue;
             }
             let gx_cell = ((cx - x_lo) * GRID_X / (x_hi - x_lo).max(1)).min(GRID_X - 1);
             cell_lists[gy_cell * GRID_X + gx_cell].push(PatchCandidate {
                 cx,
                 cy,
-                score: min_eig + 0.1 * grad_energy,
+                score: min_eig,
             });
         }
     }
@@ -815,10 +832,6 @@ fn try_background_zncc(
     }
     let sat_excl_a = build_sat_u32(&excl_after, w, h);
     let (sat_a, sat_a2) = build_sat_f64(&gray_a, w, h);
-
-    // IMPORTANT: Center search +-56 px around expected_cam = (p1.x - t0.x, p1.y - t0.y).
-    let expected_cam_x = (p1.x - t0.x).round() as isize;
-    let expected_cam_y = (p1.y - t0.y).round() as isize;
 
     let mut patch_norm = [0.0f64; 289];
     struct Match {
@@ -986,16 +999,10 @@ fn try_background_zncc(
     let med_dx = median_f64(&mut dxs);
     let med_dy = median_f64(&mut dys);
 
-    let mut dists: Vec<f64> = matches
-        .iter()
-        .map(|m| (m.dx - med_dx).hypot(m.dy - med_dy))
-        .collect();
-    let init_mad = 1.4826 * median_f64(&mut dists);
-    let inlier_gate = (3.0 * init_mad).max(3.5);
-
+    // Wrong matches must not widen their own acceptance region.
     let inliers: Vec<&Match> = matches
         .iter()
-        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= inlier_gate)
+        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= 3.5)
         .collect();
     if inliers.len() < 4 {
         return None;
