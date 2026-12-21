@@ -1614,6 +1614,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             cfg.f("press_duration_max_ms"),
         );
         records.open_log(o.worker)?;
+        if let Some(score) = curr_score {
+            if records.confirm_takeoff(score)? {
+                // Publish the previous jump's credit before a new jump ID can claim it.
+                let mut fields = records.fields();
+                fields["score"] = json!(score);
+                game.report("acquiring", fields);
+            }
+        }
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
         if remaining_runtime(game.ctl.clock()).is_zero() {
             break End::Finished("达到最长运行时间");
@@ -1640,11 +1648,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Only a sent jump proves that a new game started, not a lone stale board frame.
         pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
-        // Only a confirmed board after manual resume can establish a different game here.
-        if score_window.replace(session) != Some(session) && takeoff_score != records.prev {
+        // A score advance across a gap breaks the combo. A lower reading
+        // cannot establish a different game without an explicit resume.
+        let resumed = score_window.replace(session) != Some(session);
+        if takeoff_score != records.prev && (resumed || takeoff_score > records.score_floor()) {
             records.resync(takeoff_score);
-        } else if let Some(score) = takeoff_score {
-            records.confirm_takeoff(score);
         }
         let score_floor = records.score_floor();
         let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
@@ -2219,7 +2227,7 @@ mod tests {
         records.resync(Some(98));
         let (first, bonus) = records.judge_with_bonus("landed", Some(100), 32, Some(5));
         assert_eq!((first.hit, bonus), (Some(true), 0));
-        records.confirm_takeoff(105); // The previous platform paid its +5 before this press.
+        records.confirm_takeoff(105).unwrap(); // The previous platform paid its +5 before this press.
         let mut last = None;
         for _ in 0..2 {
             let read = LandingReadout::board(Some(105), records.score_floor());
@@ -2231,13 +2239,13 @@ mod tests {
         let (result, bonus) = records.judge_with_bonus("landed", Some(106), 32, Some(10));
         assert_eq!((result.hit, bonus, records.streak), (Some(false), 0, 0));
 
-        records.confirm_takeoff(116);
+        records.confirm_takeoff(116).unwrap();
         assert_eq!(records.judge("landed", Some(118), 32).hit, Some(true));
         assert_eq!(records.streak, 1);
 
         // A stable but unexplained HUD change cannot replace a good baseline.
         for reading in [121, 999, 8] {
-            records.confirm_takeoff(reading);
+            records.confirm_takeoff(reading).unwrap();
             assert_eq!(records.prev, Some(118));
         }
         assert_eq!(records.judge("landed", Some(122), 32).hit, Some(true));
