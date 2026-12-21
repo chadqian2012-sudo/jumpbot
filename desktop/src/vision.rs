@@ -1256,10 +1256,9 @@ fn strip_ground_shadow(
     let start = if from_right { bx } else { bx + stripped };
     let end = start + rem_bw;
 
-    // Check if stripped left cast shadow adjoins an upright blue bottle side in `piece_mask`.
+    // Check for an upright bottle on either side of the cast shadow.
     let max_bottle_bw = 120.0 * (frame.width as f64 / 553.0);
-    let bottle_shadow = if !from_right
-        && piece_mask.len() == frame.width * frame.height
+    let bottle_shadow = if piece_mask.len() == frame.width * frame.height
         && bh > rem_bw
         && (rem_bw as f64) <= max_bottle_bw
     {
@@ -1272,12 +1271,13 @@ fn strip_ground_shadow(
         (1..=3).any(|quarter| {
             let y = by + bh * quarter / 4;
             let row_off = y * frame.width;
-            let scan_l = start.saturating_sub(2);
-            let scan_r = (bx + bw).min(frame.width);
+            let scan_l = start.saturating_sub(2).max(bx);
+            let scan_r = (end + 2).min(bx + bw);
             let in_piece_y = has_piece_overlap && y >= skip_y0 && y <= skip_y1;
-            (scan_l..scan_r).any(|x| {
-                !(in_piece_y && x >= skip_x0 && x <= skip_x1) && piece_mask[row_off + x] != 0
-            })
+            // A single blended edge pixel cannot establish a label.
+            let label = |x| !(in_piece_y && x >= skip_x0 && x <= skip_x1)
+                && piece_mask[row_off + x] != 0;
+            (scan_l + 1..scan_r).any(|x| label(x - 1) && label(x))
         })
     } else {
         false
@@ -2311,16 +2311,40 @@ fn visible_bottle_lid(
         }
     }
     let regions = Mask::from_pixels(mask, w as usize, h as usize).regions_with(scratch.region);
-    for (id, &[x, y, bw, bh, _]) in regions.stats.iter().enumerate().skip(1) {
+    for (id, &[x, y, bw, bh, area]) in regions.stats.iter().enumerate().skip(1) {
         let width = f64::from(bw);
         let cx = f64::from(x) + (width - 1.) * 0.5;
         let cy = f64::from(y) + f64::from(bh - 1) * 0.5;
         let center = (f64::from(left) + cx, f64::from(top) + cy);
-        if x > 0 && y > 0 && x + bw < w && y + bh < h
-            && (width - b.top_width).abs() <= 0.16 * width + 1.
-            && (f64::from(bh) - slope * width).abs() <= 2.
-            && points_close(center, (b.x, expected_y), 0.10 * width)
-            && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], cx, cy)
+        if x == 0 || y == 0 || x + bw >= w || y + bh >= h
+            || (width - b.top_width).abs() > 0.16 * width + 1.
+            || !points_close(center, (b.x, expected_y), 0.10 * width)
+        {
+            continue;
+        }
+        let (mx, my, aspect_error) = if dot.is_none() {
+            // A resampled rim can lose a whole row. Measure the solid lid's
+            // centroid and diameters (four standard deviations) over the same pixels.
+            let (mut sx, mut sy, mut xx, mut yy) = (0., 0., 0., 0.);
+            for row in y..y + bh {
+                for col in x..x + bw {
+                    if regions.labels[(row * w + col) as usize] == id as i32 {
+                        let (u, v) = (f64::from(col) - cx, f64::from(row) - cy);
+                        sx += u;
+                        sy += v;
+                        xx += u * u;
+                        yy += v * v;
+                    }
+                }
+            }
+            let n = f64::from(area);
+            let diameter = |s: f64, q: f64| 4. * (q / n - (s / n).powi(2)).sqrt();
+            (cx + sx / n, cy + sy / n, diameter(sy, yy) - slope * diameter(sx, xx))
+        } else {
+            (cx, cy, f64::from(bh) - slope * width)
+        };
+        if aspect_error.abs() <= 2.
+            && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], mx, my)
             && crate::special_blocks::supports_bottle_lid(frame, bg, center, width)
         {
             return Some(center);
@@ -3083,6 +3107,17 @@ fn find_target(
                 diag.top_face_model = "diamond";
                 needs_marker = false;
             }
+        }
+    }
+    // A detached cap can fit entirely above the labelled body and its shadow.
+    // Use the nearer flank to exclude the shadow, then require the same intact neck.
+    if chosen.top_y + chosen.top_width * slope < by as f64 {
+        let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
+        let body = (2. * flank + 1., (by + bh - 1) as f64);
+        if flank > 0. && crate::special_blocks::bottle_lid_from_body(
+            frame, row_bg, &chosen, Some(body), slope,
+        ).is_some() {
+            return aim_bottle_cap(&chosen, chosen_strict);
         }
     }
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
