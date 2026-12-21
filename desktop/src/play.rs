@@ -1208,8 +1208,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
-    let mut band_ok = 0;
-    let mut band_attempts = 0;
+    let per_band = o.calib_per_band.max(1);
+    let (mut first_sample, mut first_attempt) = (0, 0);
     let mut score_window = None;
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
@@ -1218,6 +1218,17 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
+        }
+        // Count every logged press, even when the landing caused a pause or a window change.
+        if o.calibrate
+            && (calibration.len() - first_sample >= per_band
+                || records.index - first_attempt >= per_band.saturating_mul(3))
+        {
+            band += 1;
+            if band == o.calib_k_scales.len() {
+                break End::Finished("标定采样完成");
+            }
+            (first_sample, first_attempt) = (calibration.len(), records.index);
         }
         if limit != 0 && records.index >= limit && !game.ctl.state().pause {
             break End::Finished("达到最大跳跃次数");
@@ -1802,7 +1813,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if let Some(cl) = eligible {
                 if o.calibrate {
                     calibration.push((actual_hold_ms, cl.d_actual, cl.d_target, k));
-                    band_ok += 1;
                 }
                 if adaptive && cl.along_err.abs() < t.top_width * 0.35 {
                     ema = 0.55 * ema + 0.45 * cl.along_err / cl.d_target.max(1.);
@@ -1968,19 +1978,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         acquisition = Instant::now();
-        if o.calibrate {
-            band_attempts += 1;
-            if band_ok >= o.calib_per_band.max(1)
-                || band_attempts >= o.calib_per_band.max(1).saturating_mul(3)
-            {
-                band += 1;
-                band_ok = 0;
-                band_attempts = 0;
-                if band == o.calib_k_scales.len() {
-                    break End::Finished("标定采样完成");
-                }
-            }
-        }
         if outcome.result == "stopped" {
             break End::Stopped;
         }
