@@ -1135,11 +1135,7 @@ fn without_backdrop_mask(
             let lab_row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
             let rem_row = &mut mat_scratch.remaining[dy * w..][..w];
             for (p, dst) in lab_row.iter().zip(rem_row.iter_mut()) {
-                if *dst != 0
-                    && bg_colors.iter().any(|&[l, a, b]| {
-                        p[0].abs_diff(l) <= 2 && p[1].abs_diff(a) <= 2 && p[2].abs_diff(b) <= 2
-                    })
-                {
+                if *dst != 0 && bg_colors.iter().any(|bg| same_lab(p, bg)) {
                     *dst = 0;
                 }
             }
@@ -1347,9 +1343,19 @@ pub(super) fn visit_bodies(
         // A flat gold flank can lack texture. Repair its existing material
         // component in isolation so the platform edge cannot join it.
         planes.extend(shaded_body);
-        // Closing first can join JPEG flecks to the tape. Open the original
-        // foreground and let the existing per-component repair check it.
         if backdrop && gold_material(sample) {
+            // Compression can vary a tape colour from row to row. Remove its
+            // local border samples before opening the isolated gold core.
+            for (dy, row) in mat_scratch.remaining.chunks_exact_mut(rw).enumerate() {
+                let start = (roi.y as usize + dy) * lab.cols + roi.x as usize;
+                let pixels = &lab.pixels[start..start + rw];
+                let edges = [0, 1, rw - 2, rw - 1];
+                for (dst, p) in row.iter_mut().zip(pixels) {
+                    if *dst != 0 && edges.iter().any(|&x| same_lab(p, &pixels[x])) {
+                        *dst = 0;
+                    }
+                }
+            }
             let mut core = Mask::from_pixels(&mat_scratch.remaining, rw, rh);
             core.open_rect(width as usize / 2, morph_scratch);
             planes.push(core);
