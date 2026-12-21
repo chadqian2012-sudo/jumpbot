@@ -92,9 +92,16 @@ impl Records {
         // Seeing the pre-gap value again does not recover a missing jump's score.
         self.prev = score.filter(|_| self.prev.is_some() || score != self.last_known_score);
         self.last_known_score = score.or(self.last_known_score);
-        self.delayed_bonus = None;
         self.streak = 0;
+        self.interrupt();
+    }
+    /// A capture gap breaks pending observations, not a confirmed run of hits.
+    pub fn interrupt(&mut self) {
+        self.delayed_bonus = None;
         self.stalled = 0;
+        if self.prev.is_none() {
+            self.streak = 0;
+        }
     }
     pub fn confirm_takeoff(&mut self, score: i32) {
         if let Some((_, streak)) = self

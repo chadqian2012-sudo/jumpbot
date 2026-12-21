@@ -1207,7 +1207,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut band = 0;
     let mut band_ok = 0;
     let mut band_attempts = 0;
-    let mut baseline = true;
     let mut score_window = None;
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
@@ -1226,7 +1225,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let interrupted = game.ctl.guard(g, true).is_err();
         if interrupted || !matches!(window.as_ref(), Some((w, _)) if current(w)?) {
             missing_under_overlay = None;
-            baseline = true;
+            records.interrupt();
             previous_confirm = None;
             ripple_wait_start = None;
             attempts = 0;
@@ -1268,7 +1267,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 );
                 previous_confirm = None;
                 ripple_wait_start = None;
-                baseline = true;
+                records.interrupt();
                 attempts += 1;
                 if attempts >= retry_limit {
                     game.pause_for_observation(g, &reason);
@@ -1284,12 +1283,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         let session = (w.hwnd, w.pid, g);
+        if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
+            score_window = None;
+            pressed_button = None;
+            records.resync(None);
+        }
         let state = game.screen.state(&f, cfg)?;
         if let ScreenState::Start(p) | ScreenState::Restart(p) = state {
             missing_under_overlay = None;
             previous_confirm = None;
             ripple_wait_start = None;
-            baseline = true;
             game.vision.reset_prior();
             let dead = state.is_result();
             game.report(
@@ -1313,6 +1316,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 {
                     PressOutcome::Sent => {
                         pressed_button = Some((button, 0_i64));
+                        score_window = Some(session);
                         attempts = 0;
                         records.resync(None);
                     }
@@ -1367,7 +1371,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             attempts = 0;
             previous_confirm = None;
             ripple_wait_start = None;
-            baseline = true;
+            records.interrupt();
             game.vision.reset_prior();
             game.ctl.sleep(g, ms(300.));
             window = Some((w, g));
@@ -1377,21 +1381,17 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
+        let curr_score = if pair.is_some() || (score_window.is_none() && !overlay) {
+            dark_score.or_else(|| game.screen.score(&f, cfg))
+        } else {
+            None
+        };
         if overlay {
-            baseline = true;
+            records.interrupt();
             game.vision.reset_prior();
-        } else if baseline {
-            let same_game = score_window.replace(session) == Some(session);
-            // A board from the previous game can flash until the first confirmed takeoff.
-            if pressed_button.is_none() {
-                let score = dark_score.or_else(|| game.screen.score(&f, cfg));
-                if same_game {
-                    records.resync_same_game(score);
-                } else {
-                    records.resync(score);
-                }
-            }
-            baseline = false
+        } else if score_window.is_none() {
+            score_window = Some(session);
+            records.resync(curr_score);
         }
         let game_state = if d.piece.is_none() {
             "missing_piece"
@@ -1452,7 +1452,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         missing_under_overlay = None;
         let piece = d.piece.as_ref().unwrap();
-        let curr_score = dark_score.or_else(|| game.screen.score(&f, cfg));
         let prev_frame = game
             .confirm_frame_scratch
             .valid()
@@ -1617,7 +1616,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Only a sent jump proves that a new game started, not a lone stale board frame.
         pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
-        if let Some(score) = takeoff_score {
+        // Only a confirmed board after manual resume can establish a different game here.
+        if score_window.replace(session) != Some(session) && takeoff_score != records.prev {
+            records.resync(takeoff_score);
+        } else if let Some(score) = takeoff_score {
             records.confirm_takeoff(score);
         }
         let score_floor = records.score_floor();
