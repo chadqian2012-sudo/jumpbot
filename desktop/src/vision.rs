@@ -1762,10 +1762,13 @@ fn eval_bright_dot_candidates(
             continue;
         }
         push_diag(true, dv, min_dc, None);
+        // A hollow marker's peak sits on its rim. Keep the original center
+        // for the surface check instead of refining away from the hole.
+        let center = (dy.round() as i32 - y0) as usize * w + (dx.round() as i32 - x0) as usize;
         let (x, y) = blended.map_or((dx, dy), |(x, y, _, _)| (x, y));
         out.push(DotCandidate {
             dot: (x, y, area),
-            primary: primary && !projected_only,
+            primary: primary && !projected_only && labels[center] == id as i32,
             projected_only,
             contrast_margin: dv - bright_delta,
             fill_rate,
@@ -4183,8 +4186,8 @@ impl Vision {
                 }
             }
             // Contours fill holes and refinement can move the aim. Check the
-            // raw surface around the final unmarked point, including bonus tiles.
-            if d.target.as_ref().is_some_and(|b| b.dot.is_none() && !landing_supported(frame, row_bg, b)) {
+            // raw surface around the final point, including marked and bonus tiles.
+            if d.target.as_ref().is_some_and(|b| !landing_supported(frame, row_bg, b)) {
                 d.target = None;
                 d.ambiguous_target = true;
                 diag.special_kind = None;
