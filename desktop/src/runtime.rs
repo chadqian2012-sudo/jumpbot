@@ -880,8 +880,9 @@ fn judge_sim_landing(
     cap: i32,
     actual_bonus: Option<SimReward>,
     detected_bonus: Option<i32>,
-) -> (crate::records::Outcome, i32) {
+) -> Result<(crate::records::Outcome, i32)> {
     let takeoff = *score;
+    records.confirm_takeoff(takeoff)?;
     let mut result = if landed { "landed" } else { "dead" };
     let mut reading = landed.then(|| {
         let base = if hit {
@@ -904,7 +905,7 @@ fn judge_sim_landing(
         detected_bonus, cap, &mut result, &mut landed, &mut reading, Some(takeoff),
         frame_interval, frame_interval, |_| crate::play::DwellPoll::Score(Some(*score)),
     );
-    records.judge_live(result, reading, Some(takeoff), mid, cap, detected_bonus)
+    Ok(records.judge_live(result, reading, Some(takeoff), mid, cap, detected_bonus))
 }
 
 pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBenchReport> {
@@ -961,7 +962,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                            hold: f64,
                            actual_hold: f64,
                            jitter: f64,
-                           along_err: Option<f64>,
+                           (error, achieved): (f64, f64),
                            cross_err: Option<f64>,
                            dot_used: bool,
                            t_opt: Option<&Block>,
@@ -997,7 +998,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             k_a,
             dist,
             hold,
-            along_err.map(|e| (e, 80.0, "closed_loop")),
+            Some((error, achieved, "closed_loop")),
             dot_used,
             0.0,
             backend_name,
@@ -1010,7 +1011,6 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             cat,
             Some(actual_hold),
             Some(jitter),
-            along_err,
             cross_err,
             applied_bonus,
         )
@@ -1135,8 +1135,14 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
 
             let (outcome, applied_bonus) = judge_sim_landing(
-                &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, None, detected_bonus,
-            );
+                &mut records,
+                &mut score_sim,
+                landed_ok,
+                hit_ok,
+                score_cap,
+                None,
+                detected_bonus,
+            )?;
             record_jump(
                 &mut records,
                 "real_fixtures",
@@ -1149,7 +1155,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 hold,
                 actual_hold,
                 jitter,
-                Some(along_err),
+                (along_err, along_true + along_err),
                 Some(0.0),
                 t0.dot.is_some(),
                 Some(t0),
@@ -1567,7 +1573,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         let (outcome, applied_bonus) = judge_sim_landing(
             &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, sc.expected_bonus,
             detected_bonus,
-        );
+        )?;
         record_jump(
             &mut records,
             sc.category,
@@ -1580,7 +1586,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             hold,
             actual_hold,
             jitter,
-            Some(total_along_err),
+            (total_along_err, true_along + total_along_err),
             Some(total_cross_err),
             t0.dot.is_some(),
             Some(t0),
@@ -1675,15 +1681,17 @@ mod tests {
             let mut records = Records::new(PathBuf::new());
             let mut score = 100;
             records.resync(Some(score));
-            let (first, bonus) = judge_sim_landing(
-                &mut records, &mut score, true, true, 32, actual, detected,
-            );
+            let (first, bonus) =
+                judge_sim_landing(&mut records, &mut score, true, true, 32, actual, detected)
+                    .unwrap();
             assert_eq!((first.score, bonus, score), (Some(visible), paid, total));
             let takeoff = score;
-            let (next, bonus) = judge_sim_landing(
-                &mut records, &mut score, true, false, 32, None, None,
+            let (next, bonus) =
+                judge_sim_landing(&mut records, &mut score, true, false, 32, None, None).unwrap();
+            assert_eq!(
+                (next.score, next.hit, bonus),
+                (Some(takeoff + 1), Some(false), 0)
             );
-            assert_eq!((next.score, next.hit, bonus), (Some(takeoff + 1), Some(false), 0));
         }
     }
 

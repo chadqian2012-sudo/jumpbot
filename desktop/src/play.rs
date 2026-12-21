@@ -1,7 +1,8 @@
 use crate::{
     asset_dir,
     closed_loop::{
-        effective_jump_distance, measure_closed_loop, ClosedLoopResult, JumpDir, OnlineCalibrator,
+        effective_jump_distance, measure_closed_loop, sample_admitted, ClosedLoopResult, JumpDir,
+        OnlineCalibrator,
     },
     control::Controls,
     diag_bundle::{
@@ -915,7 +916,7 @@ enum ConfirmDecision {
     NeedSecondFrame,
     ScoreChanged,
     VectorUnstable,
-    WaitRipple(f64),
+    WaitRipple(f64, Duration),
     Confirmed(f64),
 }
 
@@ -954,11 +955,13 @@ fn evaluate_confirm_gate(
         return ConfirmDecision::VectorUnstable;
     }
     let ripple = ripple_ring_score(prev_frame, curr_frame, piece, Some(target), row_bg, slope);
-    if ripple > 0.18
-        && ripple_wait_start
-            .is_none_or(|start| now.saturating_duration_since(start) < Duration::from_millis(600))
-    {
-        return ConfirmDecision::WaitRipple(ripple);
+    if ripple > 0.18 {
+        let elapsed = now.saturating_duration_since(ripple_wait_start.unwrap_or(now));
+        let remaining = Duration::from_millis(600).saturating_sub(elapsed);
+        if !remaining.is_zero() {
+            // The final poll must still provide a fresh confirmation frame.
+            return ConfirmDecision::WaitRipple(ripple, remaining.clamp(min_gap, ms(65.)));
+        }
     }
     ConfirmDecision::Confirmed(ripple)
 }
@@ -1200,14 +1203,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     };
     let mut missing_under_overlay = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
-    let mut last_error = None;
     let mut acquisition = Instant::now();
     let mut pressed_button = None;
+    let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
-    let mut band_ok = 0;
-    let mut band_attempts = 0;
-    let mut baseline = true;
+    let per_band = o.calib_per_band.max(1);
+    let (mut first_sample, mut first_attempt) = (0, 0);
     let mut score_window = None;
     let mut last_progress = game.ctl.clock();
     let mut warned = false;
@@ -1216,6 +1218,17 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
+        }
+        // Count every logged press, even when the landing caused a pause or a window change.
+        if o.calibrate
+            && (calibration.len() - first_sample >= per_band
+                || records.index - first_attempt >= (per_band as u64).saturating_mul(3))
+        {
+            band += 1;
+            if band == o.calib_k_scales.len() {
+                break End::Finished("标定采样完成");
+            }
+            (first_sample, first_attempt) = (calibration.len(), records.index);
         }
         if limit != 0 && records.index >= limit && !game.ctl.state().pause {
             break End::Finished("达到最大跳跃次数");
@@ -1226,12 +1239,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let interrupted = game.ctl.guard(g, true).is_err();
         if interrupted || !matches!(window.as_ref(), Some((w, _)) if current(w)?) {
             missing_under_overlay = None;
-            baseline = true;
+            records.interrupt();
             previous_confirm = None;
             ripple_wait_start = None;
             attempts = 0;
             ema = 0.;
-            last_error = None;
             let timeout = if interrupted {
                 let t = cfg.f("startup_wait_s");
                 (t > 0.).then(|| sec(t))
@@ -1268,7 +1280,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 );
                 previous_confirm = None;
                 ripple_wait_start = None;
-                baseline = true;
+                records.interrupt();
                 attempts += 1;
                 if attempts >= retry_limit {
                     game.pause_for_observation(g, &reason);
@@ -1284,12 +1296,25 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         let session = (w.hwnd, w.pid, g);
+        if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
+            score_window = None;
+            pressed_button = None;
+            finished_board = None;
+            records.resync(None);
+        }
         let state = game.screen.state(&f, cfg)?;
+        if state.is_result() && finished_board.is_none() {
+            score_window.get_or_insert(session);
+            finished_board = game
+                .screen
+                .result_score(&f)
+                .filter(|&s| s > 0)
+                .map(|s| (s, None));
+        }
         if let ScreenState::Start(p) | ScreenState::Restart(p) = state {
             missing_under_overlay = None;
             previous_confirm = None;
             ripple_wait_start = None;
-            baseline = true;
             game.vision.reset_prior();
             let dead = state.is_result();
             game.report(
@@ -1312,7 +1337,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     .0
                 {
                     PressOutcome::Sent => {
+                        if !dead {
+                            finished_board = None;
+                        }
                         pressed_button = Some((button, 0_i64));
+                        score_window = Some(session);
                         attempts = 0;
                         records.resync(None);
                     }
@@ -1367,7 +1396,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             attempts = 0;
             previous_confirm = None;
             ripple_wait_start = None;
-            baseline = true;
+            records.interrupt();
             game.vision.reset_prior();
             game.ctl.sleep(g, ms(300.));
             window = Some((w, g));
@@ -1377,23 +1406,27 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
+        let curr_score = if pair.is_some() || (score_window.is_none() && !overlay) {
+            dark_score.or_else(|| game.screen.score(&f, cfg))
+        } else {
+            None
+        };
         if overlay {
-            baseline = true;
+            records.interrupt();
             game.vision.reset_prior();
-        } else if baseline {
-            let same_game = score_window.replace(session) == Some(session);
-            // A board from the previous game can flash until the first confirmed takeoff.
-            if pressed_button.is_none() {
-                let score = dark_score.or_else(|| game.screen.score(&f, cfg));
-                if same_game {
-                    records.resync_same_game(score);
-                } else {
-                    records.resync(score);
-                }
-            }
-            baseline = false
+        } else if score_window.is_none() {
+            score_window = Some(session);
+            records.resync(curr_score);
         }
-        let game_state = if d.piece.is_none() {
+        // A frozen previous board can pass both stability reads. Its score is
+        // evidence against a replay, never the new game's scoring baseline.
+        let stale = finished_board.is_some_and(|(score, previous)| {
+            curr_score == Some(score)
+                && pair.is_some_and(|(aim, _)| previous.is_none() || aim.confirmed(previous, cfg))
+        });
+        let game_state = if stale {
+            "waiting_new_board"
+        } else if d.piece.is_none() {
             "missing_piece"
         } else if pair.is_none() {
             "missing_target"
@@ -1404,10 +1437,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
+        let pair = pair.filter(|_| !stale);
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
-            if !overlay {
+            if !overlay && !stale {
                 game.vision.retry_piece();
             }
             attempts += 1;
@@ -1439,7 +1473,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
                 &f,
             );
-            let reason = if d.piece.is_some() {
+            let reason = if stale {
+                "重玩后仍是上一局的画面，请确认新棋盘已出现"
+            } else if d.piece.is_some() {
                 "已找到棋子，无法确认下一块平台"
             } else if cfg.b("piece_skin_shape_enabled") {
                 return Err("无法可靠识别人物或皮肤，已停止".into());
@@ -1452,7 +1488,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         missing_under_overlay = None;
         let piece = d.piece.as_ref().unwrap();
-        let curr_score = dark_score.or_else(|| game.screen.score(&f, cfg));
         let prev_frame = game
             .confirm_frame_scratch
             .valid()
@@ -1507,17 +1542,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 window = Some((w, g));
                 continue;
             }
-            ConfirmDecision::WaitRipple(_) => {
-                if ripple_wait_start.is_none() {
-                    ripple_wait_start = Some(now);
-                }
+            ConfirmDecision::WaitRipple(_, poll) => {
+                ripple_wait_start.get_or_insert(now);
                 previous_confirm = Some(ConfirmRecord {
                     aim,
                     score: curr_score,
                     captured_at: now,
                 });
                 copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                game.ctl.sleep(g, ms(65.).max(game.frame_period));
+                game.ctl.sleep(g, poll.max(game.frame_period));
                 window = Some((w, g));
                 continue;
             }
@@ -1526,7 +1559,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ripple_score
             }
         };
-        let (axis, along_dist, cross) =
+        let (_, along_dist, cross) =
             axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
         if along_dist <= 0.
             || along_dist < cfg.f("min_jump_dist_ratio") * f.width as f64 * 0.4
@@ -1591,6 +1624,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             cfg.f("press_duration_max_ms"),
         );
         records.open_log(o.worker)?;
+        if let Some(score) = curr_score {
+            if records.confirm_takeoff(score)? {
+                // Publish the previous jump's credit before a new jump ID can claim it.
+                let mut fields = records.fields();
+                fields["score"] = json!(score);
+                game.report("acquiring", fields);
+            }
+        }
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
         if remaining_runtime(game.ctl.clock()).is_zero() {
             break End::Finished("达到最长运行时间");
@@ -1617,8 +1658,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Only a sent jump proves that a new game started, not a lone stale board frame.
         pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
-        if let Some(score) = takeoff_score {
-            records.confirm_takeoff(score);
+        // A score advance across a gap breaks the combo. A lower reading
+        // cannot establish a different game without an explicit resume.
+        let resumed = score_window.replace(session) != Some(session);
+        if takeoff_score != records.prev && (resumed || takeoff_score > records.score_floor()) {
+            records.resync(takeoff_score);
         }
         let score_floor = records.score_floor();
         let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
@@ -1748,40 +1792,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             closed_loop
         };
-        let err = if landed.result == "landed" {
-            landed
-                .frame
-                .as_ref()
-                .zip(landed.detect.as_ref())
-                .and_then(|(after, d)| landing::error(&f, after, d, t, cfg, axis))
-        } else {
-            None
-        };
-        let dot_error = if let (Some((e, _, "mask")), Some(after), Some(piece)) = (
-            err,
-            landed.frame.as_ref(),
-            landed.detect.as_ref().and_then(|d| d.piece.as_ref()),
-        ) {
-            if cfg.f("center_dot_max_offset_px") > 0. {
-                match crate::vision::find_dot_near(
-                    after,
-                    piece.x - e * axis.0,
-                    piece.y,
-                    cfg.f("center_dot_landing_radius_px"),
-                    cfg,
-                ) {
-                    Ok(dot) => dot.map(|(x, y, _)| (piece.x - x) * axis.0 + (piece.y - y) * axis.1),
-                    Err(e) => {
-                        eprintln!("落地白点读取失败: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let measured = closed_loop.as_ref().filter(|cl| cl.reg_trusted);
+        let eligible = closed_loop
+            .as_ref()
+            .filter(|cl| sample_admitted(&cl.sample(actual_hold_ms)));
         if !o.calibrate && !o.bias_sweep {
             if let Some(cl) = &closed_loop {
                 residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, features);
@@ -1796,12 +1810,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if landed.result == "landed" {
             alive += 1;
             death_streak = 0;
-            if let Some((e, width, _)) = err {
+            if let Some(cl) = eligible {
                 if o.calibrate {
-                    calibration.push((hold, dist + e, dist, k))
+                    calibration.push((actual_hold_ms, cl.d_actual, cl.d_target, k));
                 }
-                if adaptive && e.abs() < width * 0.35 {
-                    ema = 0.55 * ema + 0.45 * e / dist.max(1.);
+                if adaptive && cl.along_err.abs() < t.top_width * 0.35 {
+                    ema = 0.55 * ema + 0.45 * cl.along_err / cl.d_target.max(1.);
                     let step = cfg.f("max_step_ratio");
                     k = (k * (1. + (-cfg.f("gamma") * ema).clamp(-step, step)))
                         .clamp(base * cfg.f("min_k_ratio"), base * cfg.f("max_k_ratio"));
@@ -1814,19 +1828,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else if landed.result == "dead" {
             alive = 0;
             death_streak += 1;
-            if adaptive {
-                let factor = if last_error.is_some_and(|e| e > 0.) {
-                    0.97
-                } else {
-                    1.03
-                };
-                k = (k * factor).clamp(base * cfg.f("min_k_ratio"), base * cfg.f("max_k_ratio"));
-                if death_streak >= 3 {
-                    k = best_k;
-                    death_streak = 0
-                }
+            if adaptive && death_streak >= 3 {
+                k = best_k;
+                death_streak = 0
             }
         }
+        finished_board = takeoff_score
+            .filter(|_| landed.result == "dead")
+            .map(|score| (score, Some(aim)));
         let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,
@@ -1872,21 +1881,35 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 eprintln!("{e}");
             }
         }
-        last_error = err.map(|e| e.0);
         let time = game.ctl.status(game.round_start, "playing");
-        let detail = landed.error.as_deref().unwrap_or("");
-        let bonus_detail = expected_bonus.zip(bonus_wait).map(|(points, waited)| {
-            let waited = waited.as_millis();
-            let space = if detail.is_empty() { "" } else { " " };
-            format!("{detail}{space}特殊方块预期+{points} 等待{waited}ms")
-        });
+        let [left, top, right, bottom] = w.client_rect;
+        let mut detail = format!(
+            "src={} size={}x{} from={:.1},{:.1} to={:.1},{:.1}",
+            piece.source,
+            right - left,
+            bottom - top,
+            piece.x,
+            piece.y,
+            t.x,
+            t.y
+        );
+        if let Some(error) = &landed.error {
+            detail.push(' ');
+            detail.push_str(error);
+        }
+        if let Some((points, waited)) = expected_bonus.zip(bonus_wait) {
+            detail.push_str(&format!(
+                " 特殊方块预期+{points} 等待{}ms",
+                waited.as_millis()
+            ));
+        }
         records.emit_extended(
             outcome,
             k_before,
             k,
             Some(dist),
             hold,
-            err,
+            measured.map(|cl| (cl.along_err, cl.d_actual, cl.method)),
             t.dot.is_some(),
             timing.bias_pct,
             game.vision.backend(),
@@ -1900,12 +1923,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ],
             cfg.f("center_hit_tolerance_px"),
             Some(t),
-            dot_error,
-            bonus_detail.as_deref().unwrap_or(detail),
+            measured
+                .filter(|cl| cl.method == "dot_truth")
+                .map(|cl| cl.along_err),
+            &detail,
             Some(actual_hold_ms),
             Some(jitter_ms),
-            closed_loop.as_ref().map(|c| c.along_err),
-            closed_loop.as_ref().map(|c| c.cross_err),
+            measured.map(|cl| cl.cross_err),
             applied_bonus,
         )?;
         last_progress = game.ctl.clock();
@@ -1954,22 +1978,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         acquisition = Instant::now();
-        if o.calibrate {
-            band_attempts += 1;
-            if outcome.result == "landed" {
-                band_ok += 1
-            }
-            if band_ok >= o.calib_per_band.max(1)
-                || band_attempts >= o.calib_per_band.max(1).saturating_mul(3)
-            {
-                band += 1;
-                band_ok = 0;
-                band_attempts = 0;
-                if band == o.calib_k_scales.len() {
-                    break End::Finished("标定采样完成");
-                }
-            }
-        }
         if outcome.result == "stopped" {
             break End::Stopped;
         }
@@ -2190,7 +2198,7 @@ mod tests {
         records.resync(Some(98));
         let (first, bonus) = records.judge_with_bonus("landed", Some(100), 32, Some(5));
         assert_eq!((first.hit, bonus), (Some(true), 0));
-        records.confirm_takeoff(105); // The previous platform paid its +5 before this press.
+        records.confirm_takeoff(105).unwrap(); // The previous platform paid its +5 before this press.
         let mut last = None;
         for _ in 0..2 {
             let read = LandingReadout::board(Some(105), records.score_floor());
@@ -2202,13 +2210,13 @@ mod tests {
         let (result, bonus) = records.judge_with_bonus("landed", Some(106), 32, Some(10));
         assert_eq!((result.hit, bonus, records.streak), (Some(false), 0, 0));
 
-        records.confirm_takeoff(116);
+        records.confirm_takeoff(116).unwrap();
         assert_eq!(records.judge("landed", Some(118), 32).hit, Some(true));
         assert_eq!(records.streak, 1);
 
         // A stable but unexplained HUD change cannot replace a good baseline.
         for reading in [121, 999, 8] {
-            records.confirm_takeoff(reading);
+            records.confirm_takeoff(reading).unwrap();
             assert_eq!(records.prev, Some(118));
         }
         assert_eq!(records.judge("landed", Some(122), 32).hit, Some(true));
@@ -2552,10 +2560,10 @@ mod tests {
                 }
             }
         }
-        assert!(matches!(
+        let during_ripple = |at| {
             evaluate_confirm_gate(
                 Some(prev),
-                t0 + Duration::from_millis(65),
+                t0 + Duration::from_millis(at),
                 aim,
                 Some(12),
                 true,
@@ -2566,27 +2574,17 @@ mod tests {
                 &row_bg,
                 0.5774,
                 Some(t0 + Duration::from_millis(65)),
-            ),
-            ConfirmDecision::WaitRipple(s) if s > 0.18
-        ));
-        // Bounded 600 ms wait budget eventually allows proceeding even if ripple persists.
-        assert!(matches!(
-            evaluate_confirm_gate(
-                Some(prev),
-                t0 + Duration::from_millis(700),
-                aim,
-                Some(12),
-                true,
-                Some(&frame),
-                &ripple_frame,
-                &piece,
-                &target,
-                &row_bg,
-                0.5774,
-                Some(t0 + Duration::from_millis(65)),
-            ),
-            ConfirmDecision::Confirmed(_)
-        ));
+            )
+        };
+        for (at, delay) in [(65, 65), (600, 65), (603, 62), (664, 60)] {
+            assert!(matches!(
+                during_ripple(at),
+                ConfirmDecision::WaitRipple(s, poll) if s > 0.18 && poll == Duration::from_millis(delay)
+            ));
+        }
+        for at in [665, 700] {
+            assert!(matches!(during_ripple(at), ConfirmDecision::Confirmed(_)));
+        }
         // Once ripple dissipates back to clean frame, confirms immediately.
         assert!(matches!(
             evaluate_confirm_gate(

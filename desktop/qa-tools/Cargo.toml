@@ -1,6 +1,6 @@
 [package]
 name = "jumpbot-qa"
-version = "2.0.1-rc.15"
+version = "2.0.1-rc.16"
 edition = "2021"
 publish = false
 

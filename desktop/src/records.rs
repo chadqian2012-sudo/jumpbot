@@ -41,6 +41,12 @@ pub(crate) fn is_base_award(points: i32, cap: i32) -> bool {
     points == 1 || ((2..=cap).contains(&points) && (points % 2 == 0 || points == cap))
 }
 
+struct PendingBonus {
+    total: i32,
+    streak: i32,
+    row: Option<(Vec<String>, usize)>,
+}
+
 pub(crate) struct Records {
     pub path: PathBuf,
     pub run_uid: String,
@@ -53,7 +59,7 @@ pub(crate) struct Records {
     /// Same-game lower bound, including across unreadable jumps.
     last_known_score: Option<i32>,
     /// Expected HUD total and combo if the last platform pays before the next press.
-    delayed_bonus: Option<(i32, i32)>,
+    delayed_bonus: Option<PendingBonus>,
     pub streak: i32,
     pub stalled: i32,
     best_streak: i32,
@@ -92,20 +98,48 @@ impl Records {
         // Seeing the pre-gap value again does not recover a missing jump's score.
         self.prev = score.filter(|_| self.prev.is_some() || score != self.last_known_score);
         self.last_known_score = score.or(self.last_known_score);
-        self.delayed_bonus = None;
         self.streak = 0;
-        self.stalled = 0;
+        self.interrupt();
     }
-    pub fn confirm_takeoff(&mut self, score: i32) {
-        if let Some((_, streak)) = self
-            .delayed_bonus
-            .take()
-            .filter(|&(total, _)| total == score)
-        {
-            self.prev = Some(score);
-            self.streak = streak;
-            self.update_bests(score);
+    /// A capture gap breaks pending observations, not a confirmed run of hits.
+    pub fn interrupt(&mut self) {
+        self.take_pending_bonus();
+        self.stalled = 0;
+        if self.prev.is_none() {
+            self.streak = 0;
         }
+    }
+    fn take_pending_bonus(&mut self) -> Option<PendingBonus> {
+        let pending = self.delayed_bonus.take()?;
+        // A +6/+16 with no verdict may have broken the streak. Only
+        // confirmed payment below can carry that combo into the next jump.
+        if pending.row.is_some() && self.recent.back().is_some_and(|last| last.hit.is_none()) {
+            self.streak = 0;
+        }
+        Some(pending)
+    }
+    pub fn confirm_takeoff(&mut self, score: i32) -> Result<bool> {
+        let Some(pending) = self.take_pending_bonus().filter(|p| p.total == score) else {
+            return Ok(false);
+        };
+        if let Some((row, label_len)) = pending.row {
+            let bonus = score - self.recent.back().unwrap().score.unwrap();
+            let file = self
+                .replace_last_row(row, label_len, score, bonus, pending.streak)
+                .map_err(|e| format!("无法补记奖励：{e}"))?;
+            self.writer = Some(Self::log_writer(file));
+            let last = self.recent.back_mut().unwrap();
+            last.score = Some(score);
+            if last.hit.is_none() && pending.streak > 0 {
+                last.hit = Some(true);
+                self.all.hits += 1;
+            }
+        }
+        self.prev = Some(score);
+        self.last_known_score = Some(score);
+        self.streak = pending.streak;
+        self.update_bests(score);
+        Ok(true)
     }
 
     fn update_bests(&mut self, score: i32) {
@@ -145,7 +179,6 @@ impl Records {
         let Some(start) = same_game_score(floor, takeoff_score) else {
             return self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus);
         };
-        self.confirm_takeoff(start);
         if self.prev != Some(start) {
             self.streak = 0;
         }
@@ -177,7 +210,11 @@ impl Records {
                 } else {
                     gain / 2 + gain % 2
                 };
-                self.delayed_bonus = now.checked_add(reward).map(|total| (total, streak_if_paid));
+                self.delayed_bonus = now.checked_add(reward).map(|total| PendingBonus {
+                    total,
+                    streak: streak_if_paid,
+                    row: None,
+                });
                 self.record_landing_score(now, true);
                 return (Outcome { result, score, hit }, 0);
             }
@@ -198,7 +235,7 @@ impl Records {
         let score = same_game_score(floor, score);
         let mut hit = None;
         let mut applied_bonus = 0;
-        self.delayed_bonus = None;
+        self.take_pending_bonus();
         if let ("landed", Some(now)) = (result, score) {
             let advanced = floor != Some(now);
             if advanced {
@@ -299,10 +336,16 @@ impl Records {
                         }
                     }
                     if (hit.is_some() || ambiguous_reward) && applied_bonus == 0 {
-                        let streak_if_paid = self.streak.saturating_add(i32::from(ambiguous_reward));
-                        self.delayed_bonus = expected
-                            .and_then(|bonus| now.checked_add(bonus))
-                            .map(|total| (total, streak_if_paid));
+                        let streak_if_paid =
+                            self.streak.saturating_add(i32::from(ambiguous_reward));
+                        self.delayed_bonus =
+                            expected
+                                .and_then(|bonus| now.checked_add(bonus))
+                                .map(|total| PendingBonus {
+                                    total,
+                                    streak: streak_if_paid,
+                                    row: None,
+                                });
                     }
                 } else {
                     self.streak = 0;
@@ -338,6 +381,51 @@ impl Records {
         data["run_uid"] = json!(self.run_uid);
         data
     }
+    fn log_writer<W: std::io::Write>(file: W) -> csv::Writer<W> {
+        csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(file)
+    }
+    fn replace_last_row(
+        &mut self,
+        mut row: Vec<String>,
+        label_len: usize,
+        score: i32,
+        bonus: i32,
+        streak: i32,
+    ) -> std::io::Result<fs::File> {
+        use std::io::{self, Read};
+        // An observer can always read the flushed row. Only replace our exact last record.
+        let mut log = fs::File::open(&self.path)?;
+        let mut old = Self::log_writer(Vec::new());
+        old.write_record(&row)?;
+        old.flush()?;
+        let mut next = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        let offset = log
+            .metadata()?
+            .len()
+            .saturating_sub(old.get_ref().len() as u64);
+        io::copy(&mut log.by_ref().take(offset), &mut next)?;
+        let mut tail = Vec::new();
+        log.read_to_end(&mut tail)?;
+        if &tail != old.get_ref() {
+            return Err(io::Error::other("日志已被修改"));
+        }
+        drop(log);
+        row[8] = score.to_string();
+        row[28] = bonus.to_string();
+        if streak > 0 {
+            row[9].replace_range(..label_len, &format!("[center x{streak}]"));
+            row[11] = "1".into();
+        }
+        let mut csv = Self::log_writer(&mut next);
+        csv.write_record(row)?;
+        csv.flush()?;
+        drop(csv);
+        // MoveFileEx cannot replace an open destination on Windows.
+        self.writer = None;
+        Ok(next.persist(&self.path)?)
+    }
     pub(crate) fn open_log(&mut self, worker: bool) -> Result<&mut csv::Writer<fs::File>> {
         if self.writer.is_none() {
             use std::io::Write;
@@ -345,9 +433,7 @@ impl Records {
             fs::create_dir_all(self.path.parent().unwrap()).map_err(failure)?;
             let mut file = fs::File::create_new(&self.path).map_err(failure)?;
             file.write_all(b"\xef\xbb\xbf").map_err(failure)?;
-            let mut writer = csv::WriterBuilder::new()
-                .terminator(csv::Terminator::CRLF)
-                .from_writer(file);
+            let mut writer = Self::log_writer(file);
             writer.write_record("index,timestamp,k_before,dist_px,hold_ms,k_after,error_px,result,score,note,achieved_px,center_hit,t_acquire_ms,t_landing_ms,t_score_ms,t_loop_ms,err_src,err_dot_px,aim_dot,bias_pct,mask_backend,pause_total_s,active_elapsed_s,pixel_center_hit,actual_hold_ms,jitter_ms,along_err_px,cross_err_px,bonus_delta".split(',')).map_err(|e| e.to_string())?;
             writer.flush().map_err(failure)?;
             self.writer = Some(writer);
@@ -381,7 +467,7 @@ impl Records {
     ) -> Result<()> {
         self.emit_extended(
             o, k, after, dist, hold, error, dot, bias, backend, pause, active, times, tol, target,
-            dot_error, detail, None, None, None, None, 0,
+            dot_error, detail, None, None, None, 0,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -405,7 +491,6 @@ impl Records {
         detail: &str,
         actual_hold_ms: Option<f64>,
         jitter_ms: Option<f64>,
-        along_err_px: Option<f64>,
         cross_err_px: Option<f64>,
         bonus_delta: i32,
     ) -> Result<()> {
@@ -415,6 +500,7 @@ impl Records {
             Some(false) => "[miss]".into(),
             None => "不可判定".into(),
         };
+        let label_len = note.len();
         if !detail.is_empty() {
             note.push(' ');
             note.push_str(detail)
@@ -423,7 +509,7 @@ impl Records {
             let [x, y, w, h] = t.bbox;
             note.push_str(&format!(" tb={x},{y},{w},{h} tw={:.0}", t.top_width))
         }
-        let err = error.map(|e| e.0);
+        let err = error.map(|(along, _, _)| along);
         let fmt = |v: Option<f64>| {
             v.filter(|a| a.is_finite())
                 .map(|a| format!("{a:.1}"))
@@ -445,7 +531,7 @@ impl Records {
             o.result.into(),
             o.score.map(|v| v.to_string()).unwrap_or_default(),
             note,
-            fmt(err.zip(dist).map(|(e, d)| d + e)),
+            fmt(error.map(|(_, achieved, _)| achieved)),
             o.hit.map(|b| u8::from(b).to_string()).unwrap_or_default(),
             format!("{:.0}", times[0]),
             format!("{:.0}", times[1]),
@@ -458,17 +544,21 @@ impl Records {
             backend.into(),
             pause.to_string(),
             active.to_string(),
-            err.map(|e| u8::from(e.abs() < tol).to_string())
+            err.zip(cross_err_px)
+                .map(|(along, cross)| u8::from(along.hypot(cross) < tol).to_string())
                 .unwrap_or_default(),
             fmt2(actual_hold_ms),
             fmt2(jitter_ms),
-            fmt(along_err_px),
+            fmt(err),
             fmt(cross_err_px),
             bonus_delta.to_string(),
         ];
         let w = self.open_log(false)?;
-        w.write_record(row).map_err(|e| e.to_string())?;
+        w.write_record(&row).map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
+        if let Some(pending) = &mut self.delayed_bonus {
+            pending.row = Some((row.into(), label_len));
+        }
         self.index += 1;
         self.all.add(o);
         self.recent.push_back(o);
@@ -537,7 +627,7 @@ mod tests {
         let mut r = Records::new(PathBuf::new());
         r.resync(Some(10));
         assert_eq!(r.judge("landed", Some(10), 32).hit, None);
-        r.confirm_takeoff(10);
+        r.confirm_takeoff(10).unwrap();
         assert_eq!(r.judge("landed", Some(14), 32).hit, None);
         assert_eq!(r.judge("landed", Some(15), 32).hit, Some(false));
 
@@ -545,7 +635,7 @@ mod tests {
         r.resync(Some(98));
         r.judge_with_bonus("landed", Some(100), 32, Some(5));
         r.judge("landed", None, 32);
-        r.confirm_takeoff(104);
+        r.confirm_takeoff(104).unwrap();
         let (outcome, bonus) = r.judge_with_bonus("landed", Some(110), 32, Some(5));
         assert_eq!((outcome.hit, bonus), (None, 0));
     }
@@ -737,7 +827,7 @@ mod tests {
         assert_eq!(o_post.hit, Some(true));
         assert_eq!(r_post.streak, 3);
         assert_eq!(b_post, 5);
-        r_post.confirm_takeoff(116);
+        r_post.confirm_takeoff(116).unwrap();
         assert_eq!(r_post.prev, Some(111)); // The +5 was already recorded.
 
         // 2) A single +6 total cannot distinguish a center from a +1 landing with +5 paid.
@@ -745,7 +835,7 @@ mod tests {
             let mut r = setup_streak_two();
             let (outcome, bonus) = r.judge_with_dwell("landed", Some(106), mid, 32, Some(5));
             assert_eq!((outcome.hit, bonus), (None, 0));
-            r.confirm_takeoff(111);
+            r.confirm_takeoff(111).unwrap();
             assert_eq!((r.prev, r.streak), (Some(111), 3));
             assert_eq!(r.fields()["best_life_score"], 111);
             assert_eq!(r.judge("landed", Some(112), 32).hit, Some(false));
@@ -760,7 +850,7 @@ mod tests {
         assert_eq!(r_miss.streak, 0);
         assert_eq!(b_miss, 0);
         r_miss.resync_same_game(Some(101));
-        r_miss.confirm_takeoff(106);
+        r_miss.confirm_takeoff(106).unwrap();
         assert_eq!(r_miss.prev, Some(101)); // Resume starts a new observation interval.
     }
     #[test]
@@ -801,7 +891,7 @@ mod tests {
             let (o, bonus) =
                 r.judge_live("landed", Some(single), Some(100), Some(single), 32, Some(reward));
             assert_eq!((o.score, o.hit, bonus), (Some(single), hit, 0));
-            r.confirm_takeoff(start);
+            r.confirm_takeoff(start).unwrap();
             assert_eq!((r.prev, r.streak), (Some(start), prior_streak));
             let (next, bonus) = r.judge_live("landed", Some(start + 1), Some(start), None, 32, None);
             assert_eq!((next.score, next.hit, bonus), (Some(start + 1), Some(false), 0));
@@ -822,7 +912,7 @@ mod tests {
             let now = Some(1000 + gain);
             let (o, bonus) = r.judge_live("landed", now, Some(1000), now, 32, Some(reward));
             assert_eq!((o.hit, bonus, r.streak), (hit, 0, streak));
-            r.confirm_takeoff(1000 + gain + reward);
+            r.confirm_takeoff(1000 + gain + reward).unwrap();
             assert_eq!(r.streak, after_payment);
         }
     }
@@ -880,6 +970,54 @@ mod tests {
         assert_eq!(b4, 0);
     }
     #[test]
+    fn delayed_credit_updates_only_the_previous_row_and_both_hit_counts() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Records::new(dir.path().to_owned());
+        r.resync(Some(0));
+        for (start, end, reward) in [(0, 2, None), (2, 6, None), (6, 12, Some(5)), (17, 18, None)] {
+            assert_eq!(r.confirm_takeoff(start)?, start == 17);
+            let (outcome, _) =
+                r.judge_live("landed", Some(end), Some(start), Some(end), 32, reward);
+            r.emit(
+                outcome,
+                2.61,
+                2.61,
+                None,
+                0.,
+                None,
+                false,
+                0.,
+                "cpu",
+                0.,
+                0.,
+                [0.; 4],
+                12.,
+                None,
+                None,
+                "verified, retained",
+            )?;
+        }
+        assert!(!r.confirm_takeoff(17)?);
+        let stats = r.fields();
+        assert_eq!(stats["hits"], 3);
+        assert_eq!(stats["recent100"]["hits"], 3);
+        assert_eq!(stats["misses"], 1);
+        assert_eq!(stats["unknown"], 0);
+        assert_eq!(stats["best_streak"], 3);
+        let rows = csv::Reader::from_path(&r.path)
+            .unwrap()
+            .records()
+            .collect::<csv::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            (&rows[2][8], &rows[2][9], &rows[2][11], &rows[2][28]),
+            ("17", "[center x3] verified, retained", "1", "5")
+        );
+        assert_eq!((&rows[3][8], &rows[3][11], &rows[3][28]), ("18", "0", "0"));
+        Ok(())
+    }
+    #[test]
     fn emit_extended_writes_telemetry_and_bonus_columns() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let mut r = Records::new(dir.path().into());
@@ -906,7 +1044,6 @@ mod tests {
             "",
             Some(521.68),
             Some(-0.32),
-            Some(1.4),
             Some(-0.7),
             bonus,
         )?;
@@ -929,7 +1066,9 @@ mod tests {
         );
         let row = csv.records().next().unwrap().unwrap();
         assert_eq!(&row[9], "[center x1]");
+        assert_eq!(&row[10], "201.4");
         assert_eq!(&row[11], "1");
+        assert_eq!(&row[23], "1");
         assert_eq!(&row[24], "521.68");
         assert_eq!(&row[25], "-0.32");
         assert_eq!(&row[26], "1.4");
