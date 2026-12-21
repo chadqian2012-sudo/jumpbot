@@ -103,24 +103,25 @@ impl Records {
     }
     /// A capture gap breaks pending observations, not a confirmed run of hits.
     pub fn interrupt(&mut self) {
-        self.delayed_bonus = None;
+        self.take_pending_bonus();
         self.stalled = 0;
         if self.prev.is_none() {
             self.streak = 0;
         }
     }
+    fn take_pending_bonus(&mut self) -> Option<PendingBonus> {
+        let pending = self.delayed_bonus.take()?;
+        // A +6/+16 with no verdict may have broken the streak. Only
+        // confirmed payment below can carry that combo into the next jump.
+        if pending.row.is_some() && self.recent.back().is_some_and(|last| last.hit.is_none()) {
+            self.streak = 0;
+        }
+        Some(pending)
+    }
     pub fn confirm_takeoff(&mut self, score: i32) -> Result<bool> {
-        let Some(pending) = self.delayed_bonus.take() else {
+        let Some(pending) = self.take_pending_bonus().filter(|p| p.total == score) else {
             return Ok(false);
         };
-        if score != pending.total {
-            // An unresolved +6/+16 might have broken the streak. Do not
-            // require the next ordinary hit to continue that unproven combo.
-            if pending.row.is_some() && self.recent.back().is_some_and(|last| last.hit.is_none()) {
-                self.streak = 0;
-            }
-            return Ok(false);
-        }
         if let Some((row, label_len)) = pending.row {
             let bonus = score - self.recent.back().unwrap().score.unwrap();
             let file = self
@@ -234,7 +235,7 @@ impl Records {
         let score = same_game_score(floor, score);
         let mut hit = None;
         let mut applied_bonus = 0;
-        self.delayed_bonus = None;
+        self.take_pending_bonus();
         if let ("landed", Some(now)) = (result, score) {
             let advanced = floor != Some(now);
             if advanced {
