@@ -466,7 +466,7 @@ impl Records {
     ) -> Result<()> {
         self.emit_extended(
             o, k, after, dist, hold, error, dot, bias, backend, pause, active, times, tol, target,
-            dot_error, detail, None, None, None, None, 0,
+            dot_error, detail, None, None, None, 0,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -490,7 +490,6 @@ impl Records {
         detail: &str,
         actual_hold_ms: Option<f64>,
         jitter_ms: Option<f64>,
-        along_err_px: Option<f64>,
         cross_err_px: Option<f64>,
         bonus_delta: i32,
     ) -> Result<()> {
@@ -509,7 +508,7 @@ impl Records {
             let [x, y, w, h] = t.bbox;
             note.push_str(&format!(" tb={x},{y},{w},{h} tw={:.0}", t.top_width))
         }
-        let err = error.map(|e| e.0);
+        let err = error.map(|(along, _, _)| along);
         let fmt = |v: Option<f64>| {
             v.filter(|a| a.is_finite())
                 .map(|a| format!("{a:.1}"))
@@ -531,7 +530,7 @@ impl Records {
             o.result.into(),
             o.score.map(|v| v.to_string()).unwrap_or_default(),
             note,
-            fmt(err.zip(dist).map(|(e, d)| d + e)),
+            fmt(error.map(|(_, achieved, _)| achieved)),
             o.hit.map(|b| u8::from(b).to_string()).unwrap_or_default(),
             format!("{:.0}", times[0]),
             format!("{:.0}", times[1]),
@@ -544,11 +543,12 @@ impl Records {
             backend.into(),
             pause.to_string(),
             active.to_string(),
-            err.map(|e| u8::from(e.abs() < tol).to_string())
+            err.zip(cross_err_px)
+                .map(|(along, cross)| u8::from(along.hypot(cross) < tol).to_string())
                 .unwrap_or_default(),
             fmt2(actual_hold_ms),
             fmt2(jitter_ms),
-            fmt(along_err_px),
+            fmt(err),
             fmt(cross_err_px),
             bonus_delta.to_string(),
         ];
@@ -1043,7 +1043,6 @@ mod tests {
             "",
             Some(521.68),
             Some(-0.32),
-            Some(1.4),
             Some(-0.7),
             bonus,
         )?;
@@ -1066,7 +1065,9 @@ mod tests {
         );
         let row = csv.records().next().unwrap().unwrap();
         assert_eq!(&row[9], "[center x1]");
+        assert_eq!(&row[10], "201.4");
         assert_eq!(&row[11], "1");
+        assert_eq!(&row[23], "1");
         assert_eq!(&row[24], "521.68");
         assert_eq!(&row[25], "-0.32");
         assert_eq!(&row[26], "1.4");

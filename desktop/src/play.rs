@@ -1,7 +1,8 @@
 use crate::{
     asset_dir,
     closed_loop::{
-        effective_jump_distance, measure_closed_loop, ClosedLoopResult, JumpDir, OnlineCalibrator,
+        effective_jump_distance, measure_closed_loop, sample_admitted, ClosedLoopResult, JumpDir,
+        OnlineCalibrator,
     },
     control::Controls,
     diag_bundle::{
@@ -1200,7 +1201,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     };
     let mut missing_under_overlay = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
-    let mut last_error = None;
     let mut acquisition = Instant::now();
     let mut pressed_button = None;
     let mut finished_board = None;
@@ -1231,7 +1231,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ripple_wait_start = None;
             attempts = 0;
             ema = 0.;
-            last_error = None;
             let timeout = if interrupted {
                 let t = cfg.f("startup_wait_s");
                 (t > 0.).then(|| sec(t))
@@ -1549,7 +1548,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ripple_score
             }
         };
-        let (axis, along_dist, cross) =
+        let (_, along_dist, cross) =
             axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
         if along_dist <= 0.
             || along_dist < cfg.f("min_jump_dist_ratio") * f.width as f64 * 0.4
@@ -1782,40 +1781,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             closed_loop
         };
-        let err = if landed.result == "landed" {
-            landed
-                .frame
-                .as_ref()
-                .zip(landed.detect.as_ref())
-                .and_then(|(after, d)| landing::error(&f, after, d, t, cfg, axis))
-        } else {
-            None
-        };
-        let dot_error = if let (Some((e, _, "mask")), Some(after), Some(piece)) = (
-            err,
-            landed.frame.as_ref(),
-            landed.detect.as_ref().and_then(|d| d.piece.as_ref()),
-        ) {
-            if cfg.f("center_dot_max_offset_px") > 0. {
-                match crate::vision::find_dot_near(
-                    after,
-                    piece.x - e * axis.0,
-                    piece.y,
-                    cfg.f("center_dot_landing_radius_px"),
-                    cfg,
-                ) {
-                    Ok(dot) => dot.map(|(x, y, _)| (piece.x - x) * axis.0 + (piece.y - y) * axis.1),
-                    Err(e) => {
-                        eprintln!("落地白点读取失败: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let measured = closed_loop.as_ref().filter(|cl| cl.reg_trusted);
+        let eligible = closed_loop
+            .as_ref()
+            .filter(|cl| sample_admitted(&cl.sample(actual_hold_ms)));
         if !o.calibrate && !o.bias_sweep {
             if let Some(cl) = &closed_loop {
                 residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, features);
@@ -1830,12 +1799,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if landed.result == "landed" {
             alive += 1;
             death_streak = 0;
-            if let Some((e, width, _)) = err {
+            if let Some(cl) = eligible {
                 if o.calibrate {
-                    calibration.push((hold, dist + e, dist, k))
+                    calibration.push((actual_hold_ms, cl.d_actual, cl.d_target, k));
+                    band_ok += 1;
                 }
-                if adaptive && e.abs() < width * 0.35 {
-                    ema = 0.55 * ema + 0.45 * e / dist.max(1.);
+                if adaptive && cl.along_err.abs() < t.top_width * 0.35 {
+                    ema = 0.55 * ema + 0.45 * cl.along_err / cl.d_target.max(1.);
                     let step = cfg.f("max_step_ratio");
                     k = (k * (1. + (-cfg.f("gamma") * ema).clamp(-step, step)))
                         .clamp(base * cfg.f("min_k_ratio"), base * cfg.f("max_k_ratio"));
@@ -1848,17 +1818,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else if landed.result == "dead" {
             alive = 0;
             death_streak += 1;
-            if adaptive {
-                let factor = if last_error.is_some_and(|e| e > 0.) {
-                    0.97
-                } else {
-                    1.03
-                };
-                k = (k * factor).clamp(base * cfg.f("min_k_ratio"), base * cfg.f("max_k_ratio"));
-                if death_streak >= 3 {
-                    k = best_k;
-                    death_streak = 0
-                }
+            if adaptive && death_streak >= 3 {
+                k = best_k;
+                death_streak = 0
             }
         }
         finished_board = takeoff_score
@@ -1909,21 +1871,35 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 eprintln!("{e}");
             }
         }
-        last_error = err.map(|e| e.0);
         let time = game.ctl.status(game.round_start, "playing");
-        let detail = landed.error.as_deref().unwrap_or("");
-        let bonus_detail = expected_bonus.zip(bonus_wait).map(|(points, waited)| {
-            let waited = waited.as_millis();
-            let space = if detail.is_empty() { "" } else { " " };
-            format!("{detail}{space}特殊方块预期+{points} 等待{waited}ms")
-        });
+        let [left, top, right, bottom] = w.client_rect;
+        let mut detail = format!(
+            "src={} size={}x{} from={:.1},{:.1} to={:.1},{:.1}",
+            piece.source,
+            right - left,
+            bottom - top,
+            piece.x,
+            piece.y,
+            t.x,
+            t.y
+        );
+        if let Some(error) = &landed.error {
+            detail.push(' ');
+            detail.push_str(error);
+        }
+        if let Some((points, waited)) = expected_bonus.zip(bonus_wait) {
+            detail.push_str(&format!(
+                " 特殊方块预期+{points} 等待{}ms",
+                waited.as_millis()
+            ));
+        }
         records.emit_extended(
             outcome,
             k_before,
             k,
             Some(dist),
             hold,
-            err,
+            measured.map(|cl| (cl.along_err, cl.d_actual, cl.method)),
             t.dot.is_some(),
             timing.bias_pct,
             game.vision.backend(),
@@ -1937,12 +1913,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ],
             cfg.f("center_hit_tolerance_px"),
             Some(t),
-            dot_error,
-            bonus_detail.as_deref().unwrap_or(detail),
+            measured
+                .filter(|cl| cl.method == "dot_truth")
+                .map(|cl| cl.along_err),
+            &detail,
             Some(actual_hold_ms),
             Some(jitter_ms),
-            closed_loop.as_ref().map(|c| c.along_err),
-            closed_loop.as_ref().map(|c| c.cross_err),
+            measured.map(|cl| cl.cross_err),
             applied_bonus,
         )?;
         last_progress = game.ctl.clock();
@@ -1993,9 +1970,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         acquisition = Instant::now();
         if o.calibrate {
             band_attempts += 1;
-            if outcome.result == "landed" {
-                band_ok += 1
-            }
             if band_ok >= o.calib_per_band.max(1)
                 || band_attempts >= o.calib_per_band.max(1).saturating_mul(3)
             {

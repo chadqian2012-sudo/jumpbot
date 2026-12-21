@@ -998,7 +998,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             k_a,
             dist,
             hold,
-            along_err.map(|e| (e, 80.0, "closed_loop")),
+            along_err.zip(dist).map(|(e, d)| (e, d + e, "closed_loop")),
             dot_used,
             0.0,
             backend_name,
@@ -1011,7 +1011,6 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             cat,
             Some(actual_hold),
             Some(jitter),
-            along_err,
             cross_err,
             applied_bonus,
         )

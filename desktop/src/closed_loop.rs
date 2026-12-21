@@ -92,6 +92,17 @@ pub(crate) struct CalibSample {
     pub reg_trusted: bool,
 }
 
+impl ClosedLoopResult {
+    pub(crate) fn sample(&self, actual_hold_ms: f64) -> CalibSample {
+        CalibSample {
+            d_actual: self.d_actual,
+            actual_hold_ms,
+            cross_err: self.cross_err,
+            reg_trusted: self.reg_trusted,
+        }
+    }
+}
+
 pub(crate) struct OnlineCalibrator {
     base_k: f64,
     base_b: f64,
@@ -154,15 +165,7 @@ impl OnlineCalibrator {
         res: &ClosedLoopResult,
         actual_hold_ms: f64,
     ) -> bool {
-        self.push(
-            dir,
-            CalibSample {
-                d_actual: res.d_actual,
-                actual_hold_ms,
-                cross_err: res.cross_err,
-                reg_trusted: res.reg_trusted,
-            },
-        )
+        self.push(dir, res.sample(actual_hold_ms))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -233,7 +236,7 @@ impl OnlineCalibrator {
     }
 }
 
-fn sample_admitted(s: &CalibSample) -> bool {
+pub(crate) fn sample_admitted(s: &CalibSample) -> bool {
     s.reg_trusted
         && s.d_actual.is_finite()
         && s.actual_hold_ms.is_finite()
