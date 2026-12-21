@@ -3677,12 +3677,14 @@ fn accept_skin(
     }
 }
 
-// The camera can settle by less than a pixel, leaving both rounded centers
-// unchanged. Measure horizontal motion separately on the head and the lid.
+// Keep the two edges separate. A change along just one side of a stationary
+// object can shift every row midpoint without any camera motion.
+const BOTTLE_ROWS: usize = 11;
+
 #[derive(Clone, Copy)]
 struct BottleView {
     aim: Aim,
-    rows: Option<[[f64; 9]; 2]>,
+    edges: Option<[[f64; BOTTLE_ROWS * 2]; 2]>,
 }
 
 impl BottleView {
@@ -3691,9 +3693,9 @@ impl BottleView {
             let (cx, cy) = (x.round() as usize, y.round() as usize);
             let radius = (width / 2.).ceil() as usize + 3;
             let pixels = frame.bgr.as_chunks::<3>().0;
-            let mut rows = [0.; 9];
-            for (i, center) in rows.iter_mut().enumerate() {
-                let y = cy.checked_sub(4)? + i;
+            let mut edges = [0.; BOTTLE_ROWS * 2];
+            for (i, pair) in edges.chunks_exact_mut(2).enumerate() {
+                let y = cy.checked_sub(BOTTLE_ROWS / 2)? + i;
                 let start = y * frame.width;
                 let row = pixels.get(start..start + frame.width)?;
                 let band = row.get(cx.checked_sub(radius)?..=cx + radius)?;
@@ -3708,18 +3710,18 @@ impl BottleView {
                 let edge = |inner: usize, outer: usize| {
                     let a = contrast(&band[inner]);
                     let t = (a - half) / (a - contrast(band.get(outer)?));
-                    Some(inner as f64 + t * (outer as f64 - inner as f64))
+                    Some((cx - radius + inner) as f64 + t * (outer as f64 - inner as f64))
                 };
-                *center = (cx - radius) as f64
-                    + (edge(left, left.checked_sub(1)?)? + edge(right, right + 1)?) * 0.5;
+                pair[0] = edge(left, left.checked_sub(1)?)?;
+                pair[1] = edge(right, right + 1)?;
             }
-            Some(rows)
+            Some(edges)
         };
         let head = profile(p.x, f64::from(p.bbox[1] + p.bbox[3] / 7), f64::from(p.bbox[2]));
         let lid = profile(b.x, b.y, b.top_width);
         Self {
             aim: Aim { piece: (p.x, p.y), target: (b.x, b.y) },
-            rows: head.zip(lid).map(|(h, l)| [h, l]),
+            edges: head.zip(lid).map(|(h, l)| [h, l]),
         }
     }
 
@@ -3731,15 +3733,17 @@ impl BottleView {
         let pawn_still = points_close(aim.piece, old.aim.piece, 0.5);
         let lid_still = points_close(aim.target, old.aim.target, 0.5);
         if pawn_still && lid_still {
-            let Some((rows, prior)) = self.rows.zip(old.rows) else { return false };
-            // A change on one scanline or on just one object is not a pan.
+            let Some((edges, prior)) = self.edges.zip(old.edges) else { return false };
             let [head, lid] = [0, 1].map(|i| {
-                let mut dx: [f64; 9] = std::array::from_fn(|j| rows[i][j] - prior[i][j]);
-                median_f64(&mut dx).unwrap()
+                let mut dx: [f64; BOTTLE_ROWS * 2] = std::array::from_fn(|j| edges[i][j] - prior[i][j]);
+                let shift = median_f64(&mut dx).unwrap();
+                // An even split between moving and stationary edges is insufficient.
+                if dx.iter().filter(|&&d| d * shift > 0.).count() > BOTTLE_ROWS { shift } else { 0. }
             });
-            return head.abs().min(lid.abs()) >= 1. / 32.
+            let smaller = head.abs().min(lid.abs());
+            return smaller >= 1. / 32.
                 && head.abs().max(lid.abs()) <= 0.5
-                && (head - lid).abs() <= head.abs().min(lid.abs());
+                && (head - lid).abs() <= smaller;
         }
         let old = old.aim;
         let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
