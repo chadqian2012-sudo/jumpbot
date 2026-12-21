@@ -1222,7 +1222,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Count every logged press, even when the landing caused a pause or a window change.
         if o.calibrate
             && (calibration.len() - first_sample >= per_band
-                || records.index - first_attempt >= per_band.saturating_mul(3))
+                || records.index - first_attempt >= (per_band as u64).saturating_mul(3))
         {
             band += 1;
             if band == o.calib_k_scales.len() {
