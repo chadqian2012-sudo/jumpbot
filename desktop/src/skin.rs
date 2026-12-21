@@ -1074,6 +1074,7 @@ impl Scene<'_> {
                 let strip = &line[left as usize..right as usize];
                 let far = line.len() - 3;
                 let agree = same_lab(&line[2], &line[far]);
+                let near_foot = row.abs_diff(body.br().y) <= 3;
                 let mut exposed = false;
                 for edge in [2, far] {
                     // An object may cover one margin. Never pool votes across sides.
@@ -1082,12 +1083,26 @@ impl Scene<'_> {
                         continue;
                     }
                     let bg = &line[edge];
-                    exposed |= strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+                    let visible =
+                        strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+                    exposed |= visible;
+                    // A background row across the foot is direct evidence of a gap.
+                    // A lone noisy pixel cannot bridge it, even on bright tape.
+                    if near_foot
+                        && visible
+                        && line[body.x as usize..body.br().x as usize]
+                            .iter()
+                            .filter(|p| !same_lab(p, bg))
+                            .count()
+                            <= 1
+                    {
+                        return None;
+                    }
 
                     // At a resampled foot, a thin gap can lose all exact background
                     // pixels. Require open flanks and a continuous break wider than
                     // half the support strip, allowing the contour to shift sideways.
-                    if row.abs_diff(body.br().y) <= 3
+                    if near_foot
                         && row >= 3
                         && row as usize + 3 < self.lab.rows
                         // The right edge is exclusive. Skip the first blended
