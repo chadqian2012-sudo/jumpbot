@@ -916,7 +916,7 @@ enum ConfirmDecision {
     NeedSecondFrame,
     ScoreChanged,
     VectorUnstable,
-    WaitRipple(f64),
+    WaitRipple(f64, Duration),
     Confirmed(f64),
 }
 
@@ -955,11 +955,13 @@ fn evaluate_confirm_gate(
         return ConfirmDecision::VectorUnstable;
     }
     let ripple = ripple_ring_score(prev_frame, curr_frame, piece, Some(target), row_bg, slope);
-    if ripple > 0.18
-        && ripple_wait_start
-            .is_none_or(|start| now.saturating_duration_since(start) < Duration::from_millis(600))
-    {
-        return ConfirmDecision::WaitRipple(ripple);
+    if ripple > 0.18 {
+        let elapsed = now.saturating_duration_since(ripple_wait_start.unwrap_or(now));
+        let remaining = Duration::from_millis(600).saturating_sub(elapsed);
+        if !remaining.is_zero() {
+            // The final poll must still provide a fresh confirmation frame.
+            return ConfirmDecision::WaitRipple(ripple, remaining.clamp(min_gap, ms(65.)));
+        }
     }
     ConfirmDecision::Confirmed(ripple)
 }
@@ -1529,17 +1531,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 window = Some((w, g));
                 continue;
             }
-            ConfirmDecision::WaitRipple(_) => {
-                if ripple_wait_start.is_none() {
-                    ripple_wait_start = Some(now);
-                }
+            ConfirmDecision::WaitRipple(_, poll) => {
+                ripple_wait_start.get_or_insert(now);
                 previous_confirm = Some(ConfirmRecord {
                     aim,
                     score: curr_score,
                     captured_at: now,
                 });
                 copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                game.ctl.sleep(g, ms(65.).max(game.frame_period));
+                game.ctl.sleep(g, poll.max(game.frame_period));
                 window = Some((w, g));
                 continue;
             }
@@ -2563,10 +2563,10 @@ mod tests {
                 }
             }
         }
-        assert!(matches!(
+        let during_ripple = |at| {
             evaluate_confirm_gate(
                 Some(prev),
-                t0 + Duration::from_millis(65),
+                t0 + Duration::from_millis(at),
                 aim,
                 Some(12),
                 true,
@@ -2577,27 +2577,17 @@ mod tests {
                 &row_bg,
                 0.5774,
                 Some(t0 + Duration::from_millis(65)),
-            ),
-            ConfirmDecision::WaitRipple(s) if s > 0.18
-        ));
-        // Bounded 600 ms wait budget eventually allows proceeding even if ripple persists.
-        assert!(matches!(
-            evaluate_confirm_gate(
-                Some(prev),
-                t0 + Duration::from_millis(700),
-                aim,
-                Some(12),
-                true,
-                Some(&frame),
-                &ripple_frame,
-                &piece,
-                &target,
-                &row_bg,
-                0.5774,
-                Some(t0 + Duration::from_millis(65)),
-            ),
-            ConfirmDecision::Confirmed(_)
-        ));
+            )
+        };
+        for (at, delay) in [(65, 65), (600, 65), (603, 62), (664, 60)] {
+            assert!(matches!(
+                during_ripple(at),
+                ConfirmDecision::WaitRipple(s, poll) if s > 0.18 && poll == Duration::from_millis(delay)
+            ));
+        }
+        for at in [665, 700] {
+            assert!(matches!(during_ripple(at), ConfirmDecision::Confirmed(_)));
+        }
         // Once ripple dissipates back to clean frame, confirms immediately.
         assert!(matches!(
             evaluate_confirm_gate(
