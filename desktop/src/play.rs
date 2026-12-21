@@ -86,7 +86,7 @@ struct Game<'a> {
     mode: CaptureMode,
     frame_period: Duration,
     round_start: Option<Duration>,
-    observed_window: Option<(u64, isize, u32)>,
+    observed_window: Option<(u64, Window)>,
     status: Value,
 }
 fn copy_frame_into(src: &Frame, dst: &mut Frame) {
@@ -147,9 +147,11 @@ impl Game<'_> {
             let now = self.ctl.wait_clock();
             let choice = Window::find(self.c, self.o.background)?;
             let missing = choice.selected.is_none() && !choice.multiple;
-            if missing {
-                self.observed_window = None;
-            } else {
+            // A minimized or temporarily untitled game still owns its handle.
+            // Its disappearance from the list must not activate another game.
+            self.observed_window
+                .take_if(|(generation, old)| *generation != g || !old.same_instance_exists());
+            if !missing {
                 wait = now;
             }
             let elapsed = now.saturating_sub(wait);
@@ -157,18 +159,23 @@ impl Game<'_> {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
-                // A focus loss can re-enter gate without a new window or a resume.
-                let id = (g, w.hwnd, w.pid);
-                let arrived = self.observed_window.replace(id) != Some(id);
+                let arrived = self.observed_window.is_none();
                 let foreground = self.o.background
                     || w.is_foreground()
                     || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
+                if self
+                    .observed_window
+                    .as_ref()
+                    .is_none_or(|(_, old)| foreground && !same_window(old, &w))
+                {
+                    self.observed_window = Some((g, w.clone()));
+                }
                 drop(guard);
                 self.status["window"] = json!({
                     "pid":w.pid, "exe":w.exe, "title":w.title, "hwnd":w.hwnd, "client":w.client_rect
                 });
                 if foreground {
-                    let id = (id, w.client_rect);
+                    let id = (g, w.hwnd, w.pid, w.client_rect);
                     let (old, start) = countdown.get_or_insert((id, Instant::now()));
                     if *old != id {
                         *old = id;
