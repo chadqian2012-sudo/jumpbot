@@ -3677,12 +3677,83 @@ fn accept_skin(
     }
 }
 
+// The camera can settle by less than a pixel, leaving both rounded centers
+// unchanged. Measure horizontal motion separately on the head and the lid.
+#[derive(Clone, Copy)]
+struct BottleView {
+    aim: Aim,
+    rows: Option<[[f64; 9]; 2]>,
+}
+
+impl BottleView {
+    fn new(frame: &Frame, bg: &[u8], p: &Piece, b: &Block) -> Self {
+        let profile = |x: f64, y: f64, width: f64| {
+            let (cx, cy) = (x.round() as usize, y.round() as usize);
+            let radius = (width / 2.).ceil() as usize + 3;
+            let pixels = frame.bgr.as_chunks::<3>().0;
+            let mut rows = [0.; 9];
+            for (i, center) in rows.iter_mut().enumerate() {
+                let y = cy.checked_sub(4)? + i;
+                let start = y * frame.width;
+                let row = pixels.get(start..start + frame.width)?;
+                let band = row.get(cx.checked_sub(radius)?..=cx + radius)?;
+                let sky = row_bg_bgr_at(frame, bg, y);
+                let contrast = |&pixel: &[u8; 3]| f64::from(bg_dist(pixel, sky));
+                // Interpolate each edge at half contrast. Background noise outside
+                // the edges must not shift the center of a stationary object.
+                let half = band.iter().map(contrast).fold(0., f64::max) * 0.5;
+                let inside = |pixel: &[u8; 3]| contrast(pixel) >= half;
+                let left = band.iter().position(inside)?;
+                let right = band.iter().rposition(inside)?;
+                let edge = |inner: usize, outer: usize| {
+                    let a = contrast(&band[inner]);
+                    let t = (a - half) / (a - contrast(band.get(outer)?));
+                    Some(inner as f64 + t * (outer as f64 - inner as f64))
+                };
+                *center = (cx - radius) as f64
+                    + (edge(left, left.checked_sub(1)?)? + edge(right, right + 1)?) * 0.5;
+            }
+            Some(rows)
+        };
+        let head = profile(p.x, f64::from(p.bbox[1] + p.bbox[3] / 7), f64::from(p.bbox[2]));
+        let lid = profile(b.x, b.y, b.top_width);
+        Self {
+            aim: Aim { piece: (p.x, p.y), target: (b.x, b.y) },
+            rows: head.zip(lid).map(|(h, l)| [h, l]),
+        }
+    }
+
+    fn moved_with(&self, old: Self, cfg: &Config) -> bool {
+        let aim = self.aim;
+        if !aim.confirmed(Some(old.aim), cfg) || !aim.vector_stable(old.aim, 1.) {
+            return false;
+        }
+        let pawn_still = points_close(aim.piece, old.aim.piece, 0.5);
+        let lid_still = points_close(aim.target, old.aim.target, 0.5);
+        if pawn_still && lid_still {
+            let Some((rows, prior)) = self.rows.zip(old.rows) else { return false };
+            // A change on one scanline or on just one object is not a pan.
+            let [head, lid] = [0, 1].map(|i| {
+                let mut dx: [f64; 9] = std::array::from_fn(|j| rows[i][j] - prior[i][j]);
+                median_f64(&mut dx).unwrap()
+            });
+            return head.abs().min(lid.abs()) >= 1. / 32.
+                && head.abs().max(lid.abs()) <= 0.5
+                && (head - lid).abs() <= head.abs().min(lid.abs());
+        }
+        let old = old.aim;
+        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
+        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
+        !pawn_still && !lid_still && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
+    }
+}
+
 pub struct Vision {
     cfg: Config,
     pub masks: crate::masks::Masks,
     templates: Vec<crate::template::PieceTemplate>,
     prior: Option<Piece>,
-    unmarked_bottle: Option<Aim>,
+    unmarked_bottle: Option<BottleView>,
     streak: i32,
     last_target_diag: Option<TargetDiagnostics>,
     region_scratch: RegionScratch,
@@ -3909,7 +3980,7 @@ impl Vision {
             ];
             match selection {
                 _ if prior_lid.is_some_and(|old| {
-                    let same_board = points_close(old.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
+                    let same_board = points_close(old.aim.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
                     let lid = match &selection {
                         TargetSelection::UnmarkedBottle(block) => Some(block),
                         TargetSelection::Found { block, .. }
@@ -3917,7 +3988,7 @@ impl Vision {
                         _ => None,
                     };
                     same_board && !lid.is_some_and(|b| {
-                        points_close(old.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
+                        points_close(old.aim.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
                     })
                 }) => {
                     // On the same board another object cannot replace the obscured cap.
@@ -3926,19 +3997,10 @@ impl Vision {
                     d.target = None;
                 }
                 TargetSelection::UnmarkedBottle(block) => {
-                    let aim = Aim { piece: (p.x, p.y), target: (block.x, block.y) };
                     // A single erased marker can be pixel-identical to an unmarked lid.
-                    // Require the pawn and intact bottle to move together between captures.
-                    let corroborated = prior_lid.is_some_and(|old| {
-                        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
-                        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
-                        aim.confirmed(Some(old), &self.cfg)
-                            && aim.vector_stable(old, 1.)
-                            && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
-                            && !points_close(aim.piece, old.piece, 0.5)
-                            && !points_close(aim.target, old.target, 0.5)
-                    });
-                    self.unmarked_bottle = if corroborated { prior_lid } else { Some(aim) };
+                    let view = BottleView::new(frame, row_bg, p, &block);
+                    let corroborated = prior_lid.is_some_and(|old| view.moved_with(old, &self.cfg));
+                    self.unmarked_bottle = if corroborated { prior_lid } else { Some(view) };
                     d.ambiguous_target = !corroborated;
                     d.target = corroborated.then_some(block);
                     if corroborated {
@@ -4599,6 +4661,24 @@ mod tests {
         }
         vision.reset_prior();
         assert!(vision.detect(&settled).unwrap().target.is_none());
+
+        // Shift by 1/8 pixel. The lid alone cannot establish camera motion.
+        let mut shifted = settled.clone();
+        for row in shifted.bgr.chunks_exact_mut(settled.width * 3) {
+            for x in (3..row.len()).rev() {
+                row[x] = ((7 * u16::from(row[x]) + u16::from(row[x - 3]) + 4) / 8) as u8;
+            }
+        }
+        let mut lid_only = settled.clone();
+        for y in 470..600 {
+            let band = (y * settled.width + 60) * 3..(y * settled.width + 200) * 3;
+            lid_only.bgr[band.clone()].copy_from_slice(&shifted.bgr[band]);
+        }
+        assert!(vision.detect(&lid_only).unwrap().target.is_none());
+        vision.reset_prior();
+        assert!(vision.detect(&settled).unwrap().target.is_none());
+        let lid = vision.detect(&shifted).unwrap().target.unwrap();
+        assert!(lid.dot.is_none() && (lid.x - 154.76).hypot(lid.y - 490.43) < 1.);
     }
 
     #[test]
