@@ -1274,9 +1274,10 @@ fn strip_ground_shadow(
             let scan_l = start.saturating_sub(2).max(bx);
             let scan_r = (end + 2).min(bx + bw);
             let in_piece_y = has_piece_overlap && y >= skip_y0 && y <= skip_y1;
-            (scan_l..scan_r).any(|x| {
-                !(in_piece_y && x >= skip_x0 && x <= skip_x1) && piece_mask[row_off + x] != 0
-            })
+            // A single blended edge pixel cannot establish a label.
+            let label = |x| !(in_piece_y && x >= skip_x0 && x <= skip_x1)
+                && piece_mask[row_off + x] != 0;
+            (scan_l + 1..scan_r).any(|x| label(x - 1) && label(x))
         })
     } else {
         false
