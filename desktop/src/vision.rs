@@ -3481,6 +3481,10 @@ pub(crate) fn ripple_ring_score(
 
     let mut max_score = 0.0f64;
     const N_ANG: usize = 36;
+    let directions: [_; N_ANG] = std::array::from_fn(|k| {
+        let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
+        (theta.cos(), theta.sin())
+    });
     for r_base in (24..=128).step_by(4) {
         let rx = r_base as f64 * scale_x;
         let ry = rx * slope;
@@ -3491,10 +3495,7 @@ pub(crate) fn ripple_ring_score(
         let mut sector_hits = 0usize;
         let mut facing_hit = false;
 
-        for k in 0..N_ANG {
-            let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
-            let ca = theta.cos();
-            let sa = theta.sin();
+        for &(ca, sa) in &directions {
             let fx = piece.x + rx * ca;
             let fy = piece.y + ry * sa;
             if fx < 1.0 || fy < 1.0 || fx >= (w - 1) as f64 || fy >= (h - 1) as f64 {
@@ -3566,10 +3567,12 @@ pub(crate) fn ripple_ring_score(
                 0.0
             };
             max_score = max_score.max(static_ratio).max(temporal_ratio).max(sector_ratio);
+            if max_score == 1.0 {
+                return max_score;
+            }
         }
     }
-
-    max_score.clamp(0.0, 1.0)
+    max_score
 }
 
 fn piece_templates() -> Result<Vec<crate::template::PieceTemplate>, String> {
