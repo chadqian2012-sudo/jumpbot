@@ -926,7 +926,9 @@ mod tests {
         assert_eq!(agent.history_len(), 0);
 
         cl.cross_err = 0.0;
-        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 100., 208., 100., 208.] {
+        // The initial fit covers 136. Expanding to 208 puts 172 in the
+        // interior too, where validation can see the learned correction.
+        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 208., 172., 208.] {
             cl.d_actual = d;
             agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
         }
@@ -936,7 +938,8 @@ mod tests {
         assert_eq!(agent.source_counts(), (0, 2));
 
         cl.method = "target_track";
-        let first = agent.observe_landing(&mut calibrator, dir, &cl, 440.0, features).unwrap();
+        cl.d_actual = 172.0;
+        let first = agent.observe_landing(&mut calibrator, dir, &cl, 368.0, features).unwrap();
         assert!(!first.evaluated);
         assert_eq!(first.sample_count, 1);
         assert_eq!(*calibrator.params(dir), crate::closed_loop::DirParams { d_max: 208.0, ..previous });

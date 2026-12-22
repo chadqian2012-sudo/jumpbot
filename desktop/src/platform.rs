@@ -219,7 +219,14 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
     };
     let id = pid(hwnd);
     let exe = executable(id);
-    if id != 0 && exe.to_lowercase().contains(&search.exe_hint) {
+    // A name or path hint must reach the executable, not just a parent directory.
+    let path = exe.to_lowercase();
+    let file_start = path.rfind(['\\', '/']).map_or(0, |i| i + 1);
+    if id != 0
+        && path
+            .rfind(search.exe_hint.as_str())
+            .is_some_and(|i| i + search.exe_hint.len() > file_start)
+    {
         search.matches.push(Window {
             hwnd: hwnd as isize,
             pid: id,
@@ -1988,6 +1995,12 @@ mod tests {
             assert_ne!(DestroyWindow(second), 0);
             let single = Window::find(&lookup, false).unwrap();
             assert_eq!(single.selected.unwrap().handle(), hwnd);
+            let (directory, filename) = window.exe.rsplit_once('\\').unwrap();
+            lookup.0["window_exe_hint"] = directory.into();
+            assert!(Window::find(&lookup, true).unwrap().selected.is_none());
+            lookup.0["window_exe_hint"] = filename.into();
+            let by_name = Window::find(&lookup, true).unwrap();
+            assert_eq!(by_name.selected.unwrap().handle(), hwnd);
             ShowWindow(hwnd, SW_HIDE);
             assert!(window.same_instance_exists());
             assert_eq!(window.still_current(), Ok(false));

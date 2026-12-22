@@ -1,7 +1,7 @@
 use crate::{
     landing,
     regions::{Mask, Regions},
-    vision::{axis_components, face_center, find_dot_near, Block, Detection, Piece},
+    vision::{axis_components, face_center, landing_marker, Block, Detection, Piece},
     Config, Frame,
 };
 
@@ -37,7 +37,6 @@ impl JumpDir {
 pub(crate) struct DirParams {
     pub k: f64,
     pub b: f64,
-    pub q: f64,
     pub d_min: f64,
     pub d_max: f64,
     pub promoted: bool,
@@ -48,7 +47,6 @@ impl DirParams {
         Self {
             k: base_k,
             b: base_b,
-            q: 0.0,
             d_min: 0.0,
             d_max: 0.0,
             promoted: false,
@@ -57,11 +55,14 @@ impl DirParams {
 }
 
 pub(crate) fn predict_charge_ms(params: &DirParams, d: f64, base_k: f64, base_b: f64) -> f64 {
-    if params.promoted && (params.d_min..=params.d_max).contains(&d) {
-        params.k * d + params.b + params.q * (d - 260.0).powi(2)
-    } else {
-        base_k * d + base_b
+    let base = base_k * d + base_b;
+    if !params.promoted || !(params.d_min..=params.d_max).contains(&d) {
+        return base;
     }
+    // Meet the baseline at both ends. The correction changes more slowly
+    // than the baseline, so a longer jump still needs a longer press.
+    let margin = (d - params.d_min).min(params.d_max - d) * (0.8 * base_k);
+    (params.k * d + params.b).clamp(base - margin, base + margin)
 }
 
 /// E2: Bounded 2D Euclidean lateral off-center takeoff compensation.
@@ -217,7 +218,6 @@ impl OnlineCalibrator {
         let candidate = DirParams {
             k: k_cand,
             b: b_cand,
-            q: 0.0,
             d_min,
             d_max,
             promoted: true,
@@ -434,17 +434,17 @@ pub(crate) fn measure_closed_loop(
         return untrusted_result(d_target, 0.0, 0.0, (p1.x - t0.x, p1.y - t0.y));
     }
 
-    // Strategy 1: Landing white dot ground truth (no +38 px bias).
-    if let Some(res) = try_dot_truth(after, t0, p1, d_target, u_hat, v_hat, cfg) {
-        return res;
-    }
-
-    // Strategy 2: Static background corner / local 17x17 ZNCC patch registration.
+    // Register the scene before considering anything bright near the pawn.
+    // The landing ripple often covers the marker and creates bright crescents.
     if let Some(res) = try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg) {
         return res;
     }
 
-    // Strategy 3: Old target t0 -> new foot platform C1 tracking (uniform backgrounds).
+    if let Some(res) = try_dot_truth(after, t0, p1, d_target, u_hat, v_hat, cfg) {
+        return res;
+    }
+
+    // Track the old target on uniform backgrounds.
     if let Some(res) = try_target_track(
         before, after, t0, p1, d1, bg1, d_target, u_hat, v_hat, cfg,
     ) {
@@ -485,28 +485,7 @@ fn try_dot_truth(
     v_hat: (f64, f64),
     cfg: &Config,
 ) -> Option<ClosedLoopResult> {
-    let radius = cfg.f("center_dot_landing_radius_px");
-    if radius <= 0.0 {
-        return None;
-    }
-    let (dot_x, dot_y, area) = find_dot_near(after, p1.x, p1.y, radius, cfg).ok()??;
-    if area < cfg.f("center_dot_min_area").ceil() as i32 {
-        return None;
-    }
-    if dot_y <= cfg.f("top_bar_ratio") * after.height as f64 {
-        return None;
-    }
-    // Reject decorative highlights high on the pawn's head.
-    if p1.bbox[3] >= 20 {
-        let head_limit = f64::from(p1.bbox[1]) + 0.45 * f64::from(p1.bbox[3]);
-        if dot_y < head_limit
-            && (f64::from(p1.bbox[0]) - 2.0..=f64::from(p1.bbox[0] + p1.bbox[2]) + 2.0)
-                .contains(&dot_x)
-        {
-            return None;
-        }
-    }
-    let c1 = (dot_x, dot_y);
+    let c1 = landing_marker(after, p1, cfg)?;
     let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     if cross_err.abs() >= 20.0 {
         return None;
@@ -642,8 +621,21 @@ fn try_background_zncc(
     let s_b = (cfg.at("score_roi", 3) * h as f64).ceil() as isize;
     mark_rect(&mut excl_before, w, h, s_l, s_t, s_r, s_b);
 
-    // Mask out p0.bbox (+12 px) and t0.bbox (+12 px).
-    for bbox in [p0.bbox, t0.bbox] {
+    // A shadow can join two platforms. Keep scenery beyond the landing face
+    // available for registration, with the usual margin around the face.
+    let mut footprint = t0.bbox;
+    let half = (t0.top_width * 0.5).ceil() as i32;
+    if half > 0 && half < footprint[2] / 2 {
+        footprint[0] = t0.x.round() as i32 - half;
+        footprint[2] = 2 * half;
+    }
+    // A landed pawn hides the face. The printed wall below it still moves
+    // with the camera, and may carry the only visible corners on a long jump.
+    let bottom = (t0.y + f64::from(half) * cfg.f("axis_slope")).ceil() as i32;
+    if bottom > footprint[1] {
+        footprint[3] = footprint[3].min(bottom - footprint[1]);
+    }
+    for bbox in [p0.bbox, footprint] {
         if bbox[2] > 0 && bbox[3] > 0 {
             mark_rect(
                 &mut excl_before,
@@ -700,10 +692,18 @@ fn try_background_zncc(
         return None;
     }
 
+    let expected_cam_x = (p1.x - t0.x).round() as isize;
+    let expected_cam_y = (p1.y - t0.y).round() as isize;
     let step = 3usize;
     for cy in (y_lo..y_hi).step_by(step) {
+        if !(y_lo as isize..y_hi as isize).contains(&(cy as isize + expected_cam_y)) {
+            continue;
+        }
         let gy_cell = ((cy - y_lo) * GRID_Y / (y_hi - y_lo).max(1)).min(GRID_Y - 1);
         for cx in (x_lo..x_hi).step_by(step) {
+            if !(x_lo as isize..x_hi as isize).contains(&(cx as isize + expected_cam_x)) {
+                continue;
+            }
             if sat_sum_u32(
                 &sat_excl,
                 stride,
@@ -747,15 +747,17 @@ fn try_background_zncc(
             if grad_energy < MIN_GRAD_ENERGY || var_i < 4.0 {
                 continue;
             }
+            // A long edge can match almost perfectly at many offsets along
+            // its length. Rank corners by their weaker gradient direction.
             let min_eig = 0.5 * ((sxx + syy) - (sxx - syy).hypot(2.0 * sxy)) / PATCH_N;
-            if min_eig < 3.0 {
+            if min_eig < 3.0 || min_eig < 0.04 * grad_energy {
                 continue;
             }
             let gx_cell = ((cx - x_lo) * GRID_X / (x_hi - x_lo).max(1)).min(GRID_X - 1);
             cell_lists[gy_cell * GRID_X + gx_cell].push(PatchCandidate {
                 cx,
                 cy,
-                score: min_eig + 0.1 * grad_energy,
+                score: min_eig,
             });
         }
     }
@@ -836,10 +838,6 @@ fn try_background_zncc(
     }
     let sat_excl_a = build_sat_u32(&excl_after, w, h);
     let (sat_a, sat_a2) = build_sat_f64(&gray_a, w, h);
-
-    // IMPORTANT: Center search +-56 px around expected_cam = (p1.x - t0.x, p1.y - t0.y).
-    let expected_cam_x = (p1.x - t0.x).round() as isize;
-    let expected_cam_y = (p1.y - t0.y).round() as isize;
 
     let mut patch_norm = [0.0f64; 289];
     struct Match {
@@ -1007,16 +1005,10 @@ fn try_background_zncc(
     let med_dx = median_f64(&mut dxs);
     let med_dy = median_f64(&mut dys);
 
-    let mut dists: Vec<f64> = matches
-        .iter()
-        .map(|m| (m.dx - med_dx).hypot(m.dy - med_dy))
-        .collect();
-    let init_mad = 1.4826 * median_f64(&mut dists);
-    let inlier_gate = (3.0 * init_mad).max(3.5);
-
+    // Wrong matches must not widen their own acceptance region.
     let inliers: Vec<&Match> = matches
         .iter()
-        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= inlier_gate)
+        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= 3.5)
         .collect();
     if inliers.len() < 4 {
         return None;
@@ -1821,6 +1813,16 @@ mod tests {
         assert!((below - 2.61 * 90.0).abs() < 1e-6);
         let above = cal2.predict(JumpDir::Right, 340.0);
         assert!((above - 2.61 * 340.0).abs() < 1e-6);
+
+        // Check both signs of a nonzero offset, including the exact endpoints.
+        for b in [-24., 24.] {
+            let predict = |d| predict_charge_ms(&DirParams { k: 2.61, b, ..*p }, d, 2.61, 0.);
+            for d in [p.d_min, p.d_max] {
+                assert_eq!(predict(d), 2.61 * d);
+                let span = predict(d + 0.01) - predict(d - 0.01);
+                assert!(span > 0. && span < 0.1);
+            }
+        }
 
         // Case 4: Slope outside +-20% of base_k is rejected.
         let mut cal3 = OnlineCalibrator::new(2.61, 0.0);
