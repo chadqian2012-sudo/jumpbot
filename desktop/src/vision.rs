@@ -2615,12 +2615,12 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
                 if x.abs_diff(cx) > r {
                     return bg_dist(p, bg) <= 2;
                 }
-                // Resampling blends a slit with the disc. A small shift in
-                // brightness is compatible with sky, a change in hue is not.
+                // White edges can brighten a gap during resizing. Limit
+                // darkening to the same tolerance as a change in hue.
                 let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
                 delta.sort_unstable();
-                if delta[1].abs() <= 8 {
-                    return delta[2] - delta[0] <= 6;
+                if delta[1] <= 8 {
+                    return delta[2].max(0) - delta[0] <= 6;
                 }
                 // A slit can straddle two rows after scaling. Both must be
                 // closer to the background than to the surrounding bright disc.
