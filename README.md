@@ -503,8 +503,8 @@ NVIDIA 与 Intel 各自穷举全部 16,777,216 种 BGR 颜色，HSV 逐通道与
 完整加速版沿用原 jumpbot 安装身份，轻量版安装到 `jumpbot-portable`。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor full -Version 1.1 -PayloadDir "D:\Codex Workspace\jumpbot\dist-accelerated\jumpbot" -OutputDir "D:\Codex Workspace\jumpbot\installer-accelerated"
-powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor portable -Version 1.1 -PayloadDir "D:\Codex Workspace\jumpbot\dist-portable\jumpbot" -OutputDir "D:\Codex Workspace\jumpbot\installer-portable"
+powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor full -Version 1.1 -PayloadDir ".\dist-accelerated\jumpbot" -OutputDir ".\installer-accelerated"
+powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor portable -Version 1.1 -PayloadDir ".\dist-portable\jumpbot" -OutputDir ".\installer-portable"
 ```
 
 OpenCL 的平台和驱动要求参考 [Khronos OpenCL](https://www.khronos.org/opencl/)，
@@ -549,14 +549,14 @@ HSV 使用 OpenCV `RGB2HSV_b` 的整数查表和舍入规则；只上传 BGR 和
 复现命令（全程禁止真实游戏输入）：
 
 ```powershell
-& "D:\Codex Workspace\.venv\Scripts\python.exe" tools\bench_cuda.py --reference fdfcd9b --verify-hsv --out build\cuda_benchmark.json
+& "..\.venv\Scripts\python.exe" tools\bench_cuda.py --reference fdfcd9b --verify-hsv --out build\cuda_benchmark.json
 ```
 
 详细数据（含配置、源码 SHA256、逐帧指纹）：`build/cuda_benchmark.json`。
 单独打包以保留旧版运行数据：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build_app.ps1 -DistRoot "D:\Codex Workspace\jumpbot\dist-cuda" -WorkRoot "D:\Codex Workspace\jumpbot\build\cuda"
+powershell -ExecutionPolicy Bypass -File tools\build_app.ps1 -DistRoot ".\dist-cuda" -WorkRoot ".\build\cuda"
 ```
 
 优化版入口：`dist-cuda/jumpbot/run_long.bat`，自检：`dist-cuda/jumpbot/selftest.bat`。
@@ -707,7 +707,7 @@ powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1
 运行一轮 500 跳：
 
 ```powershell
-& "D:\Codex Workspace\.venv\Scripts\python.exe" "D:\Codex Workspace\jumpbot\jumpbot.py" --max-jumps 500
+& "..\.venv\Scripts\python.exe" ".\jumpbot.py" --max-jumps 500
 ```
 
 一轮约 20~25 分钟（每跳 2~3 秒）。中途按 `F8` 可随时安全停止。
@@ -716,22 +716,22 @@ powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1
 
 | 项目 | 值 |
 | --- | --- |
-| 虚拟环境 | `D:\Codex Workspace\.venv`（基于 Codex 内置 Python 3.12.14 创建） |
+| 虚拟环境 | `..\.venv`（基于 Python 3.12.14 创建） |
 | 依赖 | opencv-python 4.14、numpy 2.5.3、mss 10.2.0 |
 | 系统要求 | Windows；显示器缩放 150%（脚本自己做 DPI 感知，内部用物理像素 2560×1440） |
 
 如需重建环境：
 
 ```powershell
-& "C:\Users\ASUS\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" -m venv "D:\Codex Workspace\.venv"
-& "D:\Codex Workspace\.venv\Scripts\python.exe" -m pip install "opencv-python<5" mss numpy
+py -3.12 -m venv "..\.venv"
+& "..\.venv\Scripts\python.exe" -m pip install "opencv-python<5" mss numpy
 ```
 
 ## 怎么运行
 
 ### 方式 0：直接用打包好的软件（推荐，免装 Python）
 
-产物：`D:\Codex Workspace\jumpbot\dist\jumpbot\`（**479 MB**，内含 GPU 运行时）
+产物：`.\dist\jumpbot\`（**479 MB**，内含 GPU 运行时）
 
 | 文件 | 用途 |
 | --- | --- |
@@ -765,14 +765,14 @@ VS Code 只是编辑器，真正运行是执行 `jumpbot.py`。三种等价方�
    `Ctrl+`` 打开终端，然后
 
    ```powershell
-   cd "D:\Codex Workspace\jumpbot"
+   # 在仓库根目录运行
    & "..\.venv\Scripts\python.exe" .\jumpbot.py
    ```
 
 3. **直接命令行**：
 
    ```powershell
-   & "D:\Codex Workspace\.venv\Scripts\python.exe" "D:\Codex Workspace\jumpbot\jumpbot.py" --max-jumps 50
+   & "..\.venv\Scripts\python.exe" ".\jumpbot.py" --max-jumps 50
    ```
 
 运行前请在微信里打开「跳一跳」小游戏窗口。脚本会自己把该窗口切到前台并占用鼠标，

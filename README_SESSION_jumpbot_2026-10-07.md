@@ -40,7 +40,7 @@
 最终输入审查发现检查到原生按下之间的竞态，已用RunControl.input_dispatch同步，
 InputController._hold共用原子按下和无条件释放；33项回归覆盖前/后台最后按下竞态及异常释放。
 死亡后的重开也已改为先提交当前跳，再尝试重开，34项测试包含重开中暂停不丢失/重复死亡记录。
-后续以发布分支 `release/windows-pause-v1.2` / `D:\Codex Workspace\jumpbot-release-v1.2` 为候选，
+后续以发布分支 `release/windows-pause-v1.2` / `..\jumpbot-release-v1.2` 为候选，
 从远端master c73ca708开始移植已完成CUDA/OpenCL与暂停改动；原目录不重置。
 不要声称Release已完成，先查远端PR/CI/附件；不调k/gamma/瞄准门限凑成绩，不上传完整运行目录。
 
@@ -81,7 +81,7 @@ ZIP 已解压到独立 build 验证目录，完整软件真实 CUDA/OpenCL 掩�
 
 | 路径 | 大小 | 说明 |
 | --- | --- | --- |
-| `D:\Codex Workspace\jumpbot\jumpbot.py` | 193.7 KB | **单文件主程序**（win32 层 / capture / vision / control / 日志都在里面） |
+| `.\jumpbot.py` | 193.7 KB | **单文件主程序**（win32 层 / capture / vision / control / 日志都在里面） |
 | `config.json` | 3.0 KB | 全部可调参数（含窗口尺寸守卫、白点门限、轮询节奏） |
 | `README.md` | 72.9 KB | **完整实验记录**（每一项改动的证据链、量化结论、已知边界）← 本文件是它的"索引 + 交接口" |
 | `run.bat` | 0.5 KB | 源码方式启动（走 `.venv`） |
@@ -96,7 +96,7 @@ ZIP 已解压到独立 build 验证目录，完整软件真实 CUDA/OpenCL 掩�
 
 | 项 | 值 |
 | --- | --- |
-| 虚拟环境 | `D:\Codex Workspace\.venv` |
+| 虚拟环境 | `..\.venv` |
 | Python | 3.12.14 |
 | numpy / opencv / mss | 2.5.3 / 4.14.0 / 10.2.0 |
 | GPU 加速 | **CuPy 14.2 + CUDA 12 运行时**（RTX 3070 Ti Laptop），`masks_backend="auto"` |
@@ -108,7 +108,7 @@ ZIP 已解压到独立 build 验证目录，完整软件真实 CUDA/OpenCL 掩�
 
 | 项 | 状态 |
 | --- | --- |
-| 本地仓库 | `D:\Codex Workspace\jumpbot`，HEAD = **`d6e60f1`**（4 个提交：初始 → 停止键 → 尺寸守卫 → 安装包） |
+| 本地仓库 | `.`，HEAD = **`d6e60f1`**（4 个提交：初始 → 停止键 → 尺寸守卫 → 安装包） |
 | 远端 | `https://github.com/chadqian2012-sudo/jumpbot`（**私有**，默认分支 `master`） |
 | 远端 master | **`794bf41d`**（内容与本地一致，但 **SHA 不同**） |
 | Release | `v1.0`，两个附件：`jumpbot-setup-1.0.exe`(122.7MB) + `jumpbot-win64-v1.0.zip`(198.1MB)，均 `uploaded` |
@@ -262,8 +262,8 @@ max_jumps = 5000                    max_runtime_s = 25200（7 小时）
 ## 7. 常用命令速查
 
 ```powershell
-$py = "D:\Codex Workspace\.venv\Scripts\python.exe"
-$root = "D:\Codex Workspace\jumpbot"
+$py = "..\.venv\Scripts\python.exe"
+$root = (Get-Location).Path
 
 # —— 跑 ——
 & $py "$root\jumpbot.py" --max-jumps 500 --daemon        # 前台长跑（daemon 自动续轮）
