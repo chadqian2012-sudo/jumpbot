@@ -644,9 +644,7 @@ impl ResidualAgent {
         features: [f64; IN_DIM],
     ) -> Option<PromotionOutcome> {
         let previous = *calibrator.params(dir);
-        if !calibrator.admit_closed_loop(dir, cl, actual_hold_ms) {
-            return None;
-        }
+        let physics_hold_ms = calibrator.admit_closed_loop(dir, cl, actual_hold_ms)?;
         if *calibrator.params(dir) != previous {
             *self = Self::new(self.seed);
         }
@@ -655,7 +653,6 @@ impl ResidualAgent {
         } else {
             CleanTruthSource::ClosedLoopE1
         };
-        let physics_hold_ms = calibrator.predict(dir, cl.d_actual);
         let sample = CleanResidualSample::from_truth(features, actual_hold_ms, physics_hold_ms, source)?;
         self.push_and_evaluate(sample)
     }

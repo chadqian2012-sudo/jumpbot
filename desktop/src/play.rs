@@ -1210,6 +1210,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     };
     let mut missing_under_overlay = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
+    let direct_timing = !adaptive
+        && cfg.f("transfer_a") <= 0.01
+        && cfg.f("press_bias_ratio") == 0.
+        && cfg.f("low_ratio_trim_ratio") == 0.;
     let mut acquisition = Instant::now();
     let mut pressed_button = None;
     let mut finished_board = None;
@@ -1589,7 +1593,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
         let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
         let (dist, phys_hold) =
-            if calibrator.params(dir).promoted && !o.calibrate && !o.bias_sweep {
+            if !o.calibrate && !o.bias_sweep && (direct_timing || calibrator.params(dir).promoted) {
                 (d_eff, calibrator.predict(dir, d_eff))
             } else {
                 timing.distance_and_hold(t, d_eff, ema)

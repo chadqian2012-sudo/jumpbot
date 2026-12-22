@@ -54,15 +54,55 @@ impl DirParams {
     }
 }
 
-pub(crate) fn predict_charge_ms(params: &DirParams, d: f64, base_k: f64, base_b: f64) -> f64 {
+fn predict_charge_ms(
+    params: &DirParams,
+    d: f64,
+    base_k: f64,
+    base_b: f64,
+    history: &[CalibSample],
+) -> f64 {
     let base = base_k * d + base_b;
-    if !params.promoted || !(params.d_min..=params.d_max).contains(&d) {
+    if params.promoted && !(params.d_min..=params.d_max).contains(&d) {
         return base;
     }
-    // Meet the baseline at both ends. The correction changes more slowly
-    // than the baseline, so a longer jump still needs a longer press.
+    let mut hold = params.k * d + params.b;
+    if history.len() >= 4 {
+        // Require independent agreement from older and recent jumps in this direction.
+        // A zero prior damps sparse evidence. Bound the slope between adjacent knots.
+        let (older, recent) = history.split_at(history.len() * 2 / 3);
+        let cap = (2. * HUBER_DELTA_MS).min(0.4 * MIN_SPAN_PX * params.k);
+        let correction = |center: f64| {
+            let estimate = |group: &[CalibSample]| {
+                let (mut sum, mut weight) = (0., 1.);
+                for s in group {
+                    let w = 1. - (s.d_actual - center).abs() / MIN_SPAN_PX;
+                    if w > 0. {
+                        let err = s.actual_hold_ms - (params.k * s.d_actual + params.b);
+                        sum += w * err.clamp(-cap, cap);
+                        weight += w;
+                    }
+                }
+                sum / weight
+            };
+            let a = estimate(older);
+            let b = estimate(recent);
+            if a * b > 0. {
+                a.abs().min(b.abs()).copysign(a)
+            } else {
+                0.
+            }
+        };
+        let pos = d / MIN_SPAN_PX;
+        let left = pos.floor() * MIN_SPAN_PX;
+        let a = correction(left);
+        hold += a + (correction(left + MIN_SPAN_PX) - a) * pos.fract();
+    }
+    if !params.promoted {
+        return hold;
+    }
+    // Meet the baseline at both ends without reversing the distance/hold ordering.
     let margin = (d - params.d_min).min(params.d_max - d) * (0.8 * base_k);
-    (params.k * d + params.b).clamp(base - margin, base + margin)
+    hold.clamp(base - margin, base + margin)
 }
 
 /// E2: Bounded 2D Euclidean lateral off-center takeoff compensation.
@@ -157,7 +197,7 @@ impl OnlineCalibrator {
     }
 
     pub(crate) fn predict(&self, dir: JumpDir, d: f64) -> f64 {
-        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b)
+        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b, self.samples(dir))
     }
 
     pub(crate) fn admit_closed_loop(
@@ -165,8 +205,13 @@ impl OnlineCalibrator {
         dir: JumpDir,
         res: &ClosedLoopResult,
         actual_hold_ms: f64,
-    ) -> bool {
-        self.push(dir, res.sample(actual_hold_ms))
+    ) -> Option<f64> {
+        if !self.push(dir, res.sample(actual_hold_ms)) {
+            return None;
+        }
+        // A new fit can be active now. Keep the landing out of its own residual.
+        let (landing, history) = self.samples(dir).split_last()?;
+        Some(predict_charge_ms(self.params(dir), landing.d_actual, self.base_k, self.base_b, history))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -213,7 +258,7 @@ impl OnlineCalibrator {
         }
 
         let rmse_cur = rmse_on(holdout, |d| {
-            predict_charge_ms(cur_params, d, self.base_k, self.base_b)
+            predict_charge_ms(cur_params, d, self.base_k, self.base_b, train)
         });
         let candidate = DirParams {
             k: k_cand,
@@ -223,7 +268,7 @@ impl OnlineCalibrator {
             promoted: true,
         };
         let rmse_cand = rmse_on(holdout, |d| {
-            predict_charge_ms(&candidate, d, self.base_k, self.base_b)
+            predict_charge_ms(&candidate, d, self.base_k, self.base_b, train)
         });
         if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
             return false;
@@ -1687,7 +1732,7 @@ mod tests {
         assert_eq!(res.method, "untrusted");
 
         let mut cal = OnlineCalibrator::new(2.61, 18.0);
-        assert!(!cal.admit_closed_loop(JumpDir::Right, &res, 400.0));
+        assert!(cal.admit_closed_loop(JumpDir::Right, &res, 400.0).is_none());
         assert!(cal.samples(JumpDir::Right).is_empty());
     }
 
@@ -1717,6 +1762,27 @@ mod tests {
         );
         let (d_eff3, along3, _) = effective_jump_distance((100.0, 500.0), t0_far, slope);
         assert!((d_eff3 - (along3 + 8.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_timing_needs_agreement_in_both_periods() {
+        let mut cal = OnlineCalibrator::new(2.5, 0.);
+        let sample = |ms| CalibSample {
+            d_actual: 160.,
+            actual_hold_ms: ms,
+            cross_err: 0.,
+            reg_trusted: true,
+        };
+        for ms in [420., 420., 380., 380.] {
+            cal.push(JumpDir::Left, sample(ms));
+        }
+        assert_eq!(cal.predict(JumpDir::Left, 160.), 400.);
+        for ms in [420., 420., 420., 420.] {
+            cal.push(JumpDir::Right, sample(ms));
+        }
+        let adjusted = cal.predict(JumpDir::Right, 160.);
+        assert!(400. < adjusted && adjusted < 416.);
+        assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
     }
 
     #[test]
@@ -1816,7 +1882,7 @@ mod tests {
 
         // Check both signs of a nonzero offset, including the exact endpoints.
         for b in [-24., 24.] {
-            let predict = |d| predict_charge_ms(&DirParams { k: 2.61, b, ..*p }, d, 2.61, 0.);
+            let predict = |d| predict_charge_ms(&DirParams { k: 2.61, b, ..*p }, d, 2.61, 0., &[]);
             for d in [p.d_min, p.d_max] {
                 assert_eq!(predict(d), 2.61 * d);
                 let span = predict(d + 0.01) - predict(d - 0.01);
