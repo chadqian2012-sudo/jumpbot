@@ -584,13 +584,48 @@ fn silver_ring_pair(
                 continue;
             }
 
-            // A bright island inside a hole is not part of the inner disc.
-            // Both central chords must belong to the same connected component.
-            let (mx, my) = (ix + ibw / 2, iy + ibh / 2);
-            let obscured = (ix + ibw / 4..ix + ibw - ibw / 4)
-                .any(|x| ccl.labels[my * rw + x] != inner.id)
-                || (iy + ibh / 4..iy + ibh - ibh / 4)
-                    .any(|y| ccl.labels[y * rw + mx] != inner.id);
+            // Inspect the middle half of the disc. A cut beside the rounded
+            // center can miss both center lines, especially after mirroring.
+            let on_disc = |x, y| ccl.labels[y * rw + x] == inner.id;
+            let pixel = |x, y| bgr_at(frame, rx0 + x, ry0 + y);
+            let mut gaps = (iy + ibh / 4..iy + ibh - ibh / 4)
+                .flat_map(|y| (ix + ibw / 4..ix + ibw - ibw / 4).map(move |x| (x, y)))
+                .filter(|&(x, y)| !on_disc(x, y));
+            let darkest = gaps.clone()
+                .min_by_key(|&(x, y)| pixel(x, y).into_iter().map(u16::from).sum::<u16>());
+            let obscured = darkest.is_some_and(|(x, y)| {
+                // Only the highlight pass can split a surface at a dim sample.
+                // Require a single compact dip enclosed by the same component.
+                if !highlights_only || x < 2 || y < 2 || x + 2 >= rw || y + 2 >= rh
+                    || gaps.any(|(a, b)| a.abs_diff(x) > 1 || b.abs_diff(y) > 1)
+                    || (0..5).any(|i| !on_disc(x - 2 + i, y - 2) || !on_disc(x - 2 + i, y + 2)
+                        || !on_disc(x - 2, y - 2 + i) || !on_disc(x + 2, y - 2 + i))
+                {
+                    return true;
+                }
+                // An unscaled speck leaves all eight adjacent pixels intact.
+                let face = pixel(x - 1, y);
+                if (y - 1..=y + 1).all(|b| (x - 1..=x + 1).all(|a| {
+                    (a, b) == (x, y) || (on_disc(a, b) && pixel(a, b) == face)
+                })) {
+                    return false;
+                }
+                // Interpolation spreads one sample into two tapered profiles.
+                // Each pair must lose less light than the peak. A slit has
+                // either a plateau or more directional loss than the mix allows.
+                let bg = row_bg_at(frame, &[], ry0 + y);
+                (0..3).any(|c| {
+                    let at = |x, y| i32::from(pixel(x, y)[c]);
+                    let rim = at(x - 2, y).min(at(x + 2, y)).min(at(x, y - 2)).min(at(x, y + 2));
+                    let peak = rim - at(x, y);
+                    let mixed = at(x, y) - i32::from(bg[c]);
+                    let mut loss = [[at(x - 1, y), at(x + 1, y)], [at(x, y - 1), at(x, y + 1)]]
+                        .map(|[a, b]| (2 * rim - a - b, a.max(b)));
+                    loss.sort_unstable();
+                    let [(weak, edge), (strong, _)] = loss;
+                    edge >= rim || strong >= peak || mixed >= strong || mixed <= strong - weak
+                })
+            });
             // A cut can distort the inner bounds. Only a rejection may survive
             // that distortion, and it still requires the concentric dark groove.
             if !obscured && rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry) {
