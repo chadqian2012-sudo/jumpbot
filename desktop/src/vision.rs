@@ -1383,7 +1383,8 @@ fn find_dot_if(
                 DotInk::Neutral | DotInk::OnFace { blend_floor: None } => p == [245; 3],
                 // At half coverage the dimmest channel is midway between ink and face.
                 DotInk::OnFace { blend_floor: Some(floor) } => {
-                    high >= min_value && 2 * low >= 245 + i32::from(floor)
+                    high >= min_value && low <= i32::from(INK_WHITE_MIDPOINT)
+                        && 2 * low >= 245 + i32::from(floor)
                 }
                 DotInk::Bright => {
                     let d = high - low;
@@ -2566,10 +2567,9 @@ fn median_pixel(frame: &Frame, x: usize, y: usize) -> [u8; 3] {
     })
 }
 
-fn matches_background(frame: &Frame, row_bg: &[u8], y: usize, p: [u8; 3], tolerance: i32) -> bool {
-    bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= tolerance
-        || (bg_dist(p, median_pixel(frame, 2, y)) <= tolerance
-            && bg_dist(p, median_pixel(frame, frame.width - 3, y)) <= tolerance)
+fn matches_background(frame: &Frame, row_bg: &[u8], y: usize, matches: impl Fn([u8; 3]) -> bool) -> bool {
+    matches(row_bg_bgr_at(frame, row_bg, y))
+        || (matches(median_pixel(frame, 2, y)) && matches(median_pixel(frame, frame.width - 3, y)))
 }
 
 fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bool {
@@ -2592,12 +2592,23 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
         let dy = 2 * gap;
         let top = cy.min(axis).saturating_sub(gap).max(dy);
         let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
-        let sky = |x, y| matches_background(frame, row_bg, y, pixels[y * frame.width + x], 2);
+        // Next to the center one resampled channel can carry the whole
+        // color error. Farther out, require agreement on every channel.
+        let sky = |x: usize, y: usize| {
+            let p = pixels[y * frame.width + x];
+            matches_background(frame, row_bg, y, |bg| {
+                if x.abs_diff(cx) <= r {
+                    (0..3).map(|c| i32::from(p[c].abs_diff(bg[c]))).sum::<i32>() <= 6
+                } else {
+                    bg_dist(p, bg) <= 2
+                }
+            })
+        };
         for y in top..end {
             if (left..right).any(|x| {
                 sky(x, y) && solid(x - reach, y) && solid(x + reach, y)
                     && solid(x, y - dy) && solid(x, y + dy)
-                    && ((sky(x - 1, y) && sky(x + 1, y)) || (sky(x, y - 1) && sky(x, y + 1)))
+                    && (sky(x + 1, y) || sky(x, y + 1))
             }) {
                 return false;
             }
@@ -3135,6 +3146,7 @@ fn find_target(
         && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
     let median = |x, y| median_pixel(frame, x, y);
+    let background = |p, y| matches_background(frame, row_bg, y, |bg| bg_dist(p, bg) <= 6);
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
     if needs_marker || (selected.model == "single-edge" && separate
@@ -3197,7 +3209,7 @@ fn find_target(
                     let end = (row..by + bh).take_while(|&y| on_face(y)).last()?;
                     if (row - top).abs_diff(depth) > gap || (end - row).abs_diff(depth) > gap
                         || end + gap >= by + bh
-                        || matches_background(frame, row_bg, end + gap, median(x, end + gap), 6)
+                        || background(median(x, end + gap), end + gap)
                     {
                         return None;
                     }
@@ -3491,7 +3503,6 @@ fn find_target(
         if joined && roof_y.is_none() && chosen.dot.is_none()
             && by + 2 * gap <= bottom && bottom + gap < frame.height
         {
-            let background = |p, y| matches_background(frame, row_bg, y, p, 6);
             // A printed stripe changes color. Only a break exposes the background.
             // Check before refitting so a blended rim cannot restore the old aim.
             if (by + gap..=bottom - gap).any(|y| background(roof_pixel(apex, y), y)) {
