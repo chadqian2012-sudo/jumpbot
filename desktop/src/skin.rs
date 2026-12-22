@@ -1086,13 +1086,30 @@ impl Scene<'_> {
                     let visible =
                         strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
                     exposed |= visible;
-                    // A background row across the foot is direct evidence of a gap.
-                    // A lone noisy pixel cannot bridge it, even on bright tape.
-                    if near_foot
-                        && visible
-                        && line[body.x as usize..body.br().x as usize]
-                            .iter()
-                            .filter(|p| !same_lab(p, bg))
+                    // Check to the first support probe, even if the gold
+                    // contour ends short. One noisy pixel cannot bridge a gap.
+                    if (-3..=offsets[0]).contains(&(row - body.br().y))
+                        && (body.x..body.br().x)
+                            .filter(|&col| {
+                                let p = &line[col as usize];
+                                if same_lab(p, bg) {
+                                    return false;
+                                }
+                                // Between two gold surfaces the gap can be blended
+                                // on both edges. Its entire width must be closer
+                                // to the background than the loss of yellow.
+                                if row < 3 || row as usize + 3 >= self.lab.rows {
+                                    return true;
+                                }
+                                let i = start + col as usize;
+                                let above = self.lab_b[i - 3 * self.lab.cols];
+                                let below = self.lab_b[i + 3 * self.lab.cols];
+                                let loss = above.min(below).saturating_sub(p[2]);
+                                (0..3).any(|c| {
+                                    p[c].abs_diff(bg[c]).saturating_add(LAB_NOISE) >= loss
+                                })
+                            })
+                            .take(2)
                             .count()
                             <= 1
                     {
@@ -1745,6 +1762,39 @@ fn visit(
             contour_pts,
             ..
         } = &mut scratch.workers[0];
+        let mut consider_head = |b: Rect, h: &[Point], area: f64, solid: bool| {
+            let roundness = circularity(h, area);
+            match (head_kind(width, b, roundness), solid) {
+                (1, true) => {
+                    if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
+                        head_slots.push(HeadSlot::Direct(Head {
+                            bounds: b,
+                            hull: h.to_vec(),
+                            roundness,
+                        }));
+                    }
+                }
+                // A distant horizontal shape can block backdrop recovery, but
+                // a broken edge still needs a complete gold head and upright body.
+                (2, true) | (1, false) => {
+                    let duplicate = head_slots.iter().position(|slot| {
+                        matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
+                    });
+                    if let Some(index) = duplicate {
+                        // The last discovery is first in OpenCV's reversed contour order.
+                        head_slots[index..].rotate_left(1);
+                    } else {
+                        head_slots.push(HeadSlot::Recover(Fragment {
+                            hull: h.to_vec(),
+                            bounds: b,
+                            gold_only: !solid,
+                            recovered: Vec::new(),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        };
         contours::find_contours_padded_i8(
             &mut scratch.edge_padded,
             crop_cols_u,
@@ -1799,39 +1849,29 @@ fn visit(
                     });
                 }
                 let solid = solidity >= HEAD_SOLIDITY;
-                if !maybe_head || (!solid && !allow_backdrop && support.is_none()) {
-                    return;
-                }
-                let roundness = circularity(h, area);
-                match (head_kind(width, b, roundness), solid) {
-                    (1, true) => {
-                        if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
-                            head_slots.push(HeadSlot::Direct(Head {
-                                bounds: b,
-                                hull: h.to_vec(),
-                                roundness,
-                            }));
+                if maybe_head && (solid || allow_backdrop || support.is_some()) {
+                    consider_head(b, h, area, solid);
+                } else if maybe_platform && !solid && support.is_some() {
+                    // A neutral platform edge can join the head. Split where
+                    // no tolerance in gold_material can accept the colour.
+                    // Each arc still has to yield a complete, separate head.
+                    for arc in pts.split(|p| {
+                        let lab = lab_view.pixels[p.y as usize * crop_cols_u + p.x as usize];
+                        lab[2].saturating_sub(128) <= lab[1].abs_diff(128)
+                    }) {
+                        if arc.len() < 3 {
+                            continue;
+                        }
+                        let b = bounds_of(arc);
+                        if !(h_min..=h_max).contains(&f64::from(b.width)) {
+                            continue;
+                        }
+                        let h = convex_hull_into(arc, hull_sc);
+                        let area = contour_area_pts(h);
+                        if area >= 20. {
+                            consider_head(b, h, area, false);
                         }
                     }
-                    // A distant horizontal shape can block backdrop recovery, but
-                    // a broken edge still needs a complete gold head and upright body.
-                    (2, true) | (1, false) => {
-                        let duplicate = head_slots.iter().position(|slot| {
-                            matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
-                        });
-                        if let Some(index) = duplicate {
-                            // The last discovery is first in OpenCV's reversed contour order.
-                            head_slots[index..].rotate_left(1);
-                        } else {
-                            head_slots.push(HeadSlot::Recover(Fragment {
-                                hull: h.to_vec(),
-                                bounds: b,
-                                gold_only: !solid,
-                                recovered: Vec::new(),
-                            }));
-                        }
-                    }
-                    _ => {}
                 }
             },
         );
@@ -2008,7 +2048,6 @@ fn visit(
                     return;
                 }
                 sample.colour[0] = dark[0];
-                item.cached_mat = None;
             } else if !backdrop {
                 for body in &shapes {
                     original_found |= scene.measure(
