@@ -629,6 +629,12 @@ fn try_background_zncc(
         footprint[0] = t0.x.round() as i32 - half;
         footprint[2] = 2 * half;
     }
+    // A landed pawn hides the face. The printed wall below it still moves
+    // with the camera, and may carry the only visible corners on a long jump.
+    let bottom = (t0.y + f64::from(half) * cfg.f("axis_slope")).ceil() as i32;
+    if bottom > footprint[1] {
+        footprint[3] = footprint[3].min(bottom - footprint[1]);
+    }
     for bbox in [p0.bbox, footprint] {
         if bbox[2] > 0 && bbox[3] > 0 {
             mark_rect(
