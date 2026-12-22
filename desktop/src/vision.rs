@@ -922,11 +922,17 @@ pub(crate) fn face_center(
 // Half coverage between the game's neutral marker (245) and white (255).
 const INK_WHITE_MIDPOINT: u8 = 250;
 
+enum DotInk {
+    Bright,
+    Neutral,
+    OnFace { blend_floor: Option<u8> },
+}
+
 struct DotQuery {
     cx: f64,
     cy: f64,
     radius: f64,
-    painted: bool,
+    ink: DotInk,
 }
 
 struct TargetScratch<'a> {
@@ -1361,34 +1367,32 @@ fn find_dot_if(
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_dot_area = cfg.f("center_dot_min_area");
-    if query.painted && (min_value > 245 || max_sat < 0) {
+    if !matches!(query.ink, DotInk::Bright) && (min_value > 245 || max_sat < 0) {
         return Ok(None);
     }
     mask.clear();
     mask.reserve(w * h);
     let sat_div = &*SAT_DIV;
     let mut fg_count = 0usize;
-    if query.painted {
-        // The unblended game marker has the same ink on bright and dark faces.
-        for row in y0..y0 + bh_roi {
-            let start = (row as usize * frame.width + x0 as usize) * 3;
-            for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
-                let hit = *pixel == [245; 3];
-                fg_count += usize::from(hit);
-                mask.push(u8::from(hit));
-            }
-        }
-    } else {
-        for row in y0..y0 + bh_roi {
-            let start = (row as usize * frame.width + x0 as usize) * 3;
-            for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
-                let v = i32::from(pixel[0].max(pixel[1]).max(pixel[2]));
-                let d = v - i32::from(pixel[0].min(pixel[1]).min(pixel[2]));
-                let saturation = (d * sat_div[v as usize] + 2048) >> 12;
-                let hit = v >= min_value && saturation <= max_sat && d <= 12;
-                fg_count += usize::from(hit);
-                mask.push(u8::from(hit));
-            }
+    for row in y0..y0 + bh_roi {
+        let start = (row as usize * frame.width + x0 as usize) * 3;
+        for &p in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
+            let high = i32::from(p[0].max(p[1]).max(p[2]));
+            let low = i32::from(p[0].min(p[1]).min(p[2]));
+            let hit = match query.ink {
+                DotInk::Neutral | DotInk::OnFace { blend_floor: None } => p == [245; 3],
+                // At half coverage the dimmest channel is midway between ink and face.
+                DotInk::OnFace { blend_floor: Some(floor) } => {
+                    high >= min_value && 2 * low >= 245 + i32::from(floor)
+                }
+                DotInk::Bright => {
+                    let d = high - low;
+                    let sat = (d * sat_div[high as usize] + 2048) >> 12;
+                    high >= min_value && sat <= max_sat && d <= 12
+                }
+            };
+            fg_count += usize::from(hit);
+            mask.push(u8::from(hit));
         }
     }
     let scale_area = if frame.width >= 200 && frame.height >= 200 {
@@ -1793,7 +1797,7 @@ fn find_dot_on_mask(
         cx,
         cy,
         radius,
-        painted,
+        ink,
     } = query;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
@@ -1805,7 +1809,7 @@ fn find_dot_on_mask(
     let min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
     let max_dot_area = (cfg.f("center_dot_max_area") * scale_area).max(min_dot_area);
 
-    if !painted {
+    if matches!(ink, DotInk::Bright) {
         let cands = eval_bright_dot_candidates(
             frame,
             bounds,
@@ -1839,6 +1843,10 @@ fn find_dot_on_mask(
             continue;
         }
         let (rx, ry) = (f64::from(bw) / 2., f64::from(bh) / 2.);
+        let slope = cfg.f("axis_slope");
+        if matches!(ink, DotInk::OnFace { .. }) && !marker_size(rx, ry, frame.width as f64 / 553., slope) {
+            continue;
+        }
         let (mx, my) = (f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5);
         let (mut sx_acc, mut sy_acc) = (0_i64, 0_i64);
         for yy in y..y + bh {
@@ -1863,7 +1871,6 @@ fn find_dot_on_mask(
         {
             continue;
         }
-        let slope = cfg.f("axis_slope");
         if (ry - rx * slope).abs() > 1. {
             // Resizing can erode both ends of the exact-245 core vertically.
             let pad = 4;
@@ -2145,7 +2152,7 @@ fn find_target_dot(
             cx: chosen.x,
             cy: chosen.y,
             radius,
-            painted: true,
+            ink: DotInk::Neutral,
         };
         if let Some(dot) = find_dot_on_mask(
             frame,
@@ -2248,7 +2255,7 @@ pub(crate) fn landing_marker(frame: &Frame, p: &Piece, cfg: &Config) -> Option<(
         cx: p.x,
         cy: p.y,
         radius: cfg.f("center_dot_landing_radius_px"),
-        painted: true,
+        ink: DotInk::Neutral,
     };
     let (x, y, _) = find_dot_if(
         frame, query, cfg, &mut RegionScratch::default(), &mut Vec::new(),
@@ -2271,7 +2278,7 @@ pub fn find_dot_near(
             cx: x,
             cy: y,
             radius,
-            painted: false,
+            ink: DotInk::Bright,
         },
         cfg,
         &mut RegionScratch::default(),
@@ -2549,14 +2556,53 @@ enum TargetSelection {
     Ambiguous,
 }
 
-fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block) -> bool {
+fn median_pixel(frame: &Frame, x: usize, y: usize) -> [u8; 3] {
+    let i = y * frame.width + x;
+    let row = &frame.bgr.as_chunks::<3>().0[i - 1..=i + 1];
+    std::array::from_fn(|ch| {
+        let mut channel = [row[0][ch], row[1][ch], row[2][ch]];
+        channel.sort_unstable();
+        channel[1]
+    })
+}
+
+fn matches_background(frame: &Frame, row_bg: &[u8], y: usize, p: [u8; 3], tolerance: i32) -> bool {
+    bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= tolerance
+        || (bg_dist(p, median_pixel(frame, 2, y)) <= tolerance
+            && bg_dist(p, median_pixel(frame, frame.width - 3, y)) <= tolerance)
+}
+
+fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bool {
     let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
-    let r = scaled_topface_gap(frame.width) / 3;
+    let gap = scaled_topface_gap(frame.width);
+    let r = gap / 3;
     let pixels = frame.bgr.as_chunks::<3>().0;
     // A slit through the aim can leave solid pixels on both sides.
     let xs = cx.saturating_sub(r)..(cx + r + 1).min(frame.width);
     let ys = cy.saturating_sub(r)..(cy + r + 1).min(frame.height);
     let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
+    // A broken marker can leave a valid-looking fitted point on its rim.
+    // Reject an enclosed opening between the fitted and projected centers.
+    if b.dot.is_none() {
+        let reach = 3 * gap;
+        let axis = axis_y.round() as usize;
+        let inset = reach.min((b.top_width * 0.25).round() as usize);
+        let left = cx.saturating_sub(inset).max(reach);
+        let right = (cx + inset + 1).min(frame.width.saturating_sub(reach));
+        let dy = 2 * gap;
+        let top = cy.min(axis).saturating_sub(gap).max(dy);
+        let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
+        let sky = |x, y| matches_background(frame, row_bg, y, pixels[y * frame.width + x], 2);
+        for y in top..end {
+            if (left..right).any(|x| {
+                sky(x, y) && solid(x - reach, y) && solid(x + reach, y)
+                    && solid(x, y - dy) && solid(x, y + dy)
+                    && ((sky(x - 1, y) && sky(x + 1, y)) || (sky(x, y - 1) && sky(x, y + 1)))
+            }) {
+                return false;
+            }
+        }
+    }
     // Check the columns straddling a subpixel center. Resizing can shrink a
     // gap to two adjacent background pixels inside the larger patch.
     let core = cy.saturating_sub(1)..(cy + 2).min(frame.height);
@@ -2906,7 +2952,7 @@ fn find_target(
                 // A glare or an off-center decoration must not promote a sparse column.
                 // Confirm the ink disc and its local contrast at the fitted face center.
                 if let Some((bx, by, _)) = find_dot_near(frame, face.x, face.y, radius, cfg)? {
-                    let query = DotQuery { cx: face.x, cy: face.y, radius, painted: true };
+                    let query = DotQuery { cx: face.x, cy: face.y, radius, ink: DotInk::Neutral };
                     if let Some(dot) = find_dot_if(
                         frame, query, cfg, scratch.region, scratch.dot_mask,
                         |x, y| (x - bx).hypot(y - by) <= 2.0 * scale_x
@@ -2944,7 +2990,7 @@ fn find_target(
                 cx: b.x,
                 cy: b.y,
                 radius: if radius > 0. { radius } else { b.top_width * 0.5 },
-                painted: true,
+                ink: DotInk::Neutral,
             },
             cfg, scratch.region, scratch.dot_mask, on_face,
         )?;
@@ -3088,6 +3134,7 @@ fn find_target(
     let joined = diamond && dx > flank && !separate
         && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
+    let median = |x, y| median_pixel(frame, x, y);
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
     if needs_marker || (selected.model == "single-edge" && separate
@@ -3128,6 +3175,47 @@ fn find_target(
             }
         }
     }
+    // A fragmented mask can shorten or extend a flat face. On a complete
+    // diamond, both pairs of opposite slopes must meet at the same height.
+    if (needs_marker || (diamond && (chosen.y - flank_y).abs() > gap as f64))
+        && selected.model == "diamond" && !selected.degenerate
+        && bx > 0 && bx + bw < frame.width && flank > 6. * gap as f64
+    {
+        let row = flank_y.round() as usize;
+        let midpoint = || {
+            if !(by..by + bh).contains(&row) {
+                return None;
+            }
+            let mut total = 0;
+            let ink = median(apex + (flank / 3.).round() as usize, row);
+            for d in [flank / 3., 2. * flank / 3.] {
+                let delta = d.round() as usize;
+                let depth = ((flank - delta as f64) * slope).round() as usize;
+                for x in [apex - delta, apex + delta] {
+                    let on_face = |y| bg_dist(median(x, y), ink) <= 8;
+                    let top = (by..=row).rev().take_while(|&y| on_face(y)).last()?;
+                    let end = (row..by + bh).take_while(|&y| on_face(y)).last()?;
+                    if (row - top).abs_diff(depth) > gap || (end - row).abs_diff(depth) > gap
+                        || end + gap >= by + bh
+                        || matches_background(frame, row_bg, end + gap, median(x, end + gap), 6)
+                    {
+                        return None;
+                    }
+                    total += top + end;
+                }
+            }
+            Some(total as f64 / 8.)
+        };
+        if let Some(y) = midpoint().filter(|&y| {
+            let (_, along, _) = axis_components(chosen.x - piece.x, y - piece.y, slope);
+            y < max_y && (y - axis_y).abs() <= cfg.f("target_consistency_px")
+                && (lower..=max_dist).contains(&along)
+        }) {
+            chosen.y = y;
+            chosen.top_width = 2. * (y - chosen.top_y) / slope;
+            needs_marker = false;
+        }
+    }
     // A detached cap can fit entirely above the labelled body and its shadow.
     // Use the nearer flank to exclude the shadow, then require the same intact neck.
     if chosen.top_y + chosen.top_width * slope < by as f64 {
@@ -3153,7 +3241,7 @@ fn find_target(
             || (diamond && centered_column && width <= limit
                 && (by..by + bh).contains(&marker_row)
                 && (bx..bx + bw).all(|x| visible(x, marker_row))
-                && landing_supported(frame, row_bg, &chosen)))
+                && landing_supported(frame, row_bg, &chosen, axis_y)))
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
@@ -3167,15 +3255,7 @@ fn find_target(
             let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
             dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
         };
-        let median_pixel = |cx: usize, y| {
-            let samples = [cx - 1, cx, cx + 1].map(|col| pixel(col, y));
-            std::array::from_fn(|c| {
-                let mut values = samples.map(|p| p[c]);
-                values.sort_unstable();
-                values[1]
-            })
-        };
-        let roof_pixel = |x: usize, y| median_pixel(x.clamp(bx + 1, bx + bw - 2), y);
+        let roof_pixel = |x: usize, y| median(x.clamp(bx + 1, bx + bw - 2), y);
         let on_roof = |x, y, ink, mixed| bg_dist(pixel(x, y), ink) <= 8
             || (mixed && bg_dist(roof_pixel(x, y), ink) <= 8);
         let roof_midpoint = |apex: usize, top: f64, bottom: usize, ink, mixed: bool| {
@@ -3398,7 +3478,7 @@ fn find_target(
                     let mut core = mid.min(dot.1).round() as usize..=mid.max(dot.1).round() as usize;
                     let min_value = cfg.f("center_dot_val_min");
                     if core.any(|y| roof_pixel(apex, y).iter().any(|&v| f64::from(v) < min_value))
-                        || !landing_supported(frame, row_bg, &chosen)
+                        || !landing_supported(frame, row_bg, &chosen, axis_y)
                     {
                         return Ok(TargetSelection::Ambiguous);
                     }
@@ -3411,11 +3491,7 @@ fn find_target(
         if joined && roof_y.is_none() && chosen.dot.is_none()
             && by + 2 * gap <= bottom && bottom + gap < frame.height
         {
-            let background = |p, y| {
-                bg_dist(p, row_bg_bgr_at(frame, row_bg, y)) <= 6
-                    || (bg_dist(p, median_pixel(2, y)) <= 6
-                        && bg_dist(p, median_pixel(frame.width - 3, y)) <= 6)
-            };
+            let background = |p, y| matches_background(frame, row_bg, y, p, 6);
             // A printed stripe changes color. Only a break exposes the background.
             // Check before refitting so a blended rim cannot restore the old aim.
             if (by + gap..=bottom - gap).any(|y| background(roof_pixel(apex, y), y)) {
@@ -3436,6 +3512,44 @@ fn find_target(
             }
             chosen.y = y;
             chosen.top_width = 2. * (y - chosen.top_y) / slope;
+        }
+        // A neutral disc on a pale top can be darker than the surface.
+        // On a saturated one the brightest channel may not change at all.
+        let x = chosen.x.round() as usize;
+        let y = chosen.y.round() as usize;
+        let pad = 2 * gap;
+        if !needs_marker && chosen.dot.is_none() && x > pad && x + pad + 1 < frame.width
+            && y >= pad + gap && y + pad + gap < frame.height
+        {
+            let face = median(x - pad, y - gap);
+            let uniform = [x - pad, x + pad].into_iter().all(|u| {
+                [y - gap, y + gap].into_iter().all(|v| {
+                    let sample = median(u, v);
+                    bg_dist(sample, face) <= 8 && sample != [245; 3]
+                })
+            });
+            let saturated = face.iter().any(|&p| p >= 245)
+                && f64::from(hsv_sat_255(face)) >= cfg.f("block_hue_sat_min");
+            if uniform && (wb.is_white_block || saturated) {
+                let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
+                let ink = DotInk::OnFace { blend_floor };
+                let query = DotQuery { cx: chosen.x, cy: chosen.y, radius: radius.min(18. * scale_x), ink };
+                let accept = |u: f64, v: f64| {
+                    let (col, row) = (u.round() as usize, v.round() as usize);
+                    // On pale faces a printed band can border a grey ellipse.
+                    // The plain surface must continue past both ends of the disc.
+                    (u - chosen.x).hypot(v - chosen.y) <= gap as f64 && reachable(u, v)
+                        && bg_dist(pixel(col, row), [245; 3]) <= 8
+                        && (!wb.is_white_block || (gap + 1..=pad).all(|d| {
+                            [row - d, row + d].into_iter().all(|v| bg_dist(median(col, v), face) <= 8)
+                        }))
+                };
+                if let Some(dot) = find_dot_if(frame, query, cfg, scratch.region, scratch.dot_mask, accept)?
+                    .filter(|_| landing_supported(frame, row_bg, &chosen, axis_y))
+                {
+                    (chosen.x, chosen.y, chosen.dot) = (dot.0, dot.1, Some(dot));
+                }
+            }
         }
     }
     if needs_marker && chosen.dot.is_none() {
@@ -4187,7 +4301,10 @@ impl Vision {
             }
             // Contours fill holes and refinement can move the aim. Check the
             // raw surface around the final point, including marked and bonus tiles.
-            if d.target.as_ref().is_some_and(|b| !landing_supported(frame, row_bg, b)) {
+            if d.target.as_ref().is_some_and(|b| {
+                let axis_y = p.y - (b.x - p.x).abs() * self.cfg.f("axis_slope");
+                !landing_supported(frame, row_bg, b, axis_y)
+            }) {
                 d.target = None;
                 d.ambiguous_target = true;
                 diag.special_kind = None;
@@ -4518,7 +4635,7 @@ mod tests {
                     cx,
                     cy,
                     radius: 17.,
-                    painted: true,
+                    ink: DotInk::Neutral,
                 },
                 &cfg,
                 &mut RegionScratch::default(),
