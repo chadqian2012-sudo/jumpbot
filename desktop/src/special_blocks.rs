@@ -588,11 +588,11 @@ fn silver_ring_pair(
             // center can miss both center lines, especially after mirroring.
             let on_disc = |x, y| ccl.labels[y * rw + x] == inner.id;
             let pixel = |x, y| bgr_at(frame, rx0 + x, ry0 + y);
+            let light = |x, y| pixel(x, y).into_iter().map(i32::from).sum::<i32>();
             let mut gaps = (iy + ibh / 4..iy + ibh - ibh / 4)
                 .flat_map(|y| (ix + ibw / 4..ix + ibw - ibw / 4).map(move |x| (x, y)))
                 .filter(|&(x, y)| !on_disc(x, y));
-            let darkest = gaps.clone()
-                .min_by_key(|&(x, y)| pixel(x, y).into_iter().map(u16::from).sum::<u16>());
+            let darkest = gaps.clone().min_by_key(|&(x, y)| light(x, y));
             let obscured = darkest.is_some_and(|(x, y)| {
                 // Only the highlight pass can split a surface at a dim sample.
                 // Require a single compact dip enclosed by the same component.
@@ -610,11 +610,10 @@ fn silver_ring_pair(
                 })) {
                     return false;
                 }
-                // Interpolation spreads one sample into two tapered profiles.
-                // Each pair must lose less light than the peak. A slit has
-                // either a plateau or more directional loss than the mix allows.
+                // A straight cut can be separable too. Exclude plateaus and
+                // elongated profiles in each channel before testing the corners.
                 let bg = row_bg_at(frame, &[], ry0 + y);
-                (0..3).any(|c| {
+                if (0..3).any(|c| {
                     let at = |x, y| i32::from(pixel(x, y)[c]);
                     let rim = at(x - 2, y).min(at(x + 2, y)).min(at(x, y - 2)).min(at(x, y + 2));
                     let peak = rim - at(x, y);
@@ -624,7 +623,26 @@ fn silver_ring_pair(
                     loss.sort_unstable();
                     let [(weak, edge), (strong, _)] = loss;
                     edge >= rim || strong >= peak || mixed >= strong || mixed <= strong - weak
-                })
+                }) {
+                    return true;
+                }
+                // Bilinear weights separate along the two axes. A corner's
+                // loss times the peak must equal the product of the axial
+                // losses, within one rounding level per channel. A missing
+                // quadrant can otherwise look like two plausible profiles.
+                let surface = light(x - 2, y).min(light(x + 2, y))
+                    .min(light(x, y - 2)).min(light(x, y + 2));
+                [x - 1, x + 1].into_iter().any(|a| [y - 1, y + 1].into_iter().any(|b| {
+                    // Estimate the local surface from the enclosing rim.
+                    let rim = (light(2 * a - x, b) + light(a, 2 * b - y)) / 2;
+                    let peak = rim - light(x, y);
+                    let corner = light(a, b);
+                    let (h, v) = (light(a, y), light(x, b));
+                    let product = (rim - h) * (rim - v);
+                    let shoulder = h.max(v);
+                    peak <= 0 || (peak * (rim - corner) - product).abs() > 3 * peak
+                        || (shoulder < surface && !(shoulder < corner && corner < rim))
+                }))
             });
             // A cut can distort the inner bounds. Only a rejection may survive
             // that distortion, and it still requires the concentric dark groove.
