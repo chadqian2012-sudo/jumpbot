@@ -86,11 +86,8 @@ fn predict_charge_ms(
             };
             let a = estimate(older);
             let b = estimate(recent);
-            if a * b > 0. {
-                a.abs().min(b.abs()).copysign(a)
-            } else {
-                0.
-            }
+            // The signed geometric mean fades to zero if either period lacks support.
+            (a * b).max(0.).sqrt().copysign(a)
         };
         let pos = d / MIN_SPAN_PX;
         let left = pos.floor() * MIN_SPAN_PX;
@@ -1781,6 +1778,9 @@ mod tests {
         let adjusted = cal.predict(JumpDir::Right, 160.);
         assert!(400. < adjusted && adjusted < 416.);
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
+        // Unequal evidence: 12 ms in the older part and 16/3 ms in the recent part.
+        cal.push(JumpDir::Right, sample(400.));
+        assert_eq!(cal.predict(JumpDir::Right, 160.), 408.);
         cal.local_timing = false;
         assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
 
