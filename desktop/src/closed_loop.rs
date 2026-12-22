@@ -1783,6 +1783,14 @@ mod tests {
         let adjusted = cal.predict(JumpDir::Right, 160.);
         assert!(400. < adjusted && adjusted < 416.);
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
+
+        // A perfect fitted line can still make the out-of-range jumps
+        // worse than the existing local prediction. Validate actual timings.
+        let mut prior = OnlineCalibrator::new(2., 0.);
+        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 208., 172., 208.] {
+            prior.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
+        }
+        assert!(!prior.params(JumpDir::Right).promoted);
     }
 
     #[test]
