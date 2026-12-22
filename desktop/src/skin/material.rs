@@ -1090,14 +1090,13 @@ fn texture_planes(
 
 // Interpolation can join the body to a flat platform. Repeated colours at the
 // corridor's left and right edges describe that backdrop, even for new skins.
-fn without_backdrop_mask(
+fn remove_backdrop(
     lab: LabView<'_>,
     roi: Rect,
     material: &[u8],
     width: i32,
-    morph_scratch: &mut Vec<u64>,
     mat_scratch: &mut MaterialScratch,
-) -> Mask {
+) {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let (lab_cols, ox, oy) = (lab.cols, roi.x as usize, roi.y as usize);
     mat_scratch.border_colors.clear();
@@ -1141,7 +1140,6 @@ fn without_backdrop_mask(
             }
         }
     }
-    substantial_mask(&mat_scratch.remaining, w, h, width, morph_scratch)
 }
 
 #[cfg(test)]
@@ -1153,7 +1151,14 @@ fn without_backdrop_roi(
     morph_scratch: &mut Vec<u64>,
 ) -> Vec<u8> {
     let mut ms = MaterialScratch::default();
-    let m = without_backdrop_mask(lab, roi, material, width, morph_scratch, &mut ms);
+    remove_backdrop(lab, roi, material, width, &mut ms);
+    let m = substantial_mask(
+        &ms.remaining,
+        roi.width as usize,
+        roi.height as usize,
+        width,
+        morph_scratch,
+    );
     let mut out = vec![0u8; (roi.width * roi.height) as usize];
     m.write_bytes(&mut out);
     out
@@ -1198,6 +1203,7 @@ pub(super) fn visit_bodies(
     let mut planes = Vec::new();
     let mut material_count = 0;
     let mut shaded_body = None;
+    let mut lit = None;
     if backdrop {
         let Some(cache) = cached_mat.as_ref() else {
             return;
@@ -1213,28 +1219,26 @@ pub(super) fn visit_bodies(
         if !edge_has_fg {
             return;
         }
-        planes.push(without_backdrop_mask(
-            lab,
-            roi,
-            mat,
+        remove_backdrop(lab, roi, mat, width, mat_scratch);
+        planes.push(substantial_mask(
+            &mat_scratch.remaining,
+            rw,
+            rh,
             width,
             morph_scratch,
-            mat_scratch,
         ));
     } else {
-        if cached_mat.is_none() {
-            let mut buf = Vec::new();
-            material_plane_roi_into(lab, roi, sample, &mut buf);
-            *cached_mat = Some(CachedMaterial {
-                mat: buf,
-                can_have_substantial: false,
-            });
-        }
+        let mut mat = Vec::new();
+        material_plane_roi_into(lab, roi, sample, &mut mat);
+        // The final gold pass resamples the same head in shadow.
+        lit = cached_mat.replace(CachedMaterial {
+            mat,
+            can_have_substantial: false,
+        });
         let cache = cached_mat.as_mut().unwrap();
         let mat = cache.mat.as_slice();
         let base_mask = Mask::from_pixels(mat, rw, rh);
         if base_mask.is_empty() {
-            cache.can_have_substantial = false;
             return;
         }
         let mut m3 = base_mask.clone();
@@ -1343,7 +1347,14 @@ pub(super) fn visit_bodies(
         // A flat gold flank can lack texture. Repair its existing material
         // component in isolation so the platform edge cannot join it.
         planes.extend(shaded_body);
-        if backdrop && gold_material(sample) {
+        if (backdrop || lit.is_some()) && gold_material(sample) {
+            if let Some(mut lit) = lit {
+                // Keep the highlight while recovering the shaded flank.
+                for (pixel, &dark) in lit.mat.iter_mut().zip(&cached_mat.as_ref().unwrap().mat) {
+                    *pixel |= dark;
+                }
+                remove_backdrop(lab, roi, &lit.mat, width, mat_scratch);
+            }
             // Compression can vary a tape colour from row to row. Remove its
             // local border samples before opening the isolated gold core.
             for (dy, row) in mat_scratch.remaining.chunks_exact_mut(rw).enumerate() {
