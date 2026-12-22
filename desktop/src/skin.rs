@@ -1083,37 +1083,29 @@ impl Scene<'_> {
                         continue;
                     }
                     let bg = &line[edge];
-                    let visible =
-                        strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
-                    exposed |= visible;
-                    // Check to the first support probe, even if the gold
-                    // contour ends short. One noisy pixel cannot bridge a gap.
-                    if (-3..=offsets[0]).contains(&(row - body.br().y))
-                        && (body.x..body.br().x)
-                            .filter(|&col| {
-                                let p = &line[col as usize];
-                                if same_lab(p, bg) {
-                                    return false;
-                                }
-                                // Between two gold surfaces the gap can be blended
-                                // on both edges. Its entire width must be closer
-                                // to the background than the loss of yellow.
-                                if row < 3 || row as usize + 3 >= self.lab.rows {
-                                    return true;
-                                }
-                                let i = start + col as usize;
-                                let above = self.lab_b[i - 3 * self.lab.cols];
-                                let below = self.lab_b[i + 3 * self.lab.cols];
-                                let loss = above.min(below).saturating_sub(p[2]);
-                                (0..3).any(|c| {
-                                    p[c].abs_diff(bg[c]).saturating_add(LAB_NOISE) >= loss
-                                })
-                            })
-                            .take(2)
-                            .count()
-                            <= 1
-                    {
-                        return None;
+                    exposed |= strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+                    if (-3..=offsets[0]).contains(&(row - body.br().y)) {
+                        // Ignore the blended outline. One source pixel can spread
+                        // over adjacent columns but cannot span half the foot strip.
+                        let mut contact = (body.x + 1..body.br().x - 1).filter(|&col| {
+                            let p = &line[col as usize];
+                            if same_lab(p, bg) {
+                                return false;
+                            }
+                            // A gap between two gold surfaces can be blended on both sides.
+                            if row < 3 || row as usize + 3 >= self.lab.rows {
+                                return true;
+                            }
+                            let i = start + col as usize;
+                            let above = self.lab_b[i - 3 * self.lab.cols];
+                            let below = self.lab_b[i + 3 * self.lab.cols];
+                            let loss = above.min(below).saturating_sub(p[2]);
+                            (0..3).any(|c| p[c].abs_diff(bg[c]).saturating_add(LAB_NOISE) >= loss)
+                        });
+                        let first = contact.next()?;
+                        if contact.next_back()? - first < (right - left).min(body.width - 2) / 2 {
+                            return None;
+                        }
                     }
 
                     // At a resampled foot, a thin gap can lose all exact background
