@@ -2619,14 +2619,25 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
                 // brightness is compatible with sky, a change in hue is not.
                 let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
                 delta.sort_unstable();
-                delta[2] - delta[0] <= 6 && delta[1].abs() <= 8
+                if delta[1].abs() <= 8 {
+                    return delta[2] - delta[0] <= 6;
+                }
+                // A slit can straddle two rows after scaling. Both must be
+                // closer to the background than to the surrounding bright disc.
+                let dip = |&c: &usize| {
+                    let edge = |yy: usize| pixels[yy * frame.width + x][c];
+                    let rim = edge(y - 2).min(edge(y + 2));
+                    let pair = p[c].max(edge(y - 1).min(edge(y + 1)));
+                    2 * u16::from(pair) < u16::from(rim) + u16::from(bg[c])
+                };
+                delta[0] > 0 && delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
             })
         };
         for y in top..end {
             if (left..right).any(|x| {
                 // A split spanning the whole face leaves only the lower
                 // fragment in the box. Check the projected center above it.
-                let split = x == cx && y.abs_diff(axis) <= 1 && axis_y < b.top_y;
+                let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
                 sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
                     && solid(x, y - dy) && solid(x, y + dy)
                     && (sky(x + 1, y) || sky(x, y + 1))

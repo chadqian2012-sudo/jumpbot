@@ -147,6 +147,7 @@ impl ClosedLoopResult {
 pub(crate) struct OnlineCalibrator {
     base_k: f64,
     base_b: f64,
+    pub(crate) local_timing: bool,
     left: DirParams,
     right: DirParams,
     samples_left: Vec<CalibSample>,
@@ -164,6 +165,7 @@ impl OnlineCalibrator {
         Self {
             base_k,
             base_b,
+            local_timing: true,
             left: DirParams::unpromoted(base_k, base_b),
             right: DirParams::unpromoted(base_k, base_b),
             samples_left: Vec::new(),
@@ -171,15 +173,9 @@ impl OnlineCalibrator {
         }
     }
 
-    pub(crate) fn set_base(&mut self, base_k: f64, base_b: f64) {
-        self.base_k = base_k;
-        self.base_b = base_b;
-        if !self.left.promoted {
-            self.left = DirParams::unpromoted(base_k, base_b);
-        }
-        if !self.right.promoted {
-            self.right = DirParams::unpromoted(base_k, base_b);
-        }
+    fn estimate(&self, dir: JumpDir, d: f64, history: &[CalibSample]) -> f64 {
+        let local = if self.local_timing { history } else { &[] };
+        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b, local)
     }
 
     pub(crate) fn params(&self, dir: JumpDir) -> &DirParams {
@@ -197,7 +193,7 @@ impl OnlineCalibrator {
     }
 
     pub(crate) fn predict(&self, dir: JumpDir, d: f64) -> f64 {
-        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b, self.samples(dir))
+        self.estimate(dir, d, self.samples(dir))
     }
 
     pub(crate) fn admit_closed_loop(
@@ -205,13 +201,19 @@ impl OnlineCalibrator {
         dir: JumpDir,
         res: &ClosedLoopResult,
         actual_hold_ms: f64,
-    ) -> Option<f64> {
+    ) -> Option<(f64, bool)> {
+        // Use the takeoff history before the oldest jump leaves the rolling window.
+        let previous = *self.params(dir);
+        let expected = self.predict(dir, res.d_actual);
         if !self.push(dir, res.sample(actual_hold_ms)) {
             return None;
         }
-        // A new fit can be active now. Keep the landing out of its own residual.
-        let (landing, history) = self.samples(dir).split_last()?;
-        Some(predict_charge_ms(self.params(dir), landing.d_actual, self.base_k, self.base_b, history))
+        if *self.params(dir) == previous {
+            return Some((expected, false));
+        }
+        // Rebase the first residual of a new fit without training on its own landing.
+        let (_, history) = self.samples(dir).split_last()?;
+        Some((self.estimate(dir, res.d_actual, history), true))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -240,12 +242,7 @@ impl OnlineCalibrator {
         if n < MIN_PROMOTE_SAMPLES {
             return false;
         }
-        let split = (n * 2) / 3;
-        if split < 4 || n - split < 2 {
-            return false;
-        }
-        let train = &samples[..split];
-        let holdout = &samples[split..];
+        let (train, holdout) = samples.split_at(n * 2 / 3);
 
         let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line_with_bounds(train) else {
             return false;
@@ -257,8 +254,9 @@ impl OnlineCalibrator {
             return false;
         }
 
+        let history = if self.local_timing { train } else { &[] };
         let rmse_cur = rmse_on(holdout, |d| {
-            predict_charge_ms(cur_params, d, self.base_k, self.base_b, train)
+            predict_charge_ms(cur_params, d, self.base_k, self.base_b, history)
         });
         let candidate = DirParams {
             k: k_cand,
@@ -268,7 +266,7 @@ impl OnlineCalibrator {
             promoted: true,
         };
         let rmse_cand = rmse_on(holdout, |d| {
-            predict_charge_ms(&candidate, d, self.base_k, self.base_b, train)
+            predict_charge_ms(&candidate, d, self.base_k, self.base_b, history)
         });
         if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
             return false;
@@ -1783,6 +1781,8 @@ mod tests {
         let adjusted = cal.predict(JumpDir::Right, 160.);
         assert!(400. < adjusted && adjusted < 416.);
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
+        cal.local_timing = false;
+        assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.
@@ -1791,6 +1791,23 @@ mod tests {
             prior.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
         }
         assert!(!prior.params(JumpDir::Right).promoted);
+        prior.local_timing = false;
+        assert!(prior.try_promote(JumpDir::Right));
+
+        // The first of the 256 observations supports this press, then expires.
+        let mut full = OnlineCalibrator::new(2.61, 18.);
+        full.push(JumpDir::Right, sample(446.04));
+        for _ in 2..MAX_CALIB_SAMPLES {
+            full.push(JumpDir::Right, CalibSample { d_actual: 200., ..sample(540.) });
+        }
+        full.push(JumpDir::Right, sample(446.04));
+        let cl = ClosedLoopResult {
+            d_target: 160., d_actual: 160., along_err: 0., cross_err: 0.,
+            cam_shift: (0., 0.), reg_trusted: true, method: "bg_ncc", confidence: 1.,
+        };
+        let press = full.predict(JumpDir::Right, cl.d_actual);
+        assert!((press - 440.82).abs() < 1e-8);
+        assert_eq!(full.admit_closed_loop(JumpDir::Right, &cl, press), Some((press, false)));
     }
 
     #[test]

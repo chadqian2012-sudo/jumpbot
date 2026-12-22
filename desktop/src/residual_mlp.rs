@@ -643,9 +643,8 @@ impl ResidualAgent {
         actual_hold_ms: f64,
         features: [f64; IN_DIM],
     ) -> Option<PromotionOutcome> {
-        let previous = *calibrator.params(dir);
-        let physics_hold_ms = calibrator.admit_closed_loop(dir, cl, actual_hold_ms)?;
-        if *calibrator.params(dir) != previous {
+        let (physics_hold_ms, refitted) = calibrator.admit_closed_loop(dir, cl, actual_hold_ms)?;
+        if refitted {
             *self = Self::new(self.seed);
         }
         let source = if cl.method == "dot_truth" {
