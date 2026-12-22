@@ -663,6 +663,29 @@ fn face_center_on_mask_ext(
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tolerance = (0.025 * bw as f64).max(3.0);
     let limit = (bh - 1).min((0.6 * bw as f64 * dx_per_dy) as usize + 4);
+    let chord_center = |width: f64, half: f64, last: usize| {
+        let mut mids = Vec::new();
+        let chord_tol = (0.08 * width).max(4.0);
+        let offset = width - 2.0 * half * dx_per_dy;
+        for &(y, l, r) in &row_spans {
+            if y > last {
+                break;
+            }
+            let dy = (y as f64).min(2.0 * half - y as f64);
+            let expected = 2.0 * dy * dx_per_dy + offset;
+            if l > 1
+                && r + 2 < w
+                && expected >= 4.0
+                && ((r - l + 1) as f64 - expected).abs() <= chord_tol
+            {
+                mids.push((l + r) as f64 * 0.5);
+            }
+        }
+        if mids.len() < 4 {
+            return None;
+        }
+        median_f64(&mut mids)
+    };
     let mut best_fit: Option<(f64, f64, f64)> = None;
     for (l, r) in corners {
         let corner = (l + r) as f64 * 0.5;
@@ -679,7 +702,8 @@ fn face_center_on_mask_ext(
                 .or_else(|| fallback(corner));
         }
         // The row range is inclusive and fits in the initialized mask.
-        let mut row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
+        let fit = |x| jumpbot_vision::fit_vertex(mask, w, 0, limit, x, dx_per_dy, tolerance);
+        let mut row = fit(corner);
         let mut width = 2.0 * row as f64 * dx_per_dy;
         // A finite top chord can stop the point fit before either lateral vertex.
         // Accept its endpoints only when both edges trace continuously to the full observed width.
@@ -701,6 +725,19 @@ fn face_center_on_mask_ext(
                     width = bw as f64;
                     break;
                 }
+            }
+        }
+        // A compressed tip on a joined face can be several columns off.
+        // Refit both edges from the upper chords and still require the full vertex fit.
+        if width < narrow
+            && piece_pos.is_some_and(|(_, y)| (by as f64..(by + bh) as f64).contains(&y))
+        {
+            let half = 0.5 * narrow * slope;
+            if let Some(x) = chord_center(narrow, half, half as usize)
+                .filter(|&x| x != corner && (x - corner).abs() <= gap as f64)
+            {
+                row = row.max(fit(x));
+                width = 2.0 * row as f64 * dx_per_dy;
             }
         }
         if row >= 0 && width >= 0.30 * bw as f64 && best_fit.is_none_or(|(_, _, best)| width > best)
@@ -752,28 +789,8 @@ fn face_center_on_mask_ext(
                 });
             }
         }
-        // Pass-2 row-by-row cx refit on clean symmetric chord rows.
-        let mut refit_mids = Vec::new();
         let max_row = (tw_d * slope).round() as usize;
-        let chord_tol = (0.08 * tw_d).max(4.0);
-        for &(y, l, r) in &row_spans {
-            if y > max_row {
-                break;
-            }
-            if l <= 1 || r + 2 >= w {
-                continue;
-            }
-            let yf = y as f64;
-            let w_exp = (2.0 * yf.min(2.0 * cy_d_rel - yf) * dx_per_dy + span_offset).max(0.0);
-            if w_exp >= 4.0 && (((r - l + 1) as f64) - w_exp).abs() <= chord_tol {
-                refit_mids.push((l + r) as f64 * 0.5);
-            }
-        }
-        let final_cx = if refit_mids.len() >= 4 {
-            median_f64(&mut refit_mids).unwrap_or(cx_d)
-        } else {
-            cx_d
-        };
+        let final_cx = chord_center(tw_d, cy_d_rel, max_row).unwrap_or(cx_d);
         return Some(FaceCenterResult {
             x: final_cx,
             y: cy_d_abs,
@@ -2592,21 +2609,25 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
         let dy = 2 * gap;
         let top = cy.min(axis).saturating_sub(gap).max(dy);
         let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
-        // Next to the center one resampled channel can carry the whole
-        // color error. Farther out, require agreement on every channel.
         let sky = |x: usize, y: usize| {
             let p = pixels[y * frame.width + x];
             matches_background(frame, row_bg, y, |bg| {
-                if x.abs_diff(cx) <= r {
-                    (0..3).map(|c| i32::from(p[c].abs_diff(bg[c]))).sum::<i32>() <= 6
-                } else {
-                    bg_dist(p, bg) <= 2
+                if x.abs_diff(cx) > r {
+                    return bg_dist(p, bg) <= 2;
                 }
+                // Resampling blends a slit with the disc. A small shift in
+                // brightness is compatible with sky, a change in hue is not.
+                let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
+                delta.sort_unstable();
+                delta[2] - delta[0] <= 6 && delta[1].abs() <= 8
             })
         };
         for y in top..end {
             if (left..right).any(|x| {
-                sky(x, y) && solid(x - reach, y) && solid(x + reach, y)
+                // A split spanning the whole face leaves only the lower
+                // fragment in the box. Check the projected center above it.
+                let split = x == cx && y.abs_diff(axis) <= 1 && axis_y < b.top_y;
+                sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
                     && solid(x, y - dy) && solid(x, y + dy)
                     && (sky(x + 1, y) || sky(x, y + 1))
             }) {
