@@ -2630,7 +2630,7 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
                     let pair = p[c].max(edge(y - 1).min(edge(y + 1)));
                     2 * u16::from(pair) < u16::from(rim) + u16::from(bg[c])
                 };
-                delta[0] > 0 && delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
+                delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
             })
         };
         for y in top..end {
