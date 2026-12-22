@@ -84,30 +84,42 @@ impl Config {
         let user: Value =
             serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
         for (k, v) in user.as_object().ok_or("config.json 需要一个对象")? {
-            let Some(default) = cfg.0.get(k) else {
+            let Some(slot) = cfg.0.get_mut(k) else {
                 eprintln!("忽略未知配置项 {k}");
                 continue;
             };
-            let valid = match default {
-                Value::Number(_) => v.is_number(),
-                Value::Bool(_) => v.is_boolean(),
-                Value::String(_) => v.is_string(),
-                Value::Array(a) => v.as_array().is_some_and(|b| {
-                    b.len() == a.len()
-                        && b.iter()
-                            .all(|x| x.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
-                }),
-                _ => false,
-            };
-            if !valid {
-                return Err(format!("配置项 {k} 类型或范围不正确"));
-            }
-            cfg.0[k] = v.clone();
+            Self::assign(k, slot, v.clone())?;
         }
         cfg.validate()?;
         Ok(cfg)
     }
+    fn assign(key: &str, slot: &mut Value, value: Value) -> Result<()> {
+        let valid = match slot {
+            Value::Array(a) => value.as_array().is_some_and(|b| {
+                b.len() == a.len()
+                    && b.iter()
+                        .all(|x| x.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+            }),
+            _ => std::mem::discriminant(slot) == std::mem::discriminant(&value),
+        };
+        if !valid {
+            return Err(format!("配置项 {key} 类型或范围不正确"));
+        }
+        *slot = value;
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
+        for key in ["window_title_pattern", "window_exe_hint"] {
+            if self.s(key).trim().is_empty() {
+                return Err(format!("{key} 不能为空，避免选错游戏窗口"));
+            }
+        }
+        if (0..2).any(|i| self.at("press_point", i) >= 1.) {
+            return Err("press_point 必须在窗口内，坐标应小于 1".into());
+        }
+        if (0..2).any(|i| self.at("score_roi", i) >= self.at("score_roi", i + 2)) {
+            return Err("score_roi 的右界须大于左界，下界须大于上界".into());
+        }
         let dim = |key: &str| {
             self.0[key]
                 .as_u64()
@@ -122,19 +134,6 @@ impl Config {
             return Err(
                 "标定宽高必须为正整数，总像素不能超过 33554432，尺寸容差必须为非负整数".into(),
             );
-        }
-        for key in [
-            "startup_wait_s",
-            "start_delay_s",
-            "window_wait_s",
-            "max_runtime_s",
-            "settle_timeout_s",
-            "acquire_poll_ms",
-            "settle_poll_ms",
-        ] {
-            if self.f(key) < 0.0 {
-                return Err(format!("{key} 必须非负"));
-            }
         }
         if self.0["max_jumps"].as_u64().is_none()
             || self.f("press_duration_min_ms") <= 0.
@@ -157,7 +156,6 @@ impl Config {
             "residual_trim_ratio",
             "k",
             "gamma",
-            "score_reread_first_ms",
             "restart_wait_s",
         ] {
             if self.f(key) < 0. {
@@ -184,7 +182,7 @@ impl Config {
             "settle_timeout_s",
         ] {
             if std::time::Duration::try_from_secs_f64(self.f(key)).is_err() {
-                return Err(format!("{key} 超出计时范围"));
+                return Err(format!("{key} 须为非负数且在计时范围内"));
             }
         }
         Ok(())

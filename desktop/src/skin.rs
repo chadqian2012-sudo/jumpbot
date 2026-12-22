@@ -54,10 +54,11 @@ struct Selection {
     matches: Vec<(Rect, SkinMatch)>,
 }
 
-fn head_kind(width: i32, b: Rect, circularity: f64, solidity: f64) -> i32 {
+const HEAD_SOLIDITY: f64 = 0.72;
+
+fn head_kind(width: i32, b: Rect, circularity: f64) -> i32 {
     let aspect = f64::from(b.width) / f64::from(b.height);
     if !(8f64.max(f64::from(width) * 0.018)..=f64::from(width) * 0.10).contains(&f64::from(b.width))
-        || solidity < 0.72
     {
         return 0;
     }
@@ -1027,6 +1028,18 @@ fn erode_bytes(mask: &[u8], w: usize, h: usize, scratch: &mut Vec<u64>) -> Vec<u
     out
 }
 
+fn gold_material(sample: &material::Material) -> bool {
+    // In OpenCV Lab, neutral a/b are 128. Require a yellow head outside its own colour spread.
+    sample.colour[2] - 128. > sample.tolerance
+        && (sample.colour[1] - 128.).abs() <= sample.tolerance
+}
+
+const LAB_NOISE: u8 = 2;
+
+fn same_lab(p: &[u8; 3], q: &[u8; 3]) -> bool {
+    (0..3).all(|i| p[i].abs_diff(q[i]) <= LAB_NOISE)
+}
+
 struct Scene<'a> {
     lab: material::LabView<'a>,
     lab_l: &'a [u8],
@@ -1040,13 +1053,133 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
-    fn support_under(&self, x: i32, y: i32, diameter: f64) -> Option<Vec<(usize, usize)>> {
+    fn support_under(
+        &self,
+        x: i32,
+        body: Rect,
+        diameter: f64,
+        gold: bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        let offsets = [6, 10, 14, 18, 24];
+        let left = (x - 4).max(0);
+        let right = (x + 5).min(self.width);
+        let y = body.br().y + self.top;
+        if gold {
+            // Check through the second support row even if the contour ends short.
+            let end = (body.br().y + offsets[1]).min(self.lab.rows as i32);
+            let mut empty = 0;
+            for row in body.y + body.height / 4..end {
+                let start = row as usize * self.lab.cols;
+                let line = &self.lab.pixels[start..][..self.lab.cols];
+                let strip = &line[left as usize..right as usize];
+                let far = line.len() - 3;
+                let agree = same_lab(&line[2], &line[far]);
+                let near_foot = row.abs_diff(body.br().y) <= 3;
+                let mut exposed = false;
+                for edge in [2, far] {
+                    // An object may cover one margin. Never pool votes across sides.
+                    let index = (row + self.top) as usize * self.lab.cols + edge;
+                    if !agree && self.support.is_some_and(|mask| mask[index] != 0) {
+                        continue;
+                    }
+                    let bg = &line[edge];
+                    exposed |= strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+                    if (-3..=offsets[0]).contains(&(row - body.br().y)) {
+                        // Ignore the blended outline. One source pixel can spread
+                        // over adjacent columns but cannot span half the foot strip.
+                        let mut contact = (body.x + 1..body.br().x - 1).filter(|&col| {
+                            let p = &line[col as usize];
+                            if same_lab(p, bg) {
+                                return false;
+                            }
+                            // A gap between two gold surfaces can be blended on both sides.
+                            if row < 3 || row as usize + 3 >= self.lab.rows {
+                                return true;
+                            }
+                            let i = start + col as usize;
+                            let above = self.lab_b[i - 3 * self.lab.cols];
+                            let below = self.lab_b[i + 3 * self.lab.cols];
+                            let loss = above.min(below).saturating_sub(p[2]);
+                            (0..3).any(|c| p[c].abs_diff(bg[c]).saturating_add(LAB_NOISE) >= loss)
+                        });
+                        let first = contact.next()?;
+                        if contact.next_back()? - first < (right - left).min(body.width - 2) / 2 {
+                            return None;
+                        }
+                    }
+
+                    // At a resampled foot, a thin gap can lose all exact background
+                    // pixels. Require open flanks and a continuous break wider than
+                    // half the support strip, allowing the contour to shift sideways.
+                    if near_foot
+                        && row >= 3
+                        && row as usize + 3 < self.lab.rows
+                        // The right edge is exclusive. Skip the first blended
+                        // exterior column on each side before sampling three.
+                        && body.x >= 4
+                        && body.br().x + 3 < self.width
+                        && (1..=3).all(|d| {
+                            same_lab(&line[(body.x - 1 - d) as usize], bg)
+                                && same_lab(&line[(body.br().x + d) as usize], bg)
+                        })
+                    {
+                        let mut run = 0;
+                        let (mut rise_sum, mut bright_count) = (0u16, 0u16);
+                        for (dx, p) in strip.iter().enumerate() {
+                            let i = start + left as usize + dx;
+                            let above = self.lab.pixels[i - 3 * self.lab.cols];
+                            let below = self.lab.pixels[i + 3 * self.lab.cols];
+                            // A direct gold-to-platform blend has no lightness
+                            // extremum towards the background as the yellow fades.
+                            let rise = p[0].saturating_sub(above[0].max(below[0]));
+                            let brighter =
+                                rise >= LAB_NOISE && p[0].saturating_sub(bg[0]) <= LAB_NOISE;
+                            let darker = above[0].min(below[0]).saturating_sub(p[0])
+                                > 2 * LAB_NOISE
+                                && bg[0].saturating_sub(p[0]) <= LAB_NOISE;
+                            if above[2].saturating_sub(p[2]) > 2 * LAB_NOISE
+                                && bg[2].saturating_sub(p[2]) <= LAB_NOISE
+                                && (brighter
+                                    || darker
+                                    || (same_lab(p, bg) && !same_lab(&below, bg)))
+                            {
+                                run += 1;
+                                // Resampling redistributes a bright crest across columns.
+                                // Require the same contrast on average within this run.
+                                if brighter {
+                                    rise_sum += u16::from(rise);
+                                    bright_count += 1;
+                                }
+                                if run > strip.len() / 2
+                                    && (bright_count == 0
+                                        || rise_sum > u16::from(2 * LAB_NOISE) * bright_count)
+                                {
+                                    return None;
+                                }
+                            } else {
+                                run = 0;
+                                (rise_sum, bright_count) = (0, 0);
+                            }
+                        }
+                    }
+                    if line[2] == line[far] {
+                        break;
+                    }
+                }
+                if exposed {
+                    empty += 1;
+                    if empty >= 3 {
+                        return None;
+                    }
+                } else {
+                    empty = 0;
+                }
+            }
+        }
         let Some(mask) = self.support else {
             return Some(Vec::new());
         };
-        let left = (x - 4).max(0);
-        let right = (x + 5).min(self.width);
-        let rows: Vec<_> = [6, 10, 14, 18, 24]
+        let rows: Vec<_> = offsets
             .into_iter()
             .map(|d| y + d)
             .filter(|&py| py < self.height)
@@ -1110,7 +1243,7 @@ impl Scene<'_> {
         fill_buf: &mut Vec<u8>,
     ) -> bool {
         let origin = Point::new(0, self.top);
-        let b = body.bounds;
+        let mut b = body.bounds;
         let h = head.bounds;
         if body.solidity < 0.86
             || !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin)
@@ -1158,12 +1291,87 @@ impl Scene<'_> {
         {
             return false;
         }
+        let gold = gold_material(sample);
+        let mut foot_x = center_x(b);
+        if gold {
+            // Allow one mixed row next to the gold body. Sampling beyond the
+            // contour can mistake an entire strip of tape for the foot.
+            let cx = round(center_x(h));
+            let left = (cx - rows).max(b.x) as usize;
+            let right = (cx + rows + 1).min(b.br().x) as usize;
+            let band = |y: i32| {
+                let offset = y as usize * self.lab.cols;
+                &self.lab_b[offset + left..offset + right]
+            };
+            let body = colour[2] - f64::from(LAB_NOISE);
+            let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
+                band(y)
+                    .iter()
+                    .zip(band(y + 1))
+                    .zip(band(y - 1))
+                    .filter(|&((&v, &below), &above)| {
+                        f64::from(v) >= body
+                            || (f64::from(above) >= body
+                                && 2. * f64::from(v) >= colour[2] + f64::from(below))
+                    })
+                    .count()
+                    > (right - left) / 2
+            });
+            // A narrow fragment can end inside the shaded body. Retry the full
+            // contour only when the same material continues below the tip.
+            if widths[b.height as usize - 1] < rows && heel == Some(b.br().y - 1) {
+                let last = (b.br().y - 1) as usize * self.lab.cols;
+                let continues = (left..right).filter(|&x| {
+                    let p = &self.lab.pixels[last + x];
+                    (1..=2).all(|dy| same_lab(p, &self.lab.pixels[last + x + dy * self.lab.cols]))
+                });
+                // A flat platform can share the foot colour. Only a continuing
+                // body has shading across the same strip below the contour.
+                if continues.count() > (right - left) / 2
+                    && (1..=2).any(|dy| {
+                        let start = last + dy * self.lab.cols;
+                        let row = &self.lab.pixels[start + left..start + right];
+                        row.iter().any(|p| !same_lab(p, &row[row.len() / 2]))
+                    })
+                {
+                    return false;
+                }
+            }
+            let tail = heel.map_or(0, |y| b.br().y - y - 1);
+            if tail > 1 {
+                b.height -= tail;
+                if !upright_bounds(sel_height, sel_min_foot_ratio, h + origin, b + origin) {
+                    return false;
+                }
+            }
+            // A seam can join or cut one side of the foot. Check the upright
+            // torso above it when the box and the head disagree.
+            if center_x(h) != foot_x {
+                widths.clear();
+                widths.extend(
+                    mask_bytes
+                        .chunks_exact(b.width as usize)
+                        .take(b.height as usize / 2)
+                        .filter_map(|row| {
+                            let left = row.iter().position(|&v| v != 0)?;
+                            let right = row.iter().rposition(|&v| v != 0)?;
+                            Some((left + right + 1) as i32)
+                        }),
+                );
+                let axis = f64::from(b.x) + median_with(widths, median_buf) * 0.5;
+                // Do not move the foot for subpixel edge rounding.
+                if (axis - foot_x).abs() >= 1. {
+                    foot_x = axis;
+                }
+            }
+        }
         let foot_y = b.br().y + self.top;
-        let Some(points) = self.support_under(round(center_x(b)), foot_y, diameter(h)) else {
+        let Some(points) = self.support_under(round(foot_x), b, diameter(h), gold) else {
             return false;
         };
         let bounds = h | b;
         let mut silhouette = vec![0; bounds.area() as usize];
+        let mask_bytes = &mask_bytes[..b.area() as usize];
         for (part, pixels) in [(h, sample.mask.as_slice()), (b, mask_bytes)] {
             for (dy, row) in pixels.chunks_exact(part.width as usize).enumerate() {
                 let start = ((part.y - bounds.y) as usize + dy) * bounds.width as usize
@@ -1176,7 +1384,7 @@ impl Scene<'_> {
         out.push((
             h + origin,
             SkinMatch {
-                x: center_x(b),
+                x: foot_x,
                 y: f64::from(foot_y),
                 score: head.roundness.min(body.solidity),
                 bbox: (
@@ -1519,16 +1727,17 @@ fn visit(
         cols: crop_cols_u,
         rows: crop_rows_u,
     };
+    struct Fragment {
+        hull: Contour,
+        bounds: Rect,
+        gold_only: bool,
+        recovered: Vec<Head>,
+    }
     enum HeadSlot {
         Direct(Head),
-        Recover {
-            fragment: Contour,
-            bounds: Rect,
-            recovered: Vec<Head>,
-        },
+        Recover(Fragment),
     }
     let (mut head_slots, mut shapes, mut platforms) = (Vec::new(), Vec::new(), Vec::new());
-    let mut rec_count = 0usize;
     let h_min = 8f64.max(f64::from(width) * 0.018);
     let h_max = f64::from(width) * 0.10;
     let d_min = 0.9 * h_min;
@@ -1545,6 +1754,39 @@ fn visit(
             contour_pts,
             ..
         } = &mut scratch.workers[0];
+        let mut consider_head = |b: Rect, h: &[Point], area: f64, solid: bool| {
+            let roundness = circularity(h, area);
+            match (head_kind(width, b, roundness), solid) {
+                (1, true) => {
+                    if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
+                        head_slots.push(HeadSlot::Direct(Head {
+                            bounds: b,
+                            hull: h.to_vec(),
+                            roundness,
+                        }));
+                    }
+                }
+                // A distant horizontal shape can block backdrop recovery, but
+                // a broken edge still needs a complete gold head and upright body.
+                (2, true) | (1, false) => {
+                    let duplicate = head_slots.iter().position(|slot| {
+                        matches!(slot, HeadSlot::Recover(f) if f.bounds == b && f.hull == h)
+                    });
+                    if let Some(index) = duplicate {
+                        // The last discovery is first in OpenCV's reversed contour order.
+                        head_slots[index..].rotate_left(1);
+                    } else {
+                        head_slots.push(HeadSlot::Recover(Fragment {
+                            hull: h.to_vec(),
+                            bounds: b,
+                            gold_only: !solid,
+                            recovered: Vec::new(),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        };
         contours::find_contours_padded_i8(
             &mut scratch.edge_padded,
             crop_cols_u,
@@ -1598,41 +1840,30 @@ fn visit(
                         area,
                     });
                 }
-                if !maybe_head || solidity < 0.72 {
-                    return;
-                }
-                let roundness = circularity(h, area);
-                match head_kind(width, b, roundness, solidity) {
-                    1 => {
-                        if can_have_upright_body(sel_height, sel_min_foot, b + origin) {
-                            head_slots.push(HeadSlot::Direct(Head {
-                                bounds: b,
-                                hull: h.to_vec(),
-                                roundness,
-                            }));
+                let solid = solidity >= HEAD_SOLIDITY;
+                if maybe_head && (solid || allow_backdrop || support.is_some()) {
+                    consider_head(b, h, area, solid);
+                } else if maybe_platform && !solid && support.is_some() {
+                    // A neutral platform edge can join the head. Split where
+                    // no tolerance in gold_material can accept the colour.
+                    // Each arc still has to yield a complete, separate head.
+                    for arc in pts.split(|p| {
+                        let lab = lab_view.pixels[p.y as usize * crop_cols_u + p.x as usize];
+                        lab[2].saturating_sub(128) <= lab[1].abs_diff(128)
+                    }) {
+                        if arc.len() < 3 {
+                            continue;
+                        }
+                        let b = bounds_of(arc);
+                        if !(h_min..=h_max).contains(&f64::from(b.width)) {
+                            continue;
+                        }
+                        let h = convex_hull_into(arc, hull_sc);
+                        let area = contour_area_pts(h);
+                        if area >= 20. {
+                            consider_head(b, h, area, false);
                         }
                     }
-                    2 => {
-                        let duplicate = head_slots.iter().position(|slot| {
-                            matches!(
-                                slot,
-                                HeadSlot::Recover { bounds, fragment, .. }
-                                    if *bounds == b && fragment.as_slice() == h
-                            )
-                        });
-                        if let Some(index) = duplicate {
-                            // The last discovery is first in OpenCV's reversed contour order.
-                            head_slots[index..].rotate_left(1);
-                        } else {
-                            rec_count += 1;
-                            head_slots.push(HeadSlot::Recover {
-                                fragment: h.to_vec(),
-                                bounds: b,
-                                recovered: Vec::new(),
-                            });
-                        }
-                    }
-                    _ => {}
                 }
             },
         );
@@ -1641,116 +1872,61 @@ fn visit(
     head_slots.reverse();
     shapes.reverse();
     platforms.reverse();
-    if rec_count > 0 {
-        let mut rec_items: Vec<(usize, Contour, Rect)> = Vec::with_capacity(rec_count);
-        for (slot_idx, slot) in head_slots.iter_mut().enumerate() {
-            if let HeadSlot::Recover {
-                fragment, bounds, ..
-            } = slot
+    let fragments: Vec<_> = head_slots
+        .iter_mut()
+        .filter_map(|slot| match slot {
+            HeadSlot::Recover(f) => Some(f),
+            HeadSlot::Direct(_) => None,
+        })
+        .collect();
+    let recover = |f: &mut Fragment, worker: &mut WorkerScratch| {
+        for rec in material::recover_heads(
+            lab_view,
+            &f.hull,
+            f.bounds,
+            f.gold_only,
+            &mut worker.morph_scratch,
+            &mut worker.region_scratch,
+            &mut worker.mat_scratch,
+        ) {
+            let h = convex_hull_into(&rec, &mut worker.hull_scratch);
+            let area = contour_area_pts(h);
+            if area < 20. || contour_area_pts(&rec) / area < HEAD_SOLIDITY {
+                continue;
+            }
+            let bounds = bounds_of(&rec);
+            let roundness = circularity(h, area);
+            if head_kind(width, bounds, roundness) == 1
+                && can_have_upright_body(sel_height, sel_min_foot, bounds + origin)
             {
-                rec_items.push((slot_idx, std::mem::take(fragment), *bounds));
+                f.recovered.push(Head {
+                    bounds,
+                    hull: h.to_vec(),
+                    roundness,
+                });
             }
         }
-        let n_rec_threads = if use_pool {
-            pool_threads.min(rec_items.len()).max(1)
-        } else {
-            1
-        };
-        if n_rec_threads > 1 {
-            struct RecSlot {
-                slot_idx: usize,
-                fragment: Contour,
-                bounds: Rect,
-                recovered: Vec<Head>,
-            }
-            let rec_slots: Vec<std::sync::Mutex<RecSlot>> = rec_items
-                .into_iter()
-                .map(|(slot_idx, fragment, bounds)| {
-                    std::sync::Mutex::new(RecSlot {
-                        slot_idx,
-                        fragment,
-                        bounds,
-                        recovered: Vec::new(),
-                    })
-                })
-                .collect();
-            let next_rec = std::sync::atomic::AtomicUsize::new(0);
-            let n_rec = rec_slots.len();
-            let run_rec = |_i: usize, worker: &mut WorkerScratch| loop {
-                let idx = next_rec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= n_rec {
-                    break;
-                }
-                let mut item = rec_slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                let found = material::recover_heads(
-                    lab_view,
-                    &item.fragment,
-                    item.bounds,
-                    &mut worker.morph_scratch,
-                    &mut worker.region_scratch,
-                    &mut worker.mat_scratch,
-                );
-                for rec in found {
-                    let h = convex_hull_into(&rec, &mut worker.hull_scratch);
-                    let area = contour_area_pts(h);
-                    if area < 20. {
-                        continue;
-                    }
-                    let r = bounds_of(&rec);
-                    let roundness = circularity(h, area);
-                    if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
-                        && can_have_upright_body(sel_height, sel_min_foot, r + origin)
-                    {
-                        item.recovered.push(Head {
-                            bounds: r,
-                            hull: h.to_vec(),
-                            roundness,
-                        });
-                    }
-                }
+    };
+    let n_rec_threads = pool_threads.min(fragments.len());
+    if use_pool && n_rec_threads > 1 {
+        let slots: Vec<_> = fragments.into_iter().map(std::sync::Mutex::new).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run_rec = |_i: usize, worker: &mut WorkerScratch| loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(slot) = slots.get(idx) else {
+                break;
             };
-            scratch
-                .pool
-                .as_ref()
-                .unwrap()
-                .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
-            for slot_mtx in rec_slots {
-                let item = slot_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
-                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[item.slot_idx] {
-                    *recovered = item.recovered;
-                }
-            }
-        } else {
-            let worker = &mut scratch.workers[0];
-            for (slot_idx, fragment, bounds) in rec_items {
-                if let HeadSlot::Recover { recovered, .. } = &mut head_slots[slot_idx] {
-                    for rec in material::recover_heads(
-                        lab_view,
-                        &fragment,
-                        bounds,
-                        &mut worker.morph_scratch,
-                        &mut worker.region_scratch,
-                        &mut worker.mat_scratch,
-                    ) {
-                        let h = convex_hull_into(&rec, &mut worker.hull_scratch);
-                        let area = contour_area_pts(h);
-                        if area < 20. {
-                            continue;
-                        }
-                        let r = bounds_of(&rec);
-                        let roundness = circularity(h, area);
-                        if head_kind(width, r, roundness, contour_area_pts(&rec) / area) == 1
-                            && can_have_upright_body(sel_height, sel_min_foot, r + origin)
-                        {
-                            recovered.push(Head {
-                                bounds: r,
-                                hull: h.to_vec(),
-                                roundness,
-                            });
-                        }
-                    }
-                }
-            }
+            let mut f = slot.lock().unwrap_or_else(|e| e.into_inner());
+            recover(&mut f, worker);
+        };
+        scratch
+            .pool
+            .as_ref()
+            .unwrap()
+            .for_each_mut(&mut scratch.workers[..n_rec_threads], run_rec);
+    } else {
+        for f in fragments {
+            recover(f, &mut scratch.workers[0]);
         }
     }
     let mut heads: Vec<Head> = Vec::with_capacity(head_slots.len());
@@ -1765,8 +1941,8 @@ fn visit(
     for slot in head_slots {
         match slot {
             HeadSlot::Direct(h) => push_unique_head(h),
-            HeadSlot::Recover { recovered, .. } => {
-                for h in recovered {
+            HeadSlot::Recover(f) => {
+                for h in f.recovered {
                     push_unique_head(h);
                 }
             }
@@ -1806,10 +1982,25 @@ fn visit(
             })
         })
         .collect();
-    for backdrop in [false, true] {
-        // Never retry an ambiguous first pass with the backdrop peeled away.
-        if backdrop && (!allow_backdrop || !selection.matches.is_empty()) {
-            break;
+    for (backdrop, shade) in [(false, false), (true, false), (false, true)] {
+        let restricted = !allow_backdrop || !selection.matches.is_empty();
+        if shade || (backdrop && restricted) {
+            // Restricted recovery needs a separate gold head and platform support.
+            if selection.matches.len() > 1 || (restricted && support.is_none()) {
+                break;
+            }
+            work.retain_mut(|slot| {
+                let item = slot.get_mut().unwrap();
+                let head = item.head.bounds + origin;
+                item.sample.as_ref().is_some_and(gold_material)
+                    && selection
+                        .matches
+                        .iter()
+                        .all(|(h, _)| (*h & head).area() == 0)
+            });
+            if work.is_empty() {
+                break;
+            }
         }
         let n_head_threads = if use_pool {
             pool_threads.min(work.len()).max(1)
@@ -1818,7 +2009,7 @@ fn visit(
         };
         let process_one = |item: &mut HeadWork, w: &mut WorkerScratch| {
             item.matches.clear();
-            if !backdrop {
+            if !backdrop && !shade {
                 item.sample = material::sample_head(
                     scene.lab,
                     &item.head.hull,
@@ -1827,11 +2018,29 @@ fn visit(
                     &mut w.fill_scratch,
                 );
             }
-            let Some(sample) = item.sample.as_ref() else {
+            let Some(sample) = item.sample.as_mut() else {
                 return;
             };
             let mut original_found = false;
-            if !backdrop {
+            if shade {
+                // Downsampling can erase the shaded flank of a metallic pawn.
+                // Resample only luminance on the shaded half of the same head.
+                let h = item.head.bounds;
+                let lower = Rect::new(h.width / 4, h.height / 2, h.width / 2, h.height * 3 / 8);
+                let Some(dark) = material::median_colour_roi_slice(
+                    scene.lab,
+                    lower + h.tl(),
+                    &sample.mask,
+                    h.width as usize,
+                    lower,
+                ) else {
+                    return;
+                };
+                if dark[0] >= sample.colour[0] || material::distance(dark, sample.colour) > 35. {
+                    return;
+                }
+                sample.colour[0] = dark[0];
+            } else if !backdrop {
                 for body in &shapes {
                     original_found |= scene.measure(
                         sel_height,
@@ -1858,6 +2067,7 @@ fn visit(
                 sample,
                 &mut item.cached_mat,
                 backdrop,
+                shade,
                 original_found,
                 sel_height,
                 sel_min_foot,
@@ -1971,6 +2181,16 @@ mod tests {
     }
 
     #[test]
+    fn a_brightened_seam_does_not_pull_the_gold_axis_sideways() {
+        let mut frame = fixture("skin-gold-cardboard-seam");
+        for v in &mut frame.bgr {
+            *v = v.saturating_add(2);
+        }
+        let m = detect_skin(&frame, None, 0.5, true).unwrap();
+        assert!((m.x - 338.).abs() <= 1. && m.y == 606., "({}, {})", m.x, m.y);
+    }
+
+    #[test]
     fn a_dark_shadow_touching_the_gold_foot_stays_off_the_silhouette() {
         let mut frame = fixture("skin-gold-play");
         for dx in 0..77 {
@@ -2023,11 +2243,19 @@ mod tests {
         assert!(detect_skin(&frame, Some(&support), 0.5, true).is_none());
         support[(649 + 10) * frame.width + 166] = 255;
         let m = detect_skin(&frame, Some(&support), 0.5, true).unwrap();
-        assert_eq!((m.x, m.y), (166., 649.));
+        // The two off-centre support pixels do not move the upright axis.
+        assert_eq!((m.x, m.y), (164.5, 649.));
         assert!(m.support_points.is_empty());
 
+        // The same two support samples must not bridge a one-row break.
+        let mut gap = frame;
+        let start = m.y as usize * gap.width * 3;
+        let pixels = gap.bgr[start..start + gap.width * 3].as_chunks_mut::<3>().0;
+        pixels.fill(pixels[2]);
+        assert!(detect_skin(&gap, Some(&support), 0.5, true).is_none());
+
         // A broad outlined platform can fill in precisely the missing rows.
-        let frame = fixture("skin-gold-play");
+        let mut frame = fixture("skin-gold-play");
         let mut outside = vec![0; frame.width * frame.height];
         outside[0] = 255;
         let m = detect_skin(&frame, Some(&outside), 0.5, true).unwrap();
@@ -2038,6 +2266,19 @@ mod tests {
             .flat_map(|dy| (xs - 4..=xs + 4).map(move |x| (x, ys + dy)))
             .collect();
         assert_eq!(m.support_points, expected);
+
+        // A platform pixel inside a real gap must not connect the foot to the hull.
+        for y in ys + 4..ys + 9 {
+            for x in xs - 10..=xs + 10 {
+                if x != xs || y != ys + 6 {
+                    let start = (y * frame.width + 2) * 3;
+                    frame
+                        .bgr
+                        .copy_within(start..start + 3, (y * frame.width + x) * 3);
+                }
+            }
+        }
+        assert!(detect_skin(&frame, Some(&outside), 0.5, true).is_none());
     }
 
     #[test]
@@ -2086,7 +2327,7 @@ mod tests {
         let mut small = cfg.clone();
         small.0["window_ref_width"] = 360.into();
         small.0["window_ref_height"] = 684.into();
-        // Exact shapes recorded from the pre-migration C++ implementation.
+        // Preserve the original masks except for tape at rows 606–608 of the seam.
         for (name, foot, bounds, crc) in [
             (
                 "skin-gold-cardboard-bonus",
@@ -2096,9 +2337,9 @@ mod tests {
             ),
             (
                 "skin-gold-cardboard-seam",
-                (338., 609.),
-                (318, 499, 40, 110),
-                0x929453b4,
+                (338., 606.),
+                (318, 499, 40, 107),
+                0xf7712a50,
             ),
         ] {
             let frame = fixture(name)

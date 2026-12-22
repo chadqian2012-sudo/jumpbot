@@ -14,9 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, RECT,
-    },
+    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::*,
@@ -181,6 +179,17 @@ fn client_rect(hwnd: HWND) -> Result<Option<[i32; 4]>> {
     ]))
 }
 
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        mem::size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+}
+
 fn point_is_target(hwnd: HWND, point: POINT) -> bool {
     unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd }
 }
@@ -188,8 +197,12 @@ fn point_is_target(hwnd: HWND, point: POINT) -> bool {
 struct Search<'a> {
     pattern: &'a Regex,
     exe_hint: String,
-    min_size: (usize, usize),
-    largest: Option<Window>,
+    matches: Vec<Window>,
+}
+
+pub(crate) struct WindowChoice {
+    pub selected: Option<Window>,
+    pub multiple: bool,
 }
 
 unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
@@ -198,27 +211,23 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
         return 1;
     }
     let name = title(hwnd);
-    if name.is_empty() || !search.pattern.is_match(&name) {
+    if name.is_empty() || !search.pattern.is_match(&name) || is_cloaked(hwnd) {
         return 1;
     }
     let Ok(Some(rect)) = client_rect(hwnd) else {
         return 1;
     };
-    let (width, height) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
-    let area = width as u64 * height as u64;
-    if width < search.min_size.0
-        || height < search.min_size.1
-        || search
-            .largest
-            .as_ref()
-            .is_some_and(|old| old.width() as u64 * old.height() as u64 >= area)
-    {
-        return 1;
-    }
     let id = pid(hwnd);
     let exe = executable(id);
-    if id != 0 && exe.to_lowercase().contains(&search.exe_hint) {
-        search.largest = Some(Window {
+    // A name or path hint must reach the executable, not just a parent directory.
+    let path = exe.to_lowercase();
+    let file_start = path.rfind(['\\', '/']).map_or(0, |i| i + 1);
+    if id != 0
+        && path
+            .rfind(search.exe_hint.as_str())
+            .is_some_and(|i| i + search.exe_hint.len() > file_start)
+    {
+        search.matches.push(Window {
             hwnd: hwnd as isize,
             pid: id,
             title: name,
@@ -230,21 +239,32 @@ unsafe extern "system" fn candidate(hwnd: HWND, data: LPARAM) -> i32 {
 }
 
 impl Window {
-    /// Match title regex, case-insensitive executable path substring and minimum
-    /// client size. None means "wait for window"; malformed regex is an error.
-    pub fn find(cfg: &Config, min_size: (usize, usize)) -> Result<Option<Self>> {
+    pub(crate) fn find(cfg: &Config, background: bool) -> Result<WindowChoice> {
         let _dpi = PhysicalPixels::enter()?;
         let pattern = compiled_regex(cfg.s("window_title_pattern"))?;
         let mut search = Search {
             pattern: &pattern,
             exe_hint: cfg.s("window_exe_hint").to_lowercase(),
-            min_size,
-            largest: None,
+            matches: Vec::new(),
         };
         if unsafe { EnumWindows(Some(candidate), &mut search as *mut _ as LPARAM) } == 0 {
             return Err(os_error("EnumWindows"));
         }
-        Ok(search.largest)
+        let multiple = search.matches.len() > 1;
+        let selected = if !multiple {
+            search.matches.pop()
+        } else if background {
+            // Background mode keeps the first largest match, independent of focus.
+            search
+                .matches
+                .into_iter()
+                .rev()
+                .max_by_key(|w| w.width() * w.height())
+        } else {
+            let front = unsafe { GetForegroundWindow() };
+            search.matches.into_iter().find(|w| w.handle() == front)
+        };
+        Ok(WindowChoice { selected, multiple })
     }
 
     pub fn width(&self) -> usize {
@@ -265,8 +285,12 @@ impl Window {
     pub(crate) fn still_current(&self) -> Result<bool> {
         let _dpi = PhysicalPixels::enter()?;
         let hwnd = self.handle();
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
-            || !self.same_instance_exists()
+        if unsafe {
+            IsWindow(hwnd) == 0
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || is_cloaked(hwnd)
+        } || !self.same_instance_exists()
             || title(hwnd) != self.title
         {
             return Ok(false);
@@ -521,8 +545,7 @@ impl Window {
     }
 
     /// Timed variant of `press` returning `(PressOutcome, actual_hold_ms)`
-    /// measured from right after `DOWN` succeeds through `hold_precise_timed`
-    /// and `UP` completion.
+    /// measured from successful `DOWN` return through `UP` completion.
     pub(crate) fn press_timed<G>(
         &self,
         point: (f64, f64),
@@ -537,6 +560,8 @@ impl Window {
             return Err("按压点必须位于客户区内，坐标范围为 [0,1)".into());
         }
         let _dpi = PhysicalPixels::enter()?;
+        // Keep timer resources alive through UP, including release during unwinding.
+        let mut timer = HoldTimer::default();
         dispatch_press_timed(
             admit,
             || {
@@ -551,7 +576,7 @@ impl Window {
             },
             ButtonTarget::down,
             ButtonTarget::up,
-            || hold_precise_timed(duration),
+            |start| timer.wait(start, duration),
         )
     }
 }
@@ -633,15 +658,7 @@ unsafe extern "system" fn check_cover(hwnd: HWND, data: LPARAM) -> i32 {
     }
     // Cloaked windows still satisfy IsWindowVisible. A click-through overlay,
     // on the other hand, can corrupt pixels without winning WindowFromPoint.
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED as u32,
-        (&mut cloaked as *mut u32).cast(),
-        mem::size_of::<u32>() as u32,
-    ) >= 0
-        && cloaked != 0
-    {
+    if is_cloaked(hwnd) {
         return 1;
     }
     let mut visible = rect;
@@ -1010,7 +1027,7 @@ fn dispatch_press_timed<G, T>(
     prepare: impl FnOnce() -> Result<Option<T>>,
     down: impl FnOnce(&T) -> Result<()>,
     up: impl FnOnce(&T) -> Result<()>,
-    hold: impl FnOnce() -> f64,
+    hold: impl FnOnce(Instant),
 ) -> Result<(PressOutcome, f64)> {
     let guard = admit()?;
     let Some(target) = prepare()? else {
@@ -1021,8 +1038,8 @@ fn dispatch_press_timed<G, T>(
     let started = down(&target);
     let t0 = started.as_ref().ok().map(|()| Instant::now());
     drop(guard);
-    if started.is_ok() {
-        let _ = hold();
+    if let Some(start) = t0 {
+        hold(start);
     }
     let released = release.0.take().unwrap()();
     let actual_hold_ms = t0.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
@@ -1039,11 +1056,7 @@ fn dispatch_press<G, T>(
     up: impl FnOnce(&T) -> Result<()>,
     hold: impl FnOnce(),
 ) -> Result<PressOutcome> {
-    dispatch_press_timed(admit, prepare, down, up, || {
-        hold();
-        0.0
-    })
-    .map(|(outcome, _)| outcome)
+    dispatch_press_timed(admit, prepare, down, up, |_| hold()).map(|(outcome, _)| outcome)
 }
 
 #[link(name = "winmm")]
@@ -1140,32 +1153,65 @@ impl Drop for PriorityGuard {
     }
 }
 
-struct TimerHandle(HANDLE);
+#[derive(Default)]
+struct HoldTimer {
+    priority: Option<PriorityGuard>,
+    handle: Option<OwnedHandle>,
+    period_active: bool,
+}
 
-impl Drop for TimerHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CloseHandle(self.0) };
+impl HoldTimer {
+    fn wait(&mut self, start: Instant, duration: Duration) {
+        if start.elapsed() >= duration {
+            return;
+        }
+        self.priority = Some(PriorityGuard::enter());
+        let sleep_until = duration.saturating_sub(SPIN_WINDOW);
+        let remaining = || sleep_until.saturating_sub(start.elapsed());
+        if !remaining().is_zero() {
+            self.period_active = unsafe { timeBeginPeriod(1) } == 0;
+            if start.elapsed() >= duration {
+                return;
+            }
+            let raw = unsafe {
+                CreateWaitableTimerExW(
+                    null(),
+                    null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if !raw.is_null() {
+                self.handle = Some(unsafe { OwnedHandle::from_raw_handle(raw) });
+                let ticks = (remaining().as_nanos() / 100).min(i64::MAX as u128) as i64;
+                if ticks > 0
+                    && unsafe { SetWaitableTimerEx(raw, &-ticks, 0, None, null(), null(), 0) } != 0
+                {
+                    let timeout = remaining()
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(u128::from(u32::MAX - 1));
+                    if timeout > 0 {
+                        unsafe { WaitForSingleObject(raw, timeout as u32) };
+                    }
+                }
+            }
+            // A failed or early wait still owes only the unspent part before the final spin.
+            let rest = remaining();
+            if !rest.is_zero() {
+                std::thread::sleep(rest);
+            }
+        }
+        while start.elapsed() < duration {
+            std::hint::spin_loop();
         }
     }
 }
 
-struct TimerPeriodGuard {
-    period: u32,
-    active: bool,
-}
-
-impl TimerPeriodGuard {
-    fn enter(period: u32) -> Self {
-        let active = unsafe { timeBeginPeriod(period) } == 0;
-        Self { period, active }
-    }
-}
-
-impl Drop for TimerPeriodGuard {
+impl Drop for HoldTimer {
     fn drop(&mut self) {
-        if self.active {
-            unsafe { timeEndPeriod(self.period) };
+        if self.period_active {
+            unsafe { timeEndPeriod(1) };
         }
     }
 }
@@ -1174,48 +1220,10 @@ pub(crate) fn hold_precise_timed(duration: Duration) -> f64 {
     if duration.is_zero() {
         return 0.0;
     }
+    let mut timer = HoldTimer::default();
     let start = Instant::now();
-    let _priority = PriorityGuard::enter();
-    let sleep_dur = duration.saturating_sub(SPIN_WINDOW);
-    if sleep_dur > Duration::ZERO {
-        let _period = TimerPeriodGuard::enter(1);
-        let mut waited_high_res = false;
-        let raw = unsafe {
-            CreateWaitableTimerExW(
-                null(),
-                null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
-            )
-        };
-        if !raw.is_null() {
-            let timer = TimerHandle(raw);
-            let due_100ns: i64 =
-                -((sleep_dur.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64);
-            if unsafe {
-                SetWaitableTimerEx(timer.0, &due_100ns, 0, None, null(), null(), 0)
-            } != 0
-            {
-                let bounded_timeout_ms = u32::try_from(sleep_dur.as_millis())
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(100);
-                unsafe { WaitForSingleObject(timer.0, bounded_timeout_ms) };
-                waited_high_res = true;
-            }
-        }
-        if !waited_high_res {
-            std::thread::sleep(sleep_dur);
-        }
-    }
-    while start.elapsed() < duration {
-        std::hint::spin_loop();
-    }
+    timer.wait(start, duration);
     start.elapsed().as_secs_f64() * 1000.0
-}
-
-#[allow(dead_code)]
-fn hold_precise(duration: Duration) {
-    let _ = hold_precise_timed(duration);
 }
 
 pub fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
@@ -1808,6 +1816,15 @@ mod tests {
                 }
             }
             assert_eq!(WindowFromPoint(press), pawn_hwnd);
+            // Both match. The larger, topmost HUD must not displace the active board.
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = "^JumpBotCi(Board|HudHost)$".into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple);
+            assert_eq!(found.selected.unwrap().handle(), board);
+            let background = Window::find(&lookup, true).unwrap();
+            assert_eq!(background.selected.unwrap().handle(), hud);
             assert_ne!(DestroyWindow(hud), 0);
             let pawn_bounds = [press.x - 8, press.y - 10, press.x + 8, press.y + 10];
             let ime = pane(
@@ -1969,6 +1986,21 @@ mod tests {
             let hwnd = make_window(caption, 0, 30, 30);
             let window = fixture_window(hwnd);
             assert_eq!(window.title, caption);
+            let second = make_window(caption, 0, 200, 30);
+            let mut lookup = Config::default();
+            lookup.0["window_title_pattern"] = format!("^{caption}$").into();
+            lookup.0["window_exe_hint"] = window.exe.clone().into();
+            let found = Window::find(&lookup, false).unwrap();
+            assert!(found.multiple && found.selected.is_none());
+            assert_ne!(DestroyWindow(second), 0);
+            let single = Window::find(&lookup, false).unwrap();
+            assert_eq!(single.selected.unwrap().handle(), hwnd);
+            let (directory, filename) = window.exe.rsplit_once('\\').unwrap();
+            lookup.0["window_exe_hint"] = directory.into();
+            assert!(Window::find(&lookup, true).unwrap().selected.is_none());
+            lookup.0["window_exe_hint"] = filename.into();
+            let by_name = Window::find(&lookup, true).unwrap();
+            assert_eq!(by_name.selected.unwrap().handle(), hwnd);
             ShowWindow(hwnd, SW_HIDE);
             assert!(window.same_instance_exists());
             assert_eq!(window.still_current(), Ok(false));
@@ -2338,17 +2370,23 @@ mod tests {
     fn hold_precise_zero_duration_and_priority_restore() {
         let before = unsafe { GetThreadPriority(GetCurrentThread()) };
         assert_eq!(hold_precise_timed(Duration::ZERO), 0.0);
-        hold_precise(Duration::from_millis(2));
+        let _ = hold_precise_timed(Duration::from_millis(2));
         let elapsed_short = hold_precise_timed(Duration::from_millis(2));
         assert!((1.8..=4.0).contains(&elapsed_short), "2ms hold={elapsed_short}");
-        let _period = TimerPeriodGuard::enter(1);
-        drop(_period);
+        let mut expired = HoldTimer::default();
+        expired.wait(
+            Instant::now() - Duration::from_millis(63),
+            Duration::from_millis(60),
+        );
+        assert!(expired.priority.is_none() && !expired.period_active && expired.handle.is_none());
+        let _ = hold_precise_timed(Duration::from_millis(10));
         let after = unsafe { GetThreadPriority(GetCurrentThread()) };
         assert_eq!(before, after, "thread priority leaked across hold_precise");
     }
 
     #[test]
     fn hold_precise_timed_dispatch_measures_down_to_up() {
+        let mut timer = HoldTimer::default();
         let mut timed = dispatch_press_timed(
             || Ok(()),
             || Ok(Some(())),
@@ -2357,9 +2395,10 @@ mod tests {
                 let _ = hold_precise_timed(Duration::from_millis(6));
                 Ok(())
             },
-            || hold_precise_timed(Duration::from_millis(12)),
+            |start| timer.wait(start, Duration::from_millis(12)),
         )
         .unwrap();
+        drop(timer);
         assert_eq!(timed.0, PressOutcome::Sent);
         assert!(
             timed.1 >= 17.0 && timed.1 < 25.0,
@@ -2372,7 +2411,7 @@ mod tests {
             || Ok(None::<()>),
             |()| panic!("unexpected down"),
             |()| panic!("unexpected up"),
-            || panic!("unexpected hold"),
+            |_| panic!("unexpected hold"),
         )
         .unwrap();
         assert_eq!(timed, (PressOutcome::WindowChanged, 0.0));

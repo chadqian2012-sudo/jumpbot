@@ -207,6 +207,10 @@ fn material_plane_roi_into(lab: LabView<'_>, roi: Rect, sample: &Material, plane
     }
 }
 
+fn material_width(head: Rect) -> i32 {
+    (round(diameter(head) * 0.14) | 1).max(3)
+}
+
 fn substantial_mask(src: &[u8], w: usize, h: usize, width: i32, scratch: &mut Vec<u64>) -> Mask {
     let r = (width as usize) / 2;
     let mut m = Mask::from_pixels(src, w, h);
@@ -250,6 +254,7 @@ pub(super) fn recover_heads(
     lab: LabView<'_>,
     fragment: &[Point],
     b: Rect,
+    gold_only: bool,
     morph_scratch: &mut Vec<u64>,
     region_scratch: &mut RegionScratch,
     mat_scratch: &mut MaterialScratch,
@@ -258,6 +263,9 @@ pub(super) fn recover_heads(
     else {
         return Vec::new();
     };
+    if gold_only && !gold_material(&sample) {
+        return Vec::new();
+    }
     let pad = (f64::from(b.width.max(b.height)) * 0.4).ceil() as i32;
     let roi = Rect::new(b.x - pad, b.y - pad, b.width + 2 * pad, b.height + 2 * pad)
         & Rect::new(0, 0, lab.cols as i32, lab.rows as i32);
@@ -296,7 +304,15 @@ pub(super) fn recover_heads(
     };
     if !has_interior_candidate {
         mask.recycle(&mut mat_scratch.mask_bits);
-        return Vec::new();
+        if !gold_only {
+            return Vec::new();
+        }
+        // Compression can bridge a broken gold head to the neck. Separate
+        // the raw material before tracing, retaining all original head checks.
+        mask = Mask::from_pixels_into(
+            &mat_scratch.raw_plane, roi_w, roi_h, &mut mat_scratch.mask_bits,
+        );
+        mask.open_rect(material_width(b) as usize / 2, morph_scratch);
     }
     contours::mask_to_padded_i8(&mask, &mut mat_scratch.contour_padded);
     mask.recycle(&mut mat_scratch.mask_bits);
@@ -1074,14 +1090,13 @@ fn texture_planes(
 
 // Interpolation can join the body to a flat platform. Repeated colours at the
 // corridor's left and right edges describe that backdrop, even for new skins.
-fn without_backdrop_mask(
+fn remove_backdrop(
     lab: LabView<'_>,
     roi: Rect,
     material: &[u8],
     width: i32,
-    morph_scratch: &mut Vec<u64>,
     mat_scratch: &mut MaterialScratch,
-) -> Mask {
+) {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let (lab_cols, ox, oy) = (lab.cols, roi.x as usize, roi.y as usize);
     mat_scratch.border_colors.clear();
@@ -1119,17 +1134,12 @@ fn without_backdrop_mask(
             let lab_row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
             let rem_row = &mut mat_scratch.remaining[dy * w..][..w];
             for (p, dst) in lab_row.iter().zip(rem_row.iter_mut()) {
-                if *dst != 0
-                    && bg_colors.iter().any(|&[l, a, b]| {
-                        p[0].abs_diff(l) <= 2 && p[1].abs_diff(a) <= 2 && p[2].abs_diff(b) <= 2
-                    })
-                {
+                if *dst != 0 && bg_colors.iter().any(|bg| same_lab(p, bg)) {
                     *dst = 0;
                 }
             }
         }
     }
-    substantial_mask(&mat_scratch.remaining, w, h, width, morph_scratch)
 }
 
 #[cfg(test)]
@@ -1141,7 +1151,14 @@ fn without_backdrop_roi(
     morph_scratch: &mut Vec<u64>,
 ) -> Vec<u8> {
     let mut ms = MaterialScratch::default();
-    let m = without_backdrop_mask(lab, roi, material, width, morph_scratch, &mut ms);
+    remove_backdrop(lab, roi, material, width, &mut ms);
+    let m = substantial_mask(
+        &ms.remaining,
+        roi.width as usize,
+        roi.height as usize,
+        width,
+        morph_scratch,
+    );
     let mut out = vec![0u8; (roi.width * roi.height) as usize];
     m.write_bytes(&mut out);
     out
@@ -1157,6 +1174,7 @@ pub(super) fn visit_bodies(
     sample: &Material,
     cached_mat: &mut Option<CachedMaterial>,
     backdrop: bool,
+    shade: bool,
     mut original_found: bool,
     sel_height: i32,
     sel_min_foot: f64,
@@ -1181,9 +1199,11 @@ pub(super) fn visit_bodies(
     let (rw, rh) = (roi.width as usize, roi.height as usize);
     let cap = (round(f64::from(lab.cols as i32) * 7. / 553.) | 1).max(3);
     let repair = (round(d * 0.20) | 1).clamp(3, cap);
-    let width = (round(d * 0.14) | 1).max(3);
+    let width = material_width(head);
     let mut planes = Vec::new();
     let mut material_count = 0;
+    let mut shaded_body = None;
+    let mut lit = None;
     if backdrop {
         let Some(cache) = cached_mat.as_ref() else {
             return;
@@ -1199,28 +1219,26 @@ pub(super) fn visit_bodies(
         if !edge_has_fg {
             return;
         }
-        planes.push(without_backdrop_mask(
-            lab,
-            roi,
-            mat,
+        remove_backdrop(lab, roi, mat, width, mat_scratch);
+        planes.push(substantial_mask(
+            &mat_scratch.remaining,
+            rw,
+            rh,
             width,
             morph_scratch,
-            mat_scratch,
         ));
     } else {
-        if cached_mat.is_none() {
-            let mut buf = Vec::new();
-            material_plane_roi_into(lab, roi, sample, &mut buf);
-            *cached_mat = Some(CachedMaterial {
-                mat: buf,
-                can_have_substantial: false,
-            });
-        }
+        let mut mat = Vec::new();
+        material_plane_roi_into(lab, roi, sample, &mut mat);
+        // The final gold pass resamples the same head in shadow.
+        lit = cached_mat.replace(CachedMaterial {
+            mat,
+            can_have_substantial: false,
+        });
         let cache = cached_mat.as_mut().unwrap();
         let mat = cache.mat.as_slice();
         let base_mask = Mask::from_pixels(mat, rw, rh);
         if base_mask.is_empty() {
-            cache.can_have_substantial = false;
             return;
         }
         let mut m3 = base_mask.clone();
@@ -1253,6 +1271,7 @@ pub(super) fn visit_bodies(
         }
         material_count = planes.len();
         if can_have_substantial {
+            shaded_body = shade.then_some(sub);
             texture_planes(
                 lab.cols,
                 lab_l,
@@ -1325,6 +1344,33 @@ pub(super) fn visit_bodies(
     // An accepted original rules out all repairs for this head. Still visit
     // every original above so competing silhouettes keep their usual order.
     if repair > 3 && !original_found {
+        // A flat gold flank can lack texture. Repair its existing material
+        // component in isolation so the platform edge cannot join it.
+        planes.extend(shaded_body);
+        if (backdrop || lit.is_some()) && gold_material(sample) {
+            if let Some(mut lit) = lit {
+                // Keep the highlight while recovering the shaded flank.
+                for (pixel, &dark) in lit.mat.iter_mut().zip(&cached_mat.as_ref().unwrap().mat) {
+                    *pixel |= dark;
+                }
+                remove_backdrop(lab, roi, &lit.mat, width, mat_scratch);
+            }
+            // Compression can vary a tape colour from row to row. Remove its
+            // local border samples before opening the isolated gold core.
+            for (dy, row) in mat_scratch.remaining.chunks_exact_mut(rw).enumerate() {
+                let start = (roi.y as usize + dy) * lab.cols + roi.x as usize;
+                let pixels = &lab.pixels[start..start + rw];
+                let edges = [0, 1, rw - 2, rw - 1];
+                for (dst, p) in row.iter_mut().zip(pixels) {
+                    if *dst != 0 && edges.iter().any(|&x| same_lab(p, &pixels[x])) {
+                        *dst = 0;
+                    }
+                }
+            }
+            let mut core = Mask::from_pixels(&mat_scratch.remaining, rw, rh);
+            core.open_rect(width as usize / 2, morph_scratch);
+            planes.push(core);
+        }
         for (rel_idx, plane) in planes[material_count..].iter().enumerate() {
             if plane.is_empty()
                 || planes[material_count..material_count + rel_idx]

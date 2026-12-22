@@ -34,6 +34,7 @@ pub struct CclResult {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SpecialDetection {
+    pub obscured: bool,
     pub kind: Option<SpecialKind>,
     pub block: Block,
     pub confidence: f64,
@@ -43,6 +44,7 @@ pub struct SpecialDetection {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SpecialRefinement {
+    pub obscured: bool,
     pub kind: SpecialKind,
     pub x: f64,
     pub y: f64,
@@ -353,7 +355,7 @@ fn bgr_to_hsv(p: [u8; 3]) -> (i32, i32, i32, i32) {
 }
 
 #[inline]
-fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
+pub(crate) fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
     p[0].abs_diff(bg[0])
         .max(p[1].abs_diff(bg[1]))
         .max(p[2].abs_diff(bg[2])) as i32
@@ -416,7 +418,7 @@ fn detect_silver_pillar(
     roi: [usize; 4],
     face_x: Option<f64>,
     cfg: &Config,
-) -> Option<Surface> {
+) -> Option<(Surface, bool)> {
     let [rx0, ry0, rw, rh] = roi;
     let (sx, sy, _) = scale_factors(frame, cfg);
     let s_area = sx * sy;
@@ -458,6 +460,14 @@ fn detect_silver_pillar(
         return None;
     }
 
+    // Resampling can join the rim to a vertical wall through a one- or
+    // two-pixel fringe. Separate those slivers before labelling the rings.
+    for row in mask.chunks_exact_mut(rw) {
+        for run in row.split_mut(|&v| v == 0).filter(|run| run.len() <= 2) {
+            run.fill(0);
+        }
+    }
+
     let match_rings = |mask: &[u8], highlights_only| {
         silver_ring_pair(frame, roi, face_x, sx, sy, min_area, mask, highlights_only)
     };
@@ -476,6 +486,23 @@ fn detect_silver_pillar(
     })
 }
 
+pub(crate) fn refine_silver_pillar(
+    frame: &Frame,
+    bg: &[u8],
+    piece: &Piece,
+    chosen: &Block,
+    roi: [i32; 4],
+    cfg: &Config,
+) -> Option<SpecialRefinement> {
+    let ((x, y, top_y, top_width, _, confidence, contour), obscured) =
+        detect_silver_pillar(frame, bg, clamp_roi(frame, roi)?, Some(chosen.x), cfg)?;
+    valid_target_geometry(frame, piece, x, y, cfg).then_some(SpecialRefinement {
+        kind: SpecialKind::SilverPillar,
+        obscured,
+        x, y, top_y, top_width, confidence, contour,
+    })
+}
+
 fn silver_ring_pair(
     frame: &Frame,
     roi: [usize; 4],
@@ -485,7 +512,7 @@ fn silver_ring_pair(
     min_area: usize,
     mask: &[u8],
     highlights_only: bool,
-) -> Option<Surface> {
+) -> Option<(Surface, bool)> {
     let profile = &CATALOG.silver_pillar;
     let [rx0, ry0, rw, rh] = roi;
     let ccl = two_pass_ccl(mask, rw, rh);
@@ -506,7 +533,7 @@ fn silver_ring_pair(
         return None;
     }
 
-    let mut best: Option<Surface> = None;
+    let mut best: Option<(Surface, bool)> = None;
     let tol_x = (4.0 * sx).max(2.5);
     let tol_y = (4.0 * sy).max(2.5);
     let pad = 3usize;
@@ -533,7 +560,6 @@ fn silver_ring_pair(
             let ry = ibh as f64 / obh as f64;
             if !profile.inner_diameter_fraction.contains(&rx)
                 || !profile.inner_diameter_fraction.contains(&ry)
-                || rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry)
             {
                 continue;
             }
@@ -555,6 +581,19 @@ fn silver_ring_pair(
                 .abs()
                 .min((o_bbox_cy - i_bbox_cy).abs());
             if dx_c > tol_x || dy_c > tol_y {
+                continue;
+            }
+
+            // A bright island inside a hole is not part of the inner disc.
+            // Both central chords must belong to the same connected component.
+            let (mx, my) = (ix + ibw / 2, iy + ibh / 2);
+            let obscured = (ix + ibw / 4..ix + ibw - ibw / 4)
+                .any(|x| ccl.labels[my * rw + x] != inner.id)
+                || (iy + ibh / 4..iy + ibh - ibh / 4)
+                    .any(|y| ccl.labels[y * rw + mx] != inner.id);
+            // A cut can distort the inner bounds. Only a rejection may survive
+            // that distortion, and it still requires the concentric dark groove.
+            if !obscured && rx.min(ry) < profile.min_axis_ratio_agreement * rx.max(ry) {
                 continue;
             }
 
@@ -647,15 +686,15 @@ fn silver_ring_pair(
                     cy + 0.5 * obh as f64 * ang.sin(),
                 ));
             }
-            if best.as_ref().is_none_or(|b| score > b.5) {
-                best = Some((cx, cy, top_y, top_width, bbox, score.max(conf), contour));
+            if best.as_ref().is_none_or(|(b, _)| score > b.5) {
+                best = Some(((cx, cy, top_y, top_width, bbox, score.max(conf), contour), obscured));
             }
         }
     }
 
-    best.map(|(cx, cy, top_y, tw, bbox, score, contour)| {
+    best.map(|((cx, cy, top_y, tw, bbox, score, contour), obscured)| {
         let conf = (0.7 + (score / 1000.0).min(0.28)).clamp(0.0, 0.99);
-        (cx, cy, top_y, tw, bbox, conf, contour)
+        ((cx, cy, top_y, tw, bbox, conf, contour), obscured)
     })
 }
 
@@ -788,6 +827,7 @@ fn detect_vinyl_record(
     ];
 
     Some(SpecialRefinement {
+        obscured: false,
         kind: SpecialKind::VinylRecord,
         x: cx,
         y: cy,
@@ -1343,23 +1383,29 @@ pub(super) fn supports_bottle_lid(
     })
 }
 
-// A clipped bottle can expose its shoulder as an apparent platform. The blue
-// label and rounded white base locate the missing lid but cannot supply an aim.
-pub(super) fn exposed_bottle_body(frame: &Frame, bg: &[u8], bbox: [i32; 4], slope: f64) -> bool {
-    let [x, y, w, h] = bbox.map(f64::from);
-    let cx = x + (w - 1.) * 0.5;
-    let bottom = y + h - 1.;
+// The label and rounded base locate a possible lid, never an aim.
+pub(super) fn bottle_lid_from_body(
+    frame: &Frame, bg: &[u8], block: &Block, joined: Option<(f64, f64)>, slope: f64,
+) -> Option<(f64, f64)> {
+    let [x, y, w, h] = block.bbox.map(f64::from);
+    let (cx, w, bottom) = match joined {
+        Some((width, base)) => (block.x, width, base),
+        None => (x + (w - 1.) * 0.5, w, y + h - 1.),
+    };
     let profile = &CATALOG.medicine_bottle;
     let width = profile.lid_to_body_width * w;
     let lid_y = bottom - profile.lid_to_base_in_body_widths * w;
-    y > lid_y + 0.5 * width * slope
+    // A joined flank locates the lid even with a covered base if the visible
+    // top is within one projected body radius. A blue face alone is insufficient.
+    let aligned = joined.is_some() && (y - lid_y).abs() <= 0.5 * w * slope;
+    let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
+    ((joined.is_some() || y > lid_y + 0.5 * width * slope)
         && has_blue_bottle_label(frame, bg, cx, lid_y, width)
-        && [-0.18, 0., 0.18].into_iter().all(|offset| {
-            let base_y = (bottom - 0.10 * w).round().clamp(y, bottom) as usize;
+        && (aligned || [-0.18, 0., 0.18].into_iter().all(|offset| {
             let p = bgr_at(frame, (cx + w * offset).round() as usize, base_y);
             let light = *p.iter().min().unwrap();
             light >= 216 && p.iter().all(|&v| v - light <= 3)
-        })
+        }))).then_some((lid_y, width))
 }
 
 fn recover_capped_target(
@@ -1434,12 +1480,18 @@ fn recover_capped_target(
 // -----------------------------------------------------------------------------
 // 6. WeChatPay (+5: green WeChat Pay logo + white inner mark)
 // -----------------------------------------------------------------------------
-fn detect_wechat_pay(
+pub(crate) enum PaymentRoof {
+    Confirmed(f64, f64),
+    Ordinary(f64),
+    Obscured,
+}
+
+pub(crate) fn detect_wechat_pay(
     frame: &Frame,
     piece: &Piece,
     chosen: &Block,
     cfg: &Config,
-) -> Option<SpecialRefinement> {
+) -> Option<PaymentRoof> {
     let profile = &CATALOG.wechat_pay;
     let [bx_i, by_i, bw_i, bh_i] = chosen.bbox;
     if bw_i < 16 || bh_i < 12 {
@@ -1505,7 +1557,14 @@ fn detect_wechat_pay(
         // A clipped roof can underestimate its width. A tall facade sign
         // predicts where to look for a separately visible roof marker.
         let nearby_roof = gh > gw && (roof_x - chosen.x).hypot(roof_y - chosen.y) <= 0.60 * gw as f64;
-        if !enclosed && !nearby_roof {
+        // Clipping or contact with the piece can shorten the apex fit. The
+        // sign must agree with the independent jump axis before tracing the roof.
+        let slope = cfg.f("axis_slope");
+        let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
+        let gap = crate::vision::scaled_topface_gap(frame.width) as f64;
+        let short = gh > gw && chosen.dot.is_none() && chosen.y + gap < axis_y
+            && (roof_x - chosen.x).hypot(roof_y - axis_y) <= gap;
+        if !enclosed && !nearby_roof && !short {
             continue;
         }
         // Check for a white inner mark inside the green logo bounding box.
@@ -1530,31 +1589,60 @@ fn detect_wechat_pay(
                 }
             }
         }
-        if white_in_logo >= min_white && white_in_logo <= (st.area * 2) / 3 {
-            let (x, y) = if enclosed {
-                (chosen.x, chosen.y)
-            } else {
-                let marker = chosen.dot.or_else(|| {
-                    crate::vision::find_dot_near(frame, roof_x, roof_y, 0.45 * gw as f64, cfg)
-                        .ok().flatten()
-                });
-                let Some((x, y, _)) = marker else { continue };
-                if (x - roof_x).hypot(y - roof_y) > 0.25 * gw as f64
-                    || !valid_target_geometry(frame, piece, x, y, cfg)
-                {
-                    continue;
-                }
-                (x, y)
-            };
-            return Some(SpecialRefinement {
-                kind: SpecialKind::WeChatPay,
-                x,
-                y,
-                top_y: chosen.top_y,
-                top_width: chosen.top_width,
-                confidence: 0.93,
-                contour: Vec::new(),
+        if white_in_logo < min_white || white_in_logo > (st.area * 2) / 3 {
+            continue;
+        }
+        if enclosed {
+            return Some(PaymentRoof::Confirmed(chosen.x, chosen.y));
+        }
+        if nearby_roof {
+            let marker = chosen.dot.or_else(|| {
+                crate::vision::find_dot_near(frame, roof_x, roof_y, 0.45 * gw as f64, cfg)
+                    .ok().flatten()
             });
+            if let Some((x, y, _)) = marker {
+                if (x - roof_x).hypot(y - roof_y) <= 0.25 * gw as f64
+                    && valid_target_geometry(frame, piece, x, y, cfg)
+                {
+                    return Some(PaymentRoof::Confirmed(x, y));
+                }
+                continue;
+            }
+        }
+        if short {
+            // Trace the uninterrupted surface on both sides of the jump axis.
+            // Project each column's two edges back to the apex. A cut or a
+            // covered center breaks the opposing slopes of the roof.
+            let cx = chosen.x.round() as usize;
+            let cy = axis_y.round() as usize;
+            let radius = gw / 4;
+            if cx < x0 + radius || cx + radius >= x1 || !(y0..y1).contains(&cy) {
+                return Some(PaymentRoof::Obscured);
+            }
+            let color = bgr_at(frame, cx, cy);
+            let mut rear_min = y1 as f64;
+            let mut rear_max = 0.0_f64;
+            let mut front_min = y1 as f64;
+            let mut front_max = 0.0_f64;
+            for x in cx - radius..=cx + radius {
+                let outside = |&y: &usize| bg_dist(bgr_at(frame, x, y), color) > 4;
+                let (Some(back), Some(front)) = ((y0..cy).rev().find(outside), (cy..y1).find(outside))
+                else { return Some(PaymentRoof::Obscured) };
+                let rise = (x as f64 - chosen.x).abs() * slope;
+                rear_min = rear_min.min(back as f64 - rise);
+                rear_max = rear_max.max(back as f64 - rise);
+                front_min = front_min.min(front as f64 + rise);
+                front_max = front_max.max(front as f64 + rise);
+            }
+            // The top of the rear lip and the inner front edge bound the deck.
+            let y = (chosen.top_y + (front_min + front_max) * 0.5) * 0.5;
+            if rear_max - rear_min <= 2.0 && front_max - front_min <= 2.0
+                && rear_max - chosen.top_y <= 2.0 * gap && (y - axis_y).abs() <= gap
+                && valid_target_geometry(frame, piece, chosen.x, y, cfg)
+            {
+                return Some(PaymentRoof::Ordinary(y));
+            }
+            return Some(PaymentRoof::Obscured);
         }
     }
 
@@ -1634,6 +1722,7 @@ fn detect_music_box(
     // A merged component can borrow either colour from another platform.
     signature(true)?;
     Some(SpecialRefinement {
+        obscured: false,
         kind: SpecialKind::MusicBox,
         x: chosen.x,
         y: chosen.y,
@@ -1708,12 +1797,13 @@ pub fn recover_special_target(
     let roi = clamp_roi(frame, search_roi)?;
 
     let mut best: Option<SpecialDetection> = None;
-    let mut consider = |kind: Option<SpecialKind>, cand: Option<Surface>, dot| {
+    let mut consider = |kind: Option<SpecialKind>, cand: Option<Surface>, dot, obscured| {
         if let Some((cx, cy, top_y, top_width, bbox, conf, contour)) = cand {
             if !valid_target_geometry(frame, piece, cx, cy, cfg) {
                 return;
             }
             let det = SpecialDetection {
+                obscured,
                 kind,
                 block: Block {
                     x: cx,
@@ -1737,19 +1827,24 @@ pub fn recover_special_target(
         Some(SpecialKind::RubiksCube),
         detect_rubiks_cube(frame, bg, roi, piece, chosen, cfg),
         None,
+        false,
     );
     consider(
         Some(SpecialKind::ConvenienceStore),
         detect_convenience_store(frame, bg, roi, chosen, cfg),
         None,
+        false,
     );
-    consider(
-        Some(SpecialKind::SilverPillar),
-        detect_silver_pillar(frame, bg, roi, None, cfg),
-        None,
-    );
+    if let Some((ring, obscured)) = detect_silver_pillar(frame, bg, roi, None, cfg) {
+        if !obscured || chosen.is_some_and(|b| {
+            let [x, y, w, h] = b.bbox.map(f64::from);
+            (x..x + w).contains(&ring.0) && (y..y + h).contains(&ring.1)
+        }) {
+            consider(Some(SpecialKind::SilverPillar), Some(ring), None, obscured);
+        }
+    }
     if let Some((cap, dot)) = recover_capped_target(frame, bg, block_mask, roi, cfg) {
-        consider(dot.is_none().then_some(SpecialKind::MedicineBottle), Some(cap), dot);
+        consider(dot.is_none().then_some(SpecialKind::MedicineBottle), Some(cap), dot, false);
     }
 
     best
@@ -1773,11 +1868,6 @@ pub fn refine_and_classify_target(
         ..chosen.clone()
     };
 
-    // 1. WeChatPay (+5): green logo + white inner mark
-    if let Some(res) = detect_wechat_pay(frame, piece, chosen, cfg) {
-        return Some(res);
-    }
-
     // Build padded upper-face ROI for structural/bonus recognizers.
     let [bx, by, bw, bh] = chosen.bbox;
     let (sx, _, _) = scale_factors(frame, cfg);
@@ -1789,6 +1879,7 @@ pub fn refine_and_classify_target(
             detect_rubiks_cube(frame, bg, roi, piece, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
+                obscured: false,
                 kind: SpecialKind::RubiksCube,
                 x: cx,
                 y: cy,
@@ -1804,6 +1895,7 @@ pub fn refine_and_classify_target(
             detect_convenience_store(frame, bg, roi, Some(chosen), cfg)
         {
             return Some(SpecialRefinement {
+                obscured: false,
                 kind: SpecialKind::ConvenienceStore,
                 x: cx,
                 y: cy,
@@ -1826,21 +1918,10 @@ pub fn refine_and_classify_target(
     }
 
     // 6. SilverPillar: concentric metallic rings in upper face ROI (check before MedicineBottle)
-    if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
-        if let Some((cx, cy, top_y, top_width, _, conf, contour)) =
-            detect_silver_pillar(frame, bg, roi, Some(chosen.x), cfg)
-                .filter(|hit| valid_target_geometry(frame, piece, hit.0, hit.1, cfg))
-        {
-            return Some(SpecialRefinement {
-                kind: SpecialKind::SilverPillar,
-                x: cx,
-                y: cy,
-                top_y,
-                top_width,
-                confidence: conf,
-                contour,
-            });
-        }
+    if let Some(pillar) = refine_silver_pillar(
+        frame, bg, piece, chosen, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad], cfg,
+    ) {
+        return Some(pillar);
     }
 
     // 7. MedicineBottle: tall upright bottle top-ring enhancement in upper 0.35*bw band
@@ -1849,6 +1930,7 @@ pub fn refine_and_classify_target(
             .filter(|hit| has_blue_bottle_label(frame, bg, hit.0, hit.1, hit.3))
     {
         return Some(SpecialRefinement {
+            obscured: false,
             kind: SpecialKind::MedicineBottle,
             x: cx,
             y: cy,
@@ -2210,8 +2292,18 @@ mod tests {
                 }
             }
             vision.reset_prior();
-            assert!(vision.detect(&frame).unwrap().target.is_some(), "{name}");
+            let plain = vision.detect(&frame).unwrap().target.expect(name);
+            assert!((plain.x - target.x).hypot(plain.y - target.y) < 2.0, "{name}: {plain:?}");
             assert_eq!(vision.last_target_diag().unwrap().special_kind, None, "{name}");
+            assert_eq!(vision.last_target_bonus_points(), None, "{name}");
+
+            // Keep the sign and both outer edges but interrupt the landing surface.
+            let sky = bgr_at(&frame, 0, y);
+            for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(y - 8).take(17) {
+                row.as_chunks_mut::<3>().0[x - 12..=x + 12].fill(sky);
+            }
+            let covered = vision.detect(&frame).unwrap();
+            assert!(covered.piece.is_some() && covered.target.is_none(), "{name}");
             assert_eq!(vision.last_target_bonus_points(), None, "{name}");
         }
     }
@@ -2255,7 +2347,7 @@ mod tests {
         }
 
         // 2. WeChatPay (+5): WeChat green logo + white inner mark
-        let (mut wx_frame, wx_bg) = make_frame(553, 1050, [225, 220, 215]);
+        let (mut wx_frame, _) = make_frame(553, 1050, [225, 220, 215]);
         fill_rect(&mut wx_frame, 290, 380, 100, 90, [245, 245, 245]); // white block body
         fill_ellipse(&mut wx_frame, 340.0, 412.0, 26.0, 16.0, [45, 195, 35]); // WeChat green
         fill_ellipse(&mut wx_frame, 340.0, 412.0, 10.0, 6.0, [250, 250, 250]); // white inner mark
@@ -2268,10 +2360,10 @@ mod tests {
             top_width: 100.0,
             dot: None,
         };
-        let wx_ref = refine_and_classify_target(&wx_frame, &wx_bg, &default_piece(), &wx_block, &cfg)
-            .expect("WeChatPay should be classified");
-        assert_eq!(wx_ref.kind, SpecialKind::WeChatPay);
-        assert_eq!(wx_ref.kind.bonus_points(), Some(5));
+        assert!(matches!(
+            detect_wechat_pay(&wx_frame, &default_piece(), &wx_block, &cfg),
+            Some(PaymentRoof::Confirmed(340.0, 412.0))
+        ));
 
 
         // 3. Ordinary plain block must NOT be misclassified as any special/bonus block

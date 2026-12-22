@@ -1,4 +1,5 @@
 use crate::regions::{Mask, RegionScratch, Regions};
+use crate::special_blocks::{bg_dist, PaymentRoof};
 use crate::{Config, Frame};
 use serde::Serialize;
 
@@ -158,7 +159,6 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
     // underneath and its text can even pass score recognition.
     let pixels = f.bgr.as_chunks::<3>().0;
     let pixel = |x: usize, y: usize| pixels[y * f.width + x];
-    let difference = |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap();
     let left = f.width * 3 / 100;
     let right = f.width - 1 - left;
     let gap = (p.x + t.x) * 0.5;
@@ -167,12 +167,12 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
         .step_by((f.height / 160).max(1))
     {
         let bg = pixel(left, y);
-        if difference(bg, pixel(right, y)) > 12 || difference(bg, previous) > 8 {
+        if bg_dist(bg, pixel(right, y)) > 12 || bg_dist(bg, previous) > 8 {
             return false;
         }
         previous = bg;
         for x in (left..=right).step_by((f.width / 160).max(1)) {
-            if difference(pixel(x, y), bg) <= 12 {
+            if bg_dist(pixel(x, y), bg) <= 12 {
                 continue;
             }
             let (x, y) = (x as f64, y as f64);
@@ -201,7 +201,7 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
                 return false;
             }
             let (x, y) = (x as usize, y as usize);
-            x < f.width && y < f.height && difference(pixel(x, y), pixel(left, y)) >= 20
+            x < f.width && y < f.height && bg_dist(pixel(x, y), pixel(left, y)) >= 20
         })
 }
 
@@ -461,11 +461,11 @@ fn extrapolate_missing_edge_diamond(
     bh: usize,
     slope: f64,
     piece_pos: Option<(f64, f64)>,
-) -> Option<(f64, f64, f64, usize)> {
+) -> Option<FaceCenterResult> {
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tol = (0.035 * bw as f64).max(3.5);
     let y_cap = bh.min((0.75 * bw as f64 * slope).ceil() as usize + 8);
-    let sub: Vec<(usize, usize, usize)> = rows.iter().copied().filter(|r| r.0 < y_cap).collect();
+    let sub = &rows[..rows.partition_point(|r| r.0 < y_cap)];
     if sub.len() < 6 {
         return None;
     }
@@ -482,7 +482,7 @@ fn extrapolate_missing_edge_diamond(
         .map(|&(y, _, r)| (y, r as f64))
         .collect();
 
-    let fit_one_side = |pts: &[(usize, f64)], is_right: bool| -> Option<(f64, f64, f64, usize)> {
+    let fit_one_side = |pts: &[(usize, f64)], is_right: bool| -> Option<(FaceCenterResult, f64)> {
         if pts.len() < 6 {
             return None;
         }
@@ -515,13 +515,27 @@ fn extrapolate_missing_edge_diamond(
             .filter(|&&(y, x)| (x - (x_top + sign * (y as f64) * dx_per_dy)).abs() <= tol)
             .count();
 
+        // A missing flank stays by the apex while the visible one expands.
+        // Rows past the reflected tip belong to the base or a joined platform.
+        let (_, l, r) = sub[0];
+        let tip = (l + r) as f64 * 0.5;
+        let upper = &sub[..sub.partition_point(|row| row.0 <= y_eq)];
+        let partial = upper.iter().filter(|&&(_, left, right)| {
+            let edge = if is_right { left } else { right };
+            (edge as f64 - tip).abs() <= tol
+        }).count() * 2 >= upper.len();
+        let mut lower = &pts[eq_idx..];
+        if partial {
+            lower = &lower[..lower.partition_point(|row| row.0 <= 2 * y_eq)];
+        }
+
         // Lower edge: x(y) = x_eq - sign * (y - y_eq) * dx_per_dy
-        let mut bot_offsets: Vec<f64> = pts[eq_idx..]
+        let mut bot_offsets: Vec<f64> = lower
             .iter()
             .map(|&(y, x)| x + sign * (y as f64 - y_eq_f) * dx_per_dy)
             .collect();
         let x_eq_med = median_f64(&mut bot_offsets)?;
-        let lower_inliers = pts[eq_idx..]
+        let lower_inliers = lower
             .iter()
             .filter(|&&(y, x)| (x - (x_eq_med - sign * (y as f64 - y_eq_f) * dx_per_dy)).abs() <= tol)
             .count();
@@ -529,41 +543,55 @@ fn extrapolate_missing_edge_diamond(
         if upper_inliers < 4
             || lower_inliers < 4
             || upper_inliers * 2 < pts[..=eq_idx].len()
-            || lower_inliers * 2 < pts[eq_idx..].len()
+            || lower_inliers * 2 < lower.len()
         {
             return None;
         }
-        let cy_rel = (x_eq_med - x_top).abs() / dx_per_dy;
+        // The extreme column can span several rows. Intersect the fitted
+        // slopes instead of taking the first or last row as the exact turn.
+        let height = (x_eq_med - x_top) / dx_per_dy;
+        let cy_rel = if partial { (y_eq_f + sign * height) * 0.5 } else { height.abs() };
         let tw = 2.0 * cy_rel * dx_per_dy;
         if tw < 0.25 * bw as f64 || tw > 1.35 * bw as f64 || x_top <= 4.0 || x_top >= w as f64 - 4.0 {
             return None;
         }
-        Some((x_top, cy_rel, tw, upper_inliers + lower_inliers))
+        let x = if partial {
+            // A real return edge exposes symmetric chords below the notch.
+            // Reject a lone slope or a center that misses the visible tip.
+            let mut mids = Vec::new();
+            for &(row, left, right) in sub {
+                let mid = (left + right) as f64 * 0.5;
+                let half = (2.0 * cy_rel - row as f64) * dx_per_dy;
+                if row as f64 >= cy_rel && half > 0. && (mid - x_top).abs() <= tol
+                    && ((right - left) as f64 * 0.5 - half).abs() <= tol
+                {
+                    mids.push(mid);
+                }
+            }
+            if mids.len() < 4 {
+                return None;
+            }
+            let x = median_f64(&mut mids)?;
+            // A half-pixel tie belongs to the visible end on either flank.
+            let tip_x = x.clamp(l as f64, r as f64);
+            if (tip_x - x).abs() > 0.5 {
+                return None;
+            }
+            tip_x
+        } else {
+            x_top
+        };
+        let y = by as f64 + cy_rel;
+        let cross = piece_pos.map_or(0., |(px, py)| axis_components(x - px, y - py, slope).2);
+        let support = upper_inliers + lower_inliers + usize::from(is_right);
+        let model = if partial { "partial-diamond" } else { "single-edge" };
+        Some((FaceCenterResult { x, y, top_width: tw, model }, support as f64 - 0.35 * cross))
     };
 
-    let left_cand = fit_one_side(&unclipped_l, false);
-    let right_cand = fit_one_side(&unclipped_r, true);
-
-    let mut cands: Vec<(f64, f64, f64, usize, bool)> = Vec::new();
-    if let Some((cx, cy, tw, sup)) = left_cand {
-        cands.push((cx, cy, tw, sup, false));
-    }
-    if let Some((cx, cy, tw, sup)) = right_cand {
-        // Right-side outer contour is shadowless in Jump It; give slight tiebreak bonus.
-        cands.push((cx, cy, tw, sup + 1, true));
-    }
-    cands
-        .into_iter()
-        .max_by(|a, b| {
-            let score = |c: &(f64, f64, f64, usize, bool)| -> f64 {
-                let cross = piece_pos.map_or(0.0, |(px, py)| {
-                    axis_components(c.0 - px, by as f64 + c.1 - py, slope).2
-                });
-                c.3 as f64 - 0.35 * cross
-            };
-            score(a).total_cmp(&score(b))
-        })
-        .map(|(cx, cy, tw, sup, _)| (cx, cy, tw, sup))
+    [fit_one_side(&unclipped_l, false), fit_one_side(&unclipped_r, true)]
+        .into_iter().flatten()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(face, _)| face)
 }
 
 fn face_center_on_mask_ext(
@@ -635,6 +663,29 @@ fn face_center_on_mask_ext(
     let dx_per_dy = 1.0 / slope.max(1e-6);
     let tolerance = (0.025 * bw as f64).max(3.0);
     let limit = (bh - 1).min((0.6 * bw as f64 * dx_per_dy) as usize + 4);
+    let chord_center = |width: f64, half: f64, last: usize| {
+        let mut mids = Vec::new();
+        let chord_tol = (0.08 * width).max(4.0);
+        let offset = width - 2.0 * half * dx_per_dy;
+        for &(y, l, r) in &row_spans {
+            if y > last {
+                break;
+            }
+            let dy = (y as f64).min(2.0 * half - y as f64);
+            let expected = 2.0 * dy * dx_per_dy + offset;
+            if l > 1
+                && r + 2 < w
+                && expected >= 4.0
+                && ((r - l + 1) as f64 - expected).abs() <= chord_tol
+            {
+                mids.push((l + r) as f64 * 0.5);
+            }
+        }
+        if mids.len() < 4 {
+            return None;
+        }
+        median_f64(&mut mids)
+    };
     let mut best_fit: Option<(f64, f64, f64)> = None;
     for (l, r) in corners {
         let corner = (l + r) as f64 * 0.5;
@@ -647,20 +698,12 @@ fn face_center_on_mask_ext(
                     model: "ellipse",
                 });
             }
-            if let Some((cx, cy_rel, tw, _)) =
-                extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
-            {
-                return Some(FaceCenterResult {
-                    x: cx,
-                    y: by as f64 + cy_rel,
-                    top_width: tw,
-                    model: "diamond",
-                });
-            }
-            return fallback(corner);
+            return extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
+                .or_else(|| fallback(corner));
         }
         // The row range is inclusive and fits in the initialized mask.
-        let mut row = jumpbot_vision::fit_vertex(mask, w, 0, limit, corner, dx_per_dy, tolerance);
+        let fit = |x| jumpbot_vision::fit_vertex(mask, w, 0, limit, x, dx_per_dy, tolerance);
+        let mut row = fit(corner);
         let mut width = 2.0 * row as f64 * dx_per_dy;
         // A finite top chord can stop the point fit before either lateral vertex.
         // Accept its endpoints only when both edges trace continuously to the full observed width.
@@ -682,6 +725,19 @@ fn face_center_on_mask_ext(
                     width = bw as f64;
                     break;
                 }
+            }
+        }
+        // A compressed tip on a joined face can be several columns off.
+        // Refit both edges from the upper chords and still require the full vertex fit.
+        if width < narrow
+            && piece_pos.is_some_and(|(_, y)| (by as f64..(by + bh) as f64).contains(&y))
+        {
+            let half = 0.5 * narrow * slope;
+            if let Some(x) = chord_center(narrow, half, half as usize)
+                .filter(|&x| x != corner && (x - corner).abs() <= gap as f64)
+            {
+                row = row.max(fit(x));
+                width = 2.0 * row as f64 * dx_per_dy;
             }
         }
         if row >= 0 && width >= 0.30 * bw as f64 && best_fit.is_none_or(|(_, _, best)| width > best)
@@ -733,28 +789,8 @@ fn face_center_on_mask_ext(
                 });
             }
         }
-        // Pass-2 row-by-row cx refit on clean symmetric chord rows.
-        let mut refit_mids = Vec::new();
         let max_row = (tw_d * slope).round() as usize;
-        let chord_tol = (0.08 * tw_d).max(4.0);
-        for &(y, l, r) in &row_spans {
-            if y > max_row {
-                break;
-            }
-            if l <= 1 || r + 2 >= w {
-                continue;
-            }
-            let yf = y as f64;
-            let w_exp = (2.0 * yf.min(2.0 * cy_d_rel - yf) * dx_per_dy + span_offset).max(0.0);
-            if w_exp >= 4.0 && (((r - l + 1) as f64) - w_exp).abs() <= chord_tol {
-                refit_mids.push((l + r) as f64 * 0.5);
-            }
-        }
-        let final_cx = if refit_mids.len() >= 4 {
-            median_f64(&mut refit_mids).unwrap_or(cx_d)
-        } else {
-            cx_d
-        };
+        let final_cx = chord_center(tw_d, cy_d_rel, max_row).unwrap_or(cx_d);
         return Some(FaceCenterResult {
             x: final_cx,
             y: cy_d_abs,
@@ -773,15 +809,8 @@ fn face_center_on_mask_ext(
     }
 
     // C3 missing-edge diamond dual-slope extrapolation & shadowless right-contour fallback.
-    if let Some((cx_x, cy_x_rel, tw_x, _)) =
-        extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos)
-    {
-        return Some(FaceCenterResult {
-            x: cx_x,
-            y: by as f64 + cy_x_rel,
-            top_width: tw_x,
-            model: "diamond",
-        });
+    if let Some(face) = extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos) {
+        return Some(face);
     }
 
     let Some(first) = first else {
@@ -907,11 +936,20 @@ pub(crate) fn face_center(
     face_center_on_mask(&mask, w, by, bw, bh, slope)
 }
 
+// Half coverage between the game's neutral marker (245) and white (255).
+const INK_WHITE_MIDPOINT: u8 = 250;
+
+enum DotInk {
+    Bright,
+    Neutral,
+    OnFace { blend_floor: Option<u8> },
+}
+
 struct DotQuery {
     cx: f64,
     cy: f64,
     radius: f64,
-    painted: bool,
+    ink: DotInk,
 }
 
 struct TargetScratch<'a> {
@@ -1090,6 +1128,27 @@ enum ShadowStripOutcome {
     },
 }
 
+// Resolve a pixel into background attenuation and the remaining color difference.
+fn shadow_mix(p: [u8; 3], b: [u8; 3]) -> (f64, f64) {
+    let pf = p.map(f64::from);
+    let bf = b.map(f64::from);
+    let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
+    let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
+    let orth = ((pf[0] - alpha * bf[0]).powi(2)
+        + (pf[1] - alpha * bf[1]).powi(2)
+        + (pf[2] - alpha * bf[2]).powi(2))
+    .sqrt();
+    (alpha, orth)
+}
+
+fn solid_sidewall(p: [u8; 3], b: [u8; 3]) -> bool {
+    if bg_dist(p, b) <= 18 {
+        return false;
+    }
+    let (alpha, orth) = shadow_mix(p, b);
+    !(0.58..=0.96).contains(&alpha) || orth > 14.
+}
+
 /// R3 (C4): General ground shadow proportional attenuation stripping with bottom-edge
 /// downward solid sidewall support probe, gray-background adaptation, and 35% area abort guard.
 #[allow(clippy::too_many_arguments)]
@@ -1112,16 +1171,30 @@ fn strip_ground_shadow(
     let w = frame.width;
     let pixels = frame.bgr.as_chunks::<3>().0;
 
-    let mut split_x = bx;
+    // A raised left shadow can itself form the top-left corner. Only scan
+    // from the right for an isolated face with an inset apex and a thinner right tip.
+    // Resampling can leave just one pixel deciding the extreme column.
+    let inset = scaled_topface_gap(w).min(bw / 4);
+    let edge_rows = |x: usize| (0..bh).filter(|&y| mask[y * w + x] != 0).count();
+    let foot_x = piece_bbox[0] + piece_bbox[2] / 2;
+    let from_right = mask[bx] == 0
+        && !(bx..bx + bw).contains(&(foot_x as usize))
+        && mask[bx + bw / 2..bx + bw].iter().all(|&v| v == 0)
+        && edge_rows(bx + bw - 1 - inset) < edge_rows(bx + inset);
+    let mut stripped = 0usize;
     let mut core_shadow_cols = 0usize;
-    for x in bx..bx + bw {
+    for offset in 0..bw {
+        let x = if from_right {
+            bx + bw - 1 - offset
+        } else {
+            bx + offset
+        };
         let mut fg_rows = 0usize;
         let mut shadow_rows = 0usize;
         let mut core_shadow_rows = 0usize;
         let mut max_r = 0usize;
         let mut s_bg_sum = 0i32;
 
-        let is_edge_col = (x - bx) < 3;
         for r in 0..bh {
             if mask[r * w + x] == 0 {
                 continue;
@@ -1131,26 +1204,22 @@ fn strip_ground_shadow(
             let b = row_bg_bgr_at(frame, row_bg, y);
             let s_bg = hsv_sat_255(b);
             s_bg_sum += s_bg;
-            let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-            let bf = [f64::from(b[0]), f64::from(b[1]), f64::from(b[2])];
-            let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
-            let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
-            let orth = ((pf[0] - alpha * bf[0]).powi(2)
-                + (pf[1] - alpha * bf[1]).powi(2)
-                + (pf[2] - alpha * bf[2]).powi(2))
-            .sqrt();
+            let (alpha, orth) = shadow_mix(p, b);
             let orth_lim = if s_bg <= 18 { 9.0 } else { 14.0 };
             fg_rows += 1;
             max_r = r;
             if (0.62..=0.78).contains(&alpha) && orth <= orth_lim {
                 shadow_rows += 1;
                 core_shadow_rows += 1;
-            } else if is_edge_col && (0.56..=0.95).contains(&alpha) && orth <= orth_lim {
+            } else if (offset < 3 || (from_right && fg_rows == 1))
+                && (0.56..=0.95).contains(&alpha)
+                && orth <= orth_lim
+            {
                 shadow_rows += 1;
             }
         }
         if fg_rows == 0 {
-            split_x = x + 1;
+            stripped += 1;
             continue;
         }
         let shadow_frac = shadow_rows as f64 / fg_rows as f64;
@@ -1168,22 +1237,7 @@ fn strip_ground_shadow(
             for py in probe_y0..=probe_y1 {
                 let p = pixels[py * w + cx];
                 let b = row_bg_bgr_at(frame, row_bg, py);
-                let dist_bg = p[0]
-                    .abs_diff(b[0])
-                    .max(p[1].abs_diff(b[1]))
-                    .max(p[2].abs_diff(b[2]));
-                if dist_bg <= 18 {
-                    continue;
-                }
-                let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-                let bf = [f64::from(b[0]), f64::from(b[1]), f64::from(b[2])];
-                let bb = (bf[0] * bf[0] + bf[1] * bf[1] + bf[2] * bf[2]).max(1.0);
-                let alpha = (pf[0] * bf[0] + pf[1] * bf[1] + pf[2] * bf[2]) / bb;
-                let orth = ((pf[0] - alpha * bf[0]).powi(2)
-                    + (pf[1] - alpha * bf[1]).powi(2)
-                    + (pf[2] - alpha * bf[2]).powi(2))
-                .sqrt();
-                if alpha < 0.58 || alpha > 0.96 || orth > 14.0 {
+                if solid_sidewall(p, b) {
                     col_solid = true;
                     break;
                 }
@@ -1202,13 +1256,13 @@ fn strip_ground_shadow(
             if core_shadow_rows > 0 {
                 core_shadow_cols += 1;
             }
-            split_x = x + 1;
+            stripped += 1;
         } else {
             break;
         }
     }
 
-    if split_x == bx + bw && core_shadow_cols + 2 >= bw {
+    if stripped == bw && core_shadow_cols + 2 >= bw {
         // A detached left cast shadow ends on a descending diagonal; a flat
         // rectangular patch of the same shade alone cannot establish that.
         let lower_edge = |x: usize| (0..bh).rfind(|&r| mask[r * w + x] != 0);
@@ -1218,12 +1272,14 @@ fn strip_ground_shadow(
             }
         }
     }
-    if split_x <= bx || split_x >= bx + bw || core_shadow_cols == 0 {
+    if stripped == bw || core_shadow_cols == 0 {
         return ShadowStripOutcome::Unchanged;
     }
+    let rem_bw = bw - stripped;
+    let start = if from_right { bx } else { bx + stripped };
+    let end = start + rem_bw;
 
-    // Check if stripped left cast shadow adjoins an upright blue bottle side in `piece_mask`.
-    let rem_bw = bx + bw - split_x;
+    // Check for an upright bottle on either side of the cast shadow.
     let max_bottle_bw = 120.0 * (frame.width as f64 / 553.0);
     let bottle_shadow = if piece_mask.len() == frame.width * frame.height
         && bh > rem_bw
@@ -1238,12 +1294,13 @@ fn strip_ground_shadow(
         (1..=3).any(|quarter| {
             let y = by + bh * quarter / 4;
             let row_off = y * frame.width;
-            let scan_l = split_x.saturating_sub(2);
-            let scan_r = (bx + bw).min(frame.width);
+            let scan_l = start.saturating_sub(2).max(bx);
+            let scan_r = (end + 2).min(bx + bw);
             let in_piece_y = has_piece_overlap && y >= skip_y0 && y <= skip_y1;
-            (scan_l..scan_r).any(|x| {
-                !(in_piece_y && x >= skip_x0 && x <= skip_x1) && piece_mask[row_off + x] != 0
-            })
+            // A single blended edge pixel cannot establish a label.
+            let label = |x| !(in_piece_y && x >= skip_x0 && x <= skip_x1)
+                && piece_mask[row_off + x] != 0;
+            (scan_l + 1..scan_r).any(|x| label(x - 1) && label(x))
         })
     } else {
         false
@@ -1255,7 +1312,7 @@ fn strip_ground_shadow(
     let mut n_max_x = 0usize;
     let mut n_max_y = 0usize;
     for r in 0..bh {
-        for x in split_x..bx + bw {
+        for x in start..end {
             if mask[r * w + x] != 0 {
                 rem_area += 1;
                 n_bx = n_bx.min(x);
@@ -1274,8 +1331,9 @@ fn strip_ground_shadow(
         return ShadowStripOutcome::Unchanged;
     }
 
-    for r in 0..bh {
-        mask[r * w + bx..r * w + split_x].fill(0);
+    let cut = if from_right { end..bx + bw } else { bx..start };
+    for row in mask.chunks_exact_mut(w).take(bh) {
+        row[cut.clone()].fill(0);
     }
     let rel_y0 = n_by - by;
     let n_bh = n_max_y - n_by + 1;
@@ -1326,34 +1384,33 @@ fn find_dot_if(
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_dot_area = cfg.f("center_dot_min_area");
-    if query.painted && (min_value > 245 || max_sat < 0) {
+    if !matches!(query.ink, DotInk::Bright) && (min_value > 245 || max_sat < 0) {
         return Ok(None);
     }
     mask.clear();
     mask.reserve(w * h);
     let sat_div = &*SAT_DIV;
     let mut fg_count = 0usize;
-    if query.painted {
-        // The unblended game marker has the same ink on bright and dark faces.
-        for row in y0..y0 + bh_roi {
-            let start = (row as usize * frame.width + x0 as usize) * 3;
-            for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
-                let hit = *pixel == [245; 3];
-                fg_count += usize::from(hit);
-                mask.push(u8::from(hit));
-            }
-        }
-    } else {
-        for row in y0..y0 + bh_roi {
-            let start = (row as usize * frame.width + x0 as usize) * 3;
-            for pixel in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
-                let v = i32::from(pixel[0].max(pixel[1]).max(pixel[2]));
-                let d = v - i32::from(pixel[0].min(pixel[1]).min(pixel[2]));
-                let saturation = (d * sat_div[v as usize] + 2048) >> 12;
-                let hit = v >= min_value && saturation <= max_sat && d <= 12;
-                fg_count += usize::from(hit);
-                mask.push(u8::from(hit));
-            }
+    for row in y0..y0 + bh_roi {
+        let start = (row as usize * frame.width + x0 as usize) * 3;
+        for &p in frame.bgr[start..start + w * 3].as_chunks::<3>().0 {
+            let high = i32::from(p[0].max(p[1]).max(p[2]));
+            let low = i32::from(p[0].min(p[1]).min(p[2]));
+            let hit = match query.ink {
+                DotInk::Neutral | DotInk::OnFace { blend_floor: None } => p == [245; 3],
+                // At half coverage the dimmest channel is midway between ink and face.
+                DotInk::OnFace { blend_floor: Some(floor) } => {
+                    high >= min_value && low <= i32::from(INK_WHITE_MIDPOINT)
+                        && 2 * low >= 245 + i32::from(floor)
+                }
+                DotInk::Bright => {
+                    let d = high - low;
+                    let sat = (d * sat_div[high as usize] + 2048) >> 12;
+                    high >= min_value && sat <= max_sat && d <= 12
+                }
+            };
+            fg_count += usize::from(hit);
+            mask.push(u8::from(hit));
         }
     }
     let scale_area = if frame.width >= 200 && frame.height >= 200 {
@@ -1423,6 +1480,27 @@ fn visit_dot_ring(
     }
 }
 
+// Measure the diagonal between actual end rows. A blended side pixel can
+// widen the box by one column without changing either end of the sticker.
+fn rectangular_mark(regions: &crate::regions::RegionsRef<'_>, width: usize, id: usize) -> bool {
+    let [x, y, w, h, area] = regions.stats[id];
+    if area == w * h {
+        return true;
+    }
+    let ends = |row: i32| {
+        let start = row as usize * width;
+        let mut cols = (x..x + w).filter(|&col| regions.labels[start + col as usize] == id as i32);
+        let left = cols.next().unwrap();
+        (left, cols.next_back().unwrap_or(left))
+    };
+    let (tl, tr) = ends(y);
+    let (bl, br) = ends(y + h - 1);
+    let across = (tr - bl).max(br - tl) + 1;
+    // Retain tapered ends and half a pixel of rounding per ellipse edge.
+    let span = |d: i32| (f64::from(d - 1) / f64::from(d + 1)).powi(2);
+    across + 1 >= w && span(across) + span(h) > 1.
+}
+
 fn filled_ellipse(
     labels: &[i32], w: usize, id: i32, [x, y, bw, bh]: [i32; 4], cx: f64, cy: f64,
 ) -> bool {
@@ -1440,6 +1518,75 @@ fn filled_ellipse(
     matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
 }
 
+// Recover the footprint lost when a neutral disc is resampled onto a colored face.
+// The two-pixel rim is the same one used below for the contrast measurement.
+fn blended_marker(
+    frame: &Frame, [x, y, w, h]: [i32; 4], cx: f64, cy: f64,
+    level: u8, peak: u8, observed: i32,
+) -> Option<(f64, f64, i32, i32)> {
+    let (l, t, r, b) = (x - 2, y - 2, x + w + 1, y + h + 1);
+    if l < 0 || t < 0 || r >= frame.width as i32 || b >= frame.height as i32 {
+        return None;
+    }
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let at = |x: i32, y: i32| pixels[y as usize * frame.width + x as usize];
+    let corners = [at(l, t), at(r, t), at(l, b), at(r, b)];
+    let face = std::array::from_fn(|i| {
+        let mut values = corners.map(|p| p[i]);
+        values.sort_unstable();
+        values[1]
+    });
+    if face.iter().any(|&v| v >= level) {
+        return None;
+    }
+    let base = face.map(|v| level - v);
+    let radius = (scaled_topface_gap(frame.width) / 3) as f64;
+    let mut mixed_outlier = false;
+    let (mut area, mut sx, mut sy, mut xx, mut yy) = (0., 0., 0., 0., 0.);
+    for row in t..=b {
+        for col in l..=r {
+            let p = at(col, row);
+            let (u, v) = (f64::from(col) - cx, f64::from(row) - cy);
+            // A colored fringe must surround a solid, neutral core.
+            if u.abs() <= radius && v.abs() <= radius
+                && (p != [p[0]; 3] || p[0].abs_diff(peak) > 1)
+            {
+                return None;
+            }
+            if bg_dist(p, face) <= 8 {
+                continue;
+            }
+            let high = p[0].max(p[1]).max(p[2]);
+            let low = p[0].min(p[1]).min(p[2]);
+            let (shade, error) = shadow_mix(p.map(|v| level.saturating_sub(v)), base);
+            if high > peak || error > 2. || shade >= 1. {
+                return None;
+            }
+            // A darker neutral band is ink, not an antialiased edge.
+            // Allow at most one rounding outlier with a residual tint.
+            if high - low <= 1 && level.saturating_sub(high) > 1 && error > 1. {
+                if high == low || mixed_outlier {
+                    return None;
+                }
+                mixed_outlier = true;
+            }
+            let weight = 1. - shade;
+            area += weight;
+            sx += weight * u;
+            sy += weight * v;
+            xx += weight * u * u;
+            yy += weight * v * v;
+        }
+    }
+    // Only recover a fringe that actually extends the detected component.
+    if area <= f64::from(observed) {
+        return None;
+    }
+    // A filled ellipse spans four standard deviations. Include partially covered end pixels.
+    let diameter = |first: f64, second: f64| (4. * (second / area - (first / area).powi(2)).sqrt()).ceil() as i32;
+    Some((cx + sx / area, cy + sy / area, diameter(sx, xx), diameter(sy, yy)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_bright_dot_candidates(
     frame: &Frame,
@@ -1450,6 +1597,7 @@ fn eval_bright_dot_candidates(
     min_dot_area: f64,
     max_dot_area: f64,
     axis_pixel: Option<(i32, i32)>,
+    aim: Option<Aim>,
     accept: &impl Fn(f64, f64, bool) -> bool,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: Option<&mut Vec<DotCandidateDiagnostics>>,
@@ -1476,6 +1624,7 @@ fn eval_bright_dot_candidates(
         let (mut sx, mut sy) = (0i64, 0i64);
         let mut dot_sum = [0i64; 3];
         let mut dot_v_sum = 0i64;
+        let (mut min_v, mut max_v, mut level) = (u8::MAX, 0u8, 0u8);
         for yy in y..y + bh {
             let label_row = &labels[yy as usize * w..][..w];
             let frame_row_start = (yy + y0) as usize * frame.width + x0 as usize;
@@ -1487,7 +1636,12 @@ fn eval_bright_dot_candidates(
                     dot_sum[0] += i64::from(p[0]);
                     dot_sum[1] += i64::from(p[1]);
                     dot_sum[2] += i64::from(p[2]);
-                    dot_v_sum += i64::from(p[0].max(p[1]).max(p[2]));
+                    let v = p[0].max(p[1]).max(p[2]);
+                    min_v = min_v.min(v);
+                    // Ignore a single brightness spike when estimating ink.
+                    level = level.max(v.min(max_v));
+                    max_v = max_v.max(v);
+                    dot_v_sum += i64::from(v);
                 }
             }
         }
@@ -1513,14 +1667,53 @@ fn eval_bright_dot_candidates(
             }
         };
 
-        // B2: flat-ellipse aspect ratio [1.10, 2.90] & fill_rate >= 0.48
-        if !(1.10..=2.90).contains(&aspect) || fill_rate < 0.48 {
+        if !(1.10..=2.90).contains(&aspect) || fill_rate < 0.48 || rectangular_mark(&regions, w, id) {
             push_diag(false, 0.0, 0.0, Some("shape"));
             continue;
         }
+        // Edge pixels pick up the face color. Measure brightness with the same
+        // value channel as the mask, so a colored fringe cannot hide white ink.
+        let overbright = dot_v_sum > i64::from(area) * i64::from(INK_WHITE_MIDPOINT);
+        let neutral = dot_sum == [dot_v_sum; 3];
+        let blended = aim.filter(|_| overbright && !neutral && max_v < 255)
+            .and_then(|a| blended_marker(frame, bbox, dx, dy, level, max_v, area)
+                .filter(|&(x, y, w, h)| points_close((x, y), a.target, 1.) && projected_marker(x, y, w, h)));
+        let on_projection = blended.is_some() || projected_marker(dx, dy, bw, bh);
+        if overbright && blended.is_none() {
+            let lit_marker = on_projection && aim.is_some_and(|aim| {
+                if neutral && max_v < 255 && max_v - min_v <= 1 && points_close((dx, dy), aim.target, 1.)
+                {
+                    return true;
+                }
+                // Otherwise a ripple must also light the opposite background.
+                let mirror = (2.0 * aim.piece.0 - dx).round() as usize;
+                let y = dy.round() as usize;
+                if mirror == 0 || mirror >= frame.width - 1 || y == 0 || y >= frame.height - 1 {
+                    return false;
+                }
+                let core = pixels[y * frame.width + dx.round() as usize];
+                core == [core[0]; 3] && core[0] < 255
+                    && dot_v_sum <= i64::from(area) * i64::from(core[0])
+                    && (y - 1..=y + 1).all(|row| {
+                        let bg = row_bg_bgr_at(frame, &[], row);
+                        let left = row * frame.width + mirror - 1;
+                        pixels[left..left + 3].iter().all(|arc| {
+                            (0..3).all(|c| {
+                                let span = u16::from(255 - bg[c]);
+                                let remaining = u16::from(255 - arc[c]);
+                                remaining < span
+                                    && ((255 - 245) * remaining + span / 2) / span == u16::from(255 - core[0])
+                            })
+                        })
+                    })
+            });
+            if !lit_marker {
+                push_diag(false, 0.0, 0.0, Some("white_print"));
+                continue;
+            }
+        }
         let primary = accept(dx, dy, false);
         let regular = primary || (axis_label == Some(id as i32) && accept(dx, dy, true));
-        let on_projection = projected_marker(dx, dy, bw, bh);
         if !regular && !on_projection {
             push_diag(false, 0.0, 0.0, Some("bounds_or_midline"));
             continue;
@@ -1583,7 +1776,7 @@ fn eval_bright_dot_candidates(
             continue;
         }
 
-        let projected_only = !regular || dv < bright_delta;
+        let projected_only = overbright || !regular || dv < bright_delta;
         if projected_only && !filled_ellipse(
             labels, w, id as i32, [x, y, bw, bh], sx as f64 / area_f, sy as f64 / area_f,
         ) {
@@ -1591,9 +1784,13 @@ fn eval_bright_dot_candidates(
             continue;
         }
         push_diag(true, dv, min_dc, None);
+        // A hollow marker's peak sits on its rim. Keep the original center
+        // for the surface check instead of refining away from the hole.
+        let center = (dy.round() as i32 - y0) as usize * w + (dx.round() as i32 - x0) as usize;
+        let (x, y) = blended.map_or((dx, dy), |(x, y, _, _)| (x, y));
         out.push(DotCandidate {
-            dot: (dx, dy, area),
-            primary: primary && !projected_only,
+            dot: (x, y, area),
+            primary: primary && !projected_only && labels[center] == id as i32,
             projected_only,
             contrast_margin: dv - bright_delta,
             fill_rate,
@@ -1618,7 +1815,7 @@ fn find_dot_on_mask(
         cx,
         cy,
         radius,
-        painted,
+        ink,
     } = query;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
@@ -1630,7 +1827,7 @@ fn find_dot_on_mask(
     let min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
     let max_dot_area = (cfg.f("center_dot_max_area") * scale_area).max(min_dot_area);
 
-    if !painted {
+    if matches!(ink, DotInk::Bright) {
         let cands = eval_bright_dot_candidates(
             frame,
             bounds,
@@ -1639,6 +1836,7 @@ fn find_dot_on_mask(
             mask,
             min_dot_area,
             max_dot_area,
+            None,
             None,
             &|x, y, _| accept(x, y),
             &|_, _, _, _| false,
@@ -1663,6 +1861,10 @@ fn find_dot_on_mask(
             continue;
         }
         let (rx, ry) = (f64::from(bw) / 2., f64::from(bh) / 2.);
+        let slope = cfg.f("axis_slope");
+        if matches!(ink, DotInk::OnFace { .. }) && !marker_size(rx, ry, frame.width as f64 / 553., slope) {
+            continue;
+        }
         let (mx, my) = (f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5);
         let (mut sx_acc, mut sy_acc) = (0_i64, 0_i64);
         for yy in y..y + bh {
@@ -1677,7 +1879,8 @@ fn find_dot_on_mask(
         let dy = sy_acc as f64 / f64::from(area) + f64::from(y0);
         // A projected disc must be complete, near the face estimate, and filled
         // like an ellipse. Allow one raster pixel at the antialiased boundary.
-        if x == 0
+        if rectangular_mark(&regions, w, id)
+            || x == 0
             || y == 0
             || x + bw == bounds[2]
             || y + bh == bounds[3]
@@ -1686,10 +1889,8 @@ fn find_dot_on_mask(
         {
             continue;
         }
-        let slope = cfg.f("axis_slope");
         if (ry - rx * slope).abs() > 1. {
             // Resizing can erode both ends of the exact-245 core vertically.
-            // On a white cap the half-coverage contour is 250 (245 ink, 255 face).
             let pad = 4;
             let (left, right, top, bottom) = (x - pad, x + bw + pad, y - pad, y + bh + pad);
             if ry >= rx * slope
@@ -1711,7 +1912,7 @@ fn find_dot_on_mask(
                 continue;
             }
             let diameter = (left..right)
-                .filter(|&xx| pixel(xx, my.round() as i32).into_iter().all(|v| v <= 250))
+                .filter(|&xx| pixel(xx, my.round() as i32).into_iter().all(|v| v <= INK_WHITE_MIDPOINT))
                 .count() as f64;
             let outer_ry = diameter * 0.5 * slope;
             if diameter <= f64::from(bw) || outer_ry >= ry + f64::from(pad) - 0.5 {
@@ -1726,7 +1927,7 @@ fn find_dot_on_mask(
                     let distance = ((f64::from(xx) - mx) * slope).hypot(f64::from(yy) - my);
                     lo >= 245
                         && hi - lo <= 1
-                        && ((hi <= 250) == (distance <= outer_ry)
+                        && ((hi <= INK_WHITE_MIDPOINT) == (distance <= outer_ry)
                             || (distance - outer_ry).abs() <= 0.5)
                 })
             });
@@ -1912,7 +2113,7 @@ pub(crate) fn refine_dot_soft_argmax(
 fn find_target_dot(
     frame: &Frame,
     chosen: &Block,
-    piece: &Piece,
+    aim: Aim,
     radius: f64,
     min_dot_area: f64,
     max_dot_area: f64,
@@ -1921,18 +2122,19 @@ fn find_target_dot(
     region_scratch: &mut RegionScratch,
     mask: &mut Vec<u8>,
     axis_pixel: Option<(i32, i32)>,
-    accepts_position: &impl Fn(f64, f64, bool) -> bool,
+    accepts_position: Option<&dyn Fn(f64, f64, bool) -> bool>,
     projected_marker: &impl Fn(f64, f64, i32, i32) -> bool,
     diags: &mut Vec<DotCandidateDiagnostics>,
 ) -> Option<(f64, f64, i32)> {
-    let accept = &|x, y| accepts_position(x, y, false);
+    let regular = |x, y, on_axis| accepts_position.is_some_and(|test| test(x, y, on_axis));
+    let accept = &|x, y| regular(x, y, false);
     let bounds = dot_roi_bounds(frame, chosen.x, chosen.y, radius)?;
     let [x0, y0, bw_roi, bh_roi] = bounds;
     let (w, h) = (bw_roi as usize, bh_roi as usize);
     let min_value = cfg.f("center_dot_val_min").ceil() as i32;
     let max_sat = cfg.f("center_dot_sat_max").floor() as i32;
     let min_fg = min_dot_area.ceil().max(1.0) as usize;
-    let check_painted = min_value <= 245 && max_sat >= 0;
+    let check_painted = accepts_position.is_some() && min_value <= 245 && max_sat >= 0;
     let slope = cfg.f("axis_slope").max(0.2);
     let scale_x = frame.width as f64 / 553.0;
 
@@ -1968,7 +2170,7 @@ fn find_target_dot(
             cx: chosen.x,
             cy: chosen.y,
             radius,
-            painted: true,
+            ink: DotInk::Neutral,
         };
         if let Some(dot) = find_dot_on_mask(
             frame,
@@ -2025,7 +2227,8 @@ fn find_target_dot(
         min_dot_area,
         max_dot_area,
         axis_pixel,
-        accepts_position,
+        Some(aim),
+        &regular,
         projected_marker,
         Some(diags),
     );
@@ -2039,7 +2242,7 @@ fn find_target_dot(
         .max_by(|a, b| {
             let score = |c: &DotCandidate| {
                 let cross_to_piece_axis =
-                    axis_components(c.dot.0 - piece.x, c.dot.1 - piece.y, slope).2;
+                    axis_components(c.dot.0 - aim.piece.0, c.dot.1 - aim.piece.1, slope).2;
                 c.contrast_margin + 8.0 * c.fill_rate
                     - 4.0 * (c.aspect - 1.0 / slope).abs()
                     - 0.6 * cross_to_piece_axis
@@ -2063,6 +2266,22 @@ fn find_target_dot(
     Some((rx, ry, best.dot.2))
 }
 
+/// A bright fragment is not a displacement reference. Only accept a unique
+/// filled marker in the original ink, using the same shape check as takeoff.
+pub(crate) fn landing_marker(frame: &Frame, p: &Piece, cfg: &Config) -> Option<(f64, f64)> {
+    let query = DotQuery {
+        cx: p.x,
+        cy: p.y,
+        radius: cfg.f("center_dot_landing_radius_px"),
+        ink: DotInk::Neutral,
+    };
+    let (x, y, _) = find_dot_if(
+        frame, query, cfg, &mut RegionScratch::default(), &mut Vec::new(),
+        |_, y| y > cfg.f("top_bar_ratio") * frame.height as f64,
+    ).ok()??;
+    Some((x, y))
+}
+
 pub fn find_dot_near(
     frame: &Frame,
     x: f64,
@@ -2077,7 +2296,7 @@ pub fn find_dot_near(
             cx: x,
             cy: y,
             radius,
-            painted: false,
+            ink: DotInk::Bright,
         },
         cfg,
         &mut RegionScratch::default(),
@@ -2092,11 +2311,13 @@ struct TargetCandidate {
     strict: bool,
     small: bool,
     degenerate: bool,
+    halo_stripped: bool,
     along: f64,
     cross_ratio: f64,
     model: &'static str,
     shadow_stripped: bool,
     bottle_shadow: bool,
+    joined_body: Option<(f64, f64)>,
 }
 
 // A shadow can locate the bottle but supplies no pixels on its landing surface.
@@ -2115,27 +2336,59 @@ fn visible_bottle_lid(
     mask.clear();
     for y in top..top + h {
         for x in left..left + w {
-            let p = pixels[y as usize * frame.width + x as usize];
-            // The game's neutral grey centre disc can interrupt a white face.
+            let pixel = |row: i32| pixels[row as usize * frame.width + x as usize];
+            let p = pixel(y);
             let light = *p.iter().min().unwrap();
-            let painted = light >= 245 && p.iter().all(|&v| v - light <= 2)
-                && ink.is_some_and(|(dx, dy, radius)| {
-                    (f64::from(x) - dx).hypot((f64::from(y) - dy) / slope) <= radius
-                });
-            mask.push(u8::from(light >= 253 || painted));
+            let lid = light >= 253 || (light >= 245 && p.iter().all(|&v| v - light <= 2)
+                && ink.is_some_and(|(cx, cy, radius)| {
+                    let dy = f64::from(y) - cy;
+                    let inside = |row: f64| (f64::from(x) - cx).hypot(row / slope) <= radius;
+                    // A resampled row can straddle the disc. Count its inner half
+                    // only between the grey core and an intact white lid.
+                    let step = if dy > 0. { 1 } else { -1 };
+                    inside(dy) || (light > INK_WHITE_MIDPOINT && inside(dy.abs() - 0.5)
+                        && y > top && y + 1 < top + h
+                        && pixel(y - step).iter().all(|v| (245..=INK_WHITE_MIDPOINT).contains(v))
+                        && pixel(y + step).iter().all(|&v| v >= 253))
+                }));
+            mask.push(u8::from(lid));
         }
     }
     let regions = Mask::from_pixels(mask, w as usize, h as usize).regions_with(scratch.region);
-    for (id, &[x, y, bw, bh, _]) in regions.stats.iter().enumerate().skip(1) {
+    for (id, &[x, y, bw, bh, area]) in regions.stats.iter().enumerate().skip(1) {
         let width = f64::from(bw);
         let cx = f64::from(x) + (width - 1.) * 0.5;
         let cy = f64::from(y) + f64::from(bh - 1) * 0.5;
         let center = (f64::from(left) + cx, f64::from(top) + cy);
-        if x > 0 && y > 0 && x + bw < w && y + bh < h
-            && (width - b.top_width).abs() <= 0.16 * width + 1.
-            && (f64::from(bh) - slope * width).abs() <= 2.
-            && points_close(center, (b.x, expected_y), 0.10 * width)
-            && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], cx, cy)
+        if x == 0 || y == 0 || x + bw >= w || y + bh >= h
+            || (width - b.top_width).abs() > 0.16 * width + 1.
+            || !points_close(center, (b.x, expected_y), 0.10 * width)
+        {
+            continue;
+        }
+        let (mx, my, aspect_error) = if dot.is_none() {
+            // A resampled rim can lose a whole row. Measure the solid lid's
+            // centroid and diameters (four standard deviations) over the same pixels.
+            let (mut sx, mut sy, mut xx, mut yy) = (0., 0., 0., 0.);
+            for row in y..y + bh {
+                for col in x..x + bw {
+                    if regions.labels[(row * w + col) as usize] == id as i32 {
+                        let (u, v) = (f64::from(col) - cx, f64::from(row) - cy);
+                        sx += u;
+                        sy += v;
+                        xx += u * u;
+                        yy += v * v;
+                    }
+                }
+            }
+            let n = f64::from(area);
+            let diameter = |s: f64, q: f64| 4. * (q / n - (s / n).powi(2)).sqrt();
+            (cx + sx / n, cy + sy / n, diameter(sy, yy) - slope * diameter(sx, xx))
+        } else {
+            (cx, cy, f64::from(bh) - slope * width)
+        };
+        if aspect_error.abs() <= 2.
+            && filled_ellipse(regions.labels, w as usize, id as i32, [x, y, bw, bh], mx, my)
             && crate::special_blocks::supports_bottle_lid(frame, bg, center, width)
         {
             return Some(center);
@@ -2144,7 +2397,171 @@ fn visible_bottle_lid(
     None
 }
 
+// A horizontal break wider than the first chord of an intact ellipse
+// exposes the wall or cuts through the landing surface. Keep solid, unclipped flat tops.
+fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64, partial: bool) -> bool {
+    let [left, top, width, height] = block.bbox.map(|v| v as usize);
+    let right = left + width;
+    let depth = (2. * frame.height as f64 / 1050.).round().max(1.) as usize;
+    let max_chord = 2. * (width as f64 * (depth + 1) as f64 / slope).sqrt();
+    let step = scaled_topface_gap(frame.width);
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    // A notch below the equator of a diamond can expose its intact lower half.
+    // Only scan rows with room for a projected half-face underneath.
+    // Only a confirmed return slope measures the missing part of the width.
+    let span = if partial { block.top_width } else { block.top_width.min(width as f64) };
+    let half_face = (0.5 * span * slope).floor() as usize;
+    let end = height.saturating_sub(half_face).min((width as f64 * slope).ceil() as usize);
+    for y in top.max(depth)..top + end {
+        let row = y * frame.width;
+        let above = row - depth * frame.width;
+        let sky = row_bg_bgr_at(frame, row_bg, y - depth);
+        let mut start = left;
+        for x in (left..right).step_by(step) {
+            // The mask alone also breaks on highlights and low-contrast artwork.
+            if mask[above + x] != 0 || mask[row + x] == 0
+                || bg_dist(pixels[above + x], sky) > 8
+                || bg_dist(pixels[above + x], pixels[row + x]) <= 8
+            {
+                start = x + step;
+            } else if (x - start) as f64 > max_chord
+                && (y > top + depth
+                    || left == 0
+                    || right == frame.width
+                    || bg_dist(pixels[row + x], pixels[row + start]) > 8)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn marker_size(rx: f64, ry: f64, scale_x: f64, slope: f64) -> bool {
+    (rx - 9.0 * scale_x).abs() <= 1.0 && (ry - rx * slope).abs() <= 1.0
+}
+
+// A provisional box can exclude the marker. Recheck only the fitted disc,
+// with or without its label. Keep the fit unless one complete marker agrees.
+fn align_record_marker(
+    frame: &Frame,
+    piece: &Piece,
+    face: &mut Block,
+    cfg: &Config,
+    scratch: &mut TargetScratch<'_>,
+    diag: &mut TargetDiagnostics,
+) {
+    let scale = frame.width as f64 / 553.0;
+    let area = scale * frame.height as f64 / 1050.0;
+    let slope = cfg.f("axis_slope");
+    let tolerance = cfg.f("target_consistency_px");
+    let radius = (cfg.f("center_dot_max_offset_px").min(18.0) * scale).min(face.top_width * 0.5);
+    let marker = |x: f64, y: f64, w: i32, h: i32| {
+        let rx = f64::from(w) * 0.5;
+        let ry = f64::from(h) * 0.5;
+        if !marker_size(rx, ry, scale, slope)
+            || (x - face.x).hypot(y - face.y) > tolerance
+            || (x - face.x).abs() + rx >= radius || (y - face.y).abs() + ry >= radius
+            || axis_components(x - piece.x, y - piece.y, slope).2 > tolerance
+            || y >= piece.y - cfg.f("target_min_up_ratio") * frame.height as f64
+        {
+            return false;
+        }
+        // Ignore the same one-pixel fringe as filled_ellipse. Scaling can
+        // blend the core, but the original ink must dominate each quadrant.
+        let pixels = frame.bgr.as_chunks::<3>().0;
+        let mut ink_balance = [0; 4];
+        for row in (y - ry).ceil() as usize..((y + ry).ceil() as usize).min(frame.height) {
+            let dy = row as f64 - y;
+            for col in (x - rx).ceil() as usize..((x + rx).ceil() as usize).min(frame.width) {
+                let dx = col as f64 - x;
+                if (dx * ry / rx).hypot(dy) > ry - 1.0 {
+                    continue;
+                }
+                let delta = bg_dist(pixels[row * frame.width + col], [245; 3]);
+                if delta > 4 {
+                    return false;
+                }
+                let quadrant = 2 * usize::from(dy >= 0.) + usize::from(dx >= 0.);
+                ink_balance[quadrant] += if delta == 0 { 1 } else { -1 };
+            }
+        }
+        ink_balance.iter().all(|&balance| balance > 0)
+    };
+    // Use only the unique projected ellipse path, never the generic best match.
+    let mut candidates = Vec::new();
+    if let Some(dot) = find_target_dot(
+        frame, face, Aim { piece: (piece.x, piece.y), target: (face.x, face.y) }, radius,
+        cfg.f("center_dot_min_area") * area, cfg.f("center_dot_max_area") * area,
+        face.y, cfg, scratch.region, scratch.dot_mask, None,
+        None, &marker, &mut candidates,
+    ) {
+        (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
+        diag.dot_candidates = candidates;
+    }
+}
+
+// A label can vanish while its inset platform still has a complete, uniform rim.
+// Fit that rim only after the ordinary apex fit stopped short and classification failed.
+fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Option<Block> {
+    let [left, top, width, height] = block.bbox.map(|v| v as usize);
+    let slope = cfg.f("axis_slope");
+    let min_width = cfg.f("low_ratio_gate") * width as f64;
+    let axis_y = piece.y - (piece.x - block.x).abs() * slope;
+    let tolerance = scaled_topface_gap(frame.width) as f64;
+    if block.dot.is_some() || block.top_width >= min_width || axis_y - block.y <= tolerance {
+        return None;
+    }
+    // The provisional apex can be on the deck. Sample both sides of the label
+    // on the projected diameter, then let the visible rim determine the center.
+    let sy = axis_y.round() as usize;
+    let l = (block.x - 0.5 * min_width).round() as usize;
+    let r = (block.x + 0.5 * min_width).round() as usize;
+    let bottom = top + height.min((width as f64 * slope).ceil() as usize);
+    if !(top..bottom).contains(&sy) || l < left || r >= left + width {
+        return None;
+    }
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let ink = pixels[sy * frame.width + l];
+    let on_rim = |p: &[u8; 3]| bg_dist(*p, ink) <= 4;
+    if !on_rim(&pixels[sy * frame.width + r]) {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut first = top;
+    for y in top..bottom {
+        let band = &pixels[y * frame.width + left..][..width];
+        if let Some(l) = band.iter().position(on_rim) {
+            let r = band.iter().rposition(on_rim)?;
+            spans.push((spans.len(), left + l, left + r));
+        } else if y <= sy {
+            spans.clear();
+            first = y + 1;
+        } else {
+            break;
+        }
+    }
+    let (x, cy, diameter, error) = fit_upper_half_ellipse(&spans, frame.width, width, height, slope)?;
+    let y = first as f64 + cy;
+    let (_, _, cross) = axis_components(x - piece.x, y - piece.y, slope);
+    (diameter > min_width
+        && diameter < width as f64
+        && error <= 1.5
+        && (x - block.x).abs() <= tolerance
+        && cross <= cfg.f("target_consistency_px")
+        && cross < axis_components(block.x - piece.x, block.y - piece.y, slope).2
+        && (cy * 2. - spans.len() as f64).abs() < tolerance)
+        .then(|| Block {
+            x,
+            y,
+            top_y: first as f64,
+            top_width: diameter,
+            ..block.clone()
+        })
+}
+
 enum TargetSelection {
+    SilverPillar(Block),
     UnmarkedBottle(Block),
     Found {
         block: Block,
@@ -2155,6 +2572,88 @@ enum TargetSelection {
         pedestal: Option<Block>,
     },
     Ambiguous,
+}
+
+fn median_pixel(frame: &Frame, x: usize, y: usize) -> [u8; 3] {
+    let i = y * frame.width + x;
+    let row = &frame.bgr.as_chunks::<3>().0[i - 1..=i + 1];
+    std::array::from_fn(|ch| {
+        let mut channel = [row[0][ch], row[1][ch], row[2][ch]];
+        channel.sort_unstable();
+        channel[1]
+    })
+}
+
+fn matches_background(frame: &Frame, row_bg: &[u8], y: usize, matches: impl Fn([u8; 3]) -> bool) -> bool {
+    matches(row_bg_bgr_at(frame, row_bg, y))
+        || (matches(median_pixel(frame, 2, y)) && matches(median_pixel(frame, frame.width - 3, y)))
+}
+
+fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bool {
+    let (cx, cy) = (b.x.round() as usize, b.y.round() as usize);
+    let gap = scaled_topface_gap(frame.width);
+    let r = gap / 3;
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    // A slit through the aim can leave solid pixels on both sides.
+    let xs = cx.saturating_sub(r)..(cx + r + 1).min(frame.width);
+    let ys = cy.saturating_sub(r)..(cy + r + 1).min(frame.height);
+    let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
+    // A broken marker can leave a valid-looking fitted point on its rim.
+    // Reject an enclosed opening between the fitted and projected centers.
+    if b.dot.is_none() {
+        let reach = 3 * gap;
+        let axis = axis_y.round() as usize;
+        let inset = reach.min((b.top_width * 0.25).round() as usize);
+        let left = cx.saturating_sub(inset).max(reach);
+        let right = (cx + inset + 1).min(frame.width.saturating_sub(reach));
+        let dy = 2 * gap;
+        let top = cy.min(axis).saturating_sub(gap).max(dy);
+        let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
+        let sky = |x: usize, y: usize| {
+            let p = pixels[y * frame.width + x];
+            matches_background(frame, row_bg, y, |bg| {
+                if x.abs_diff(cx) > r {
+                    return bg_dist(p, bg) <= 2;
+                }
+                // White edges can brighten a gap during resizing. Limit
+                // darkening to the same tolerance as a change in hue.
+                let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
+                delta.sort_unstable();
+                if delta[1] <= 8 {
+                    return delta[2].max(0) - delta[0] <= 6;
+                }
+                // A slit can straddle two rows after scaling. Both must be
+                // closer to the background than to the surrounding bright disc.
+                let dip = |&c: &usize| {
+                    let edge = |yy: usize| pixels[yy * frame.width + x][c];
+                    let rim = edge(y - 2).min(edge(y + 2));
+                    let pair = p[c].max(edge(y - 1).min(edge(y + 1)));
+                    2 * u16::from(pair) < u16::from(rim) + u16::from(bg[c])
+                };
+                delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
+            })
+        };
+        for y in top..end {
+            if (left..right).any(|x| {
+                // A split spanning the whole face leaves only the lower
+                // fragment in the box. Check the projected center above it.
+                let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
+                sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
+                    && solid(x, y - dy) && solid(x, y + dy)
+                    && (sky(x + 1, y) || sky(x, y + 1))
+            }) {
+                return false;
+            }
+        }
+    }
+    // Check the columns straddling a subpixel center. Resizing can shrink a
+    // gap to two adjacent background pixels inside the larger patch.
+    let core = cy.saturating_sub(1)..(cy + 2).min(frame.height);
+    ys.clone().all(|y| xs.clone().filter(|&x| solid(x, y)).count() > r)
+        && (b.x.floor() as usize..=b.x.ceil() as usize).all(|x| {
+            x < frame.width && ys.clone().filter(|&y| solid(x, y)).count() > r
+                && core.clone().filter(|&y| solid(x, y)).count() > 1
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2187,6 +2686,12 @@ fn find_target(
         f64::from(piece.bbox[1] + piece.bbox[3])
     } else {
         piece.y
+    };
+    let gap = scaled_topface_gap(frame.width);
+    let min_dist = cfg.f("min_jump_dist_ratio") * w;
+    let pixel = |x: usize, y: usize| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
+    let brighter = |x, y| {
+        pixel(x, y).iter().zip(row_bg_bgr_at(frame, row_bg, y)).all(|(&v, bg)| v > bg)
     };
     let mut origin = None;
     let mut candidates = Vec::new();
@@ -2273,8 +2778,43 @@ fn find_target(
             }
         }
 
+        // A halo over the pawn can hide a separate tip in the same component.
+        let mut mask = &mut *guard.mask;
+        let original_area = area;
+        if by < piece.bbox[1] && foot_bottom_y < f64::from(by + bh)
+            && (bx as f64..(bx + bw) as f64).contains(&piece.x)
+        {
+            let near = |x: usize| (x as f64 - piece.x).abs() < min_dist;
+            let mut removed = 0;
+            'rows: for i in 0..gap.min((piece.bbox[1] - by) as usize).min(bh as usize) {
+                let y = by as usize + i;
+                let mut tip = None;
+                for (l, r) in segments(&mask[i * parts.width..][..parts.width]) {
+                    // The outermost sample may be mixed with the background.
+                    let inset = usize::from(r - l >= 2);
+                    if near(l) && near(r) && (l + inset..=r - inset).all(|x| brighter(x, y)) {
+                        removed += (r - l + 1) as i32;
+                    } else if !near(l) && !near(r) && tip.is_none() && !brighter((l + r) / 2, y) {
+                        tip = Some((l, r));
+                    } else {
+                        break 'rows;
+                    }
+                }
+                if let Some((l, r)) = tip {
+                    if removed > 0 {
+                        mask = &mut mask[i * parts.width..];
+                        mask[..l].fill(0);
+                        mask[r + 1..parts.width].fill(0);
+                        by += i as i32;
+                        bh -= i as i32;
+                        area -= removed;
+                    }
+                    break;
+                }
+            }
+        }
         let Some(face) = face_center_on_mask_ext(
-            guard.mask,
+            mask,
             parts.width,
             by as usize,
             bw as usize,
@@ -2298,7 +2838,7 @@ fn find_target(
             }
         }
         // A threshold cut inside a translucent ring has no visible edge above the apparent face.
-        let top = &guard.mask[..parts.width];
+        let top = &mask[..parts.width];
         let foot_x = piece.x.round();
         let aim_x = x.round();
         let mirror_x = (2.0 * piece.x - x).round();
@@ -2307,7 +2847,6 @@ fn find_target(
             && (top_y..top_y + eff_height).contains(&foot_bottom_y)
         {
             let (fx, ax, mx) = (foot_x as usize, aim_x as usize, mirror_x as usize);
-            let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * parts.width + x];
             let ty = by as usize;
             let glow: [u8; 3] = pixel(ax, ty);
             let threshold_edge = y == top_y
@@ -2315,30 +2854,49 @@ fn find_target(
                 && block_mask[(ty - 1) * parts.width + ax] == 0;
             if top[fx] == 0
                 && top[ax] != 0
-                && glow.iter().zip(row_bg_bgr_at(frame, row_bg, ty)).all(|(&v, bg)| v > bg)
+                && brighter(ax, ty)
                 && glow.iter().zip(pixel(ax, ty - 1)).all(|(&v, above)| v.abs_diff(above) <= 1)
                 && (threshold_edge
                     || (top[mx] != 0
                         && (foot_bottom_y as usize..(by + bh) as usize)
                             .take_while(|&row| block_mask[row * parts.width + fx] != 0)
-                            .any(|row| guard.mask[(row - ty) * parts.width + fx] != 0)))
+                            .any(|row| mask[(row - ty) * parts.width + fx] != 0)))
             {
                 origin = Some([bx, by, bw, bh]);
                 continue;
             }
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
-        let degenerate = top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
+        // A tip exposed beneath a joined halo still needs an independent marker.
+        let halo_stripped = area < original_area;
+        let degenerate = halo_stripped
+            || top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
             let row = ((top_y + 0.2887 * eff_width).round_ties_even() - top_y) as usize;
-            guard.mask.chunks_exact(parts.width).nth(row).and_then(|band| {
+            mask.chunks_exact(parts.width).nth(row).and_then(|band| {
                 segments(band).find(|&(l, r)| l as f64 <= x && x <= r as f64)
             })
         } else {
             None
         };
+        // If the bottle touches the pawn's platform, measure the far flank and
+        // the base beneath the lid in this component, excluding other platforms.
+        let flank = (x - bx as f64).min((bx + bw - 1) as f64 - x);
+        let joined_body = if (bx as f64..(bx + bw) as f64).contains(&piece.x)
+            && (top_y..(by + bh) as f64).contains(&foot_bottom_y)
+            && flank > 0.
+            && (x - piece.x).abs() > flank
+            && top_width < low_gate * eff_width
+        {
+            mask.chunks_exact(parts.width)
+                .rposition(|row| row[x.round() as usize] != 0)
+                .map(|dy| (2. * flank + 1., top_y + dy as f64))
+        } else {
+            None
+        };
         candidates.push(TargetCandidate {
+            joined_body,
             block: Block {
                 x,
                 y,
@@ -2351,6 +2909,7 @@ fn find_target(
             strict: strict && !bottle_shadow,
             small,
             degenerate,
+            halo_stripped,
             marker_chord,
             along,
             cross_ratio: cross / along.abs().max(1.0),
@@ -2359,7 +2918,6 @@ fn find_target(
             bottle_shadow,
         });
     }
-    let min_dist = cfg.f("min_jump_dist_ratio") * w;
     let max_dist = cfg.f("max_jump_dist_ratio") * w;
     let cross_limit = cfg.f("axis_max_cross_ratio");
     let max_y = foot_bottom_y - cfg.f("target_min_up_ratio") * h;
@@ -2389,11 +2947,12 @@ fn find_target(
                     .then_with(|| a.along.total_cmp(&b.along))
             })
     };
+    let near_min = min_dist * 0.5;
     let (mut lower, mut ratio) = (min_dist, cross_limit);
     let selected = choose(0, lower, ratio)
         .or_else(|| choose(1, lower, ratio))
         .or_else(|| {
-            lower = min_dist * 0.5;
+            lower = near_min;
             ratio = 0.60;
             choose(2, lower, ratio)
         });
@@ -2436,7 +2995,7 @@ fn find_target(
                 // A glare or an off-center decoration must not promote a sparse column.
                 // Confirm the ink disc and its local contrast at the fitted face center.
                 if let Some((bx, by, _)) = find_dot_near(frame, face.x, face.y, radius, cfg)? {
-                    let query = DotQuery { cx: face.x, cy: face.y, radius, painted: true };
+                    let query = DotQuery { cx: face.x, cy: face.y, radius, ink: DotInk::Neutral };
                     if let Some(dot) = find_dot_if(
                         frame, query, cfg, scratch.region, scratch.dot_mask,
                         |x, y| (x - bx).hypot(y - by) <= 2.0 * scale_x
@@ -2453,10 +3012,12 @@ fn find_target(
     };
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
-    diag.top_face_model = selected.model;
+    let partial = selected.model == "partial-diamond";
+    let shape = |c: &TargetCandidate| if c.model == "ellipse" { "ellipse" } else { "diamond" };
+    let model = shape(selected);
+    diag.top_face_model = model;
     diag.shadow_stripped = selected.shadow_stripped;
 
-    let pixel = |x, y| frame.bgr.as_chunks::<3>().0[y * frame.width + x];
     let mut aim_bottle_cap = |b: &Block, strict: bool| -> Result<TargetSelection, String> {
         let radius = (b.top_width * 0.5).min(cfg.f("center_dot_max_offset_px"));
         let on_face = |x, y| {
@@ -2472,7 +3033,7 @@ fn find_target(
                 cx: b.x,
                 cy: b.y,
                 radius: if radius > 0. { radius } else { b.top_width * 0.5 },
-                painted: true,
+                ink: DotInk::Neutral,
             },
             cfg, scratch.region, scratch.dot_mask, on_face,
         )?;
@@ -2495,12 +3056,22 @@ fn find_target(
         return aim_bottle_cap(&chosen, false);
     }
 
-    let width = chosen.bbox[2] as f64;
-    if crate::special_blocks::exposed_bottle_body(frame, row_bg, chosen.bbox, slope) {
+    if let Some((cy, lid_width)) = crate::special_blocks::bottle_lid_from_body(
+        frame, row_bg, &chosen, selected.joined_body, slope,
+    ) {
+        if cy < chosen.top_y {
+            return Ok(TargetSelection::Ambiguous);
+        }
+        chosen.top_width = lid_width;
+        chosen.y = cy;
+        return aim_bottle_cap(&chosen, chosen_strict);
+    }
+    if has_cut_face(frame, block_mask, row_bg, &chosen, slope, partial) {
         return Ok(TargetSelection::Ambiguous);
     }
     // Detached left cast shadow of a bottle.
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
+    let width = bw as f64;
     if !selected.strict && bx >= 3 && by >= 3 {
         let x = bx + bw / 2;
         let above: [u8; 3] = pixel(x, by - 3);
@@ -2556,7 +3127,7 @@ fn find_target(
             })
             .min_by(|a, b| a.along.total_cmp(&b.along).then(b.strict.cmp(&a.strict)));
         if let Some(alt) = alt {
-            diag.top_face_model = alt.model;
+            diag.top_face_model = shape(alt);
             diag.shadow_stripped = alt.shadow_stripped;
             return Ok(TargetSelection::Found {
                 block: alt.block.clone(),
@@ -2565,16 +3136,273 @@ fn find_target(
         }
     }
 
-    // B1: Unlock narrow blocks (norm_bw >= center_dot_min_block_width) and full-width diamonds,
-    // and enforce explicit white-block denial before white-dot aiming.
+    // A wall can fit one apparent slope. If the mask lost the roof, trace
+    // both edges in the source pixels before accepting an unmarked face.
+    let apex = chosen.x.round() as usize;
+    let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
+    // The coordinates address pixel centers, half a pixel inside each bound.
+    let flank_y = chosen.top_y + (flank + 0.5) * slope;
+    let overhang = 0.5 * chosen.top_width - (flank + 0.5);
+    let top = &block_mask[by * frame.width..][..frame.width];
+    let missing_tip = top[apex] == 0;
+    let dx = (chosen.x - piece.x).abs();
+    let axis_y = piece.y - dx * slope;
+    // A short fit can also come from a curved rim. A flat panel spans
+    // its width on the first row, allowing the usual small mask gaps.
+    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+        && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
+    let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
+    let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
+    let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
+    let mut needs_marker = selected.degenerate
+        || ((flat_wall || one_sided) && misses_axis(&chosen))
+        // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
+        || (separate && (model == "ellipse" || centered_column)
+            && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
+        || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
+        // Recheck a one-edge extrapolation wider than the component if even
+        // the nearer flank projects the center below the jump axis.
+        || (model == "diamond" && chosen.top_width > width + gap as f64
+            && flank_y > axis_y + gap as f64)
+        || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
+    // The vertex fit measures rows. Compare the pawn edge in those same units
+    // before rounding a single row can change the apparent horizontal span.
+    let diamond = !needs_marker && model == "diamond";
+    let pawn_cut = diamond && dx < flank && chosen.y >= f64::from(piece.bbox[1])
+        && chosen.y + (gap as f64) < axis_y
+        && (dx - 0.5 * (chosen.top_width + f64::from(piece.bbox[2]))).abs() * slope <= gap as f64
+        && dx.hypot(axis_y - piece.y) < min_dist;
+    // On a joined face the near edge can pull the fit off the jump axis
+    // in either direction. Only use the original, unobstructed far flank.
+    let joined = diamond && dx > flank && !separate
+        && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
+    let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
+    let median = |x, y| median_pixel(frame, x, y);
+    let background = |p, y| matches_background(frame, row_bg, y, |bg| bg_dist(p, bg) <= 6);
+    // Stripping a shadow may also cut into a pale flank. Where the fitted
+    // edge span disagrees with the mask, prefer two visible edges to one.
+    if needs_marker || (selected.model == "single-edge" && separate
+        && (selected.shadow_stripped || missing_tip)
+        && (chosen.top_width - width).abs() * slope > gap as f64)
+    {
+        let start = by.saturating_sub((width * slope).ceil() as usize);
+        let tip = (start..=by).find_map(|y| {
+            let mut row = (bx..bx + bw).filter(|&x| visible(x, y));
+            let l = row.next()?;
+            Some((y, (l + row.next_back().unwrap_or(l)) as f64 * 0.5))
+        });
+        if let Some((top, cx)) = tip {
+            let follows_edge = |&x: &usize| {
+                let y = (top as f64 + (x as f64 - cx).abs() * slope).round() as usize;
+                // A disconnected rim above the projected edge cannot support the face below.
+                y > gap && y < frame.height.saturating_sub(gap)
+                    && (y.saturating_sub(gap + 2)..y - gap).any(|row| !visible(x, row))
+                    && (y..=y + gap).any(|row| visible(x, row))
+            };
+            let x = cx.round() as usize;
+            let left = (0..=x).rev().take_while(follows_edge).last().unwrap_or(x);
+            let right = (x..frame.width).take_while(follows_edge).last().unwrap_or(x);
+            let span = (right - left + 1) as f64;
+            let center = (left + right) as f64 * 0.5;
+            let y = top as f64 + 0.5 * span * slope;
+            let axis_y = piece.y - (center - piece.x).abs() * slope;
+            let (_, along, _) = axis_components(center - piece.x, y - piece.y, slope);
+            if span >= low_gate * width && (center - cx).abs() <= gap as f64
+                && (y - axis_y).abs() <= gap as f64 && y < max_y && (lower..=max_dist).contains(&along)
+            {
+                let l = left.min(bx);
+                let r = (right + 1).max(bx + bw);
+                chosen.bbox = [l as i32, top as i32, (r - l) as i32, (by + bh - top) as i32];
+                (chosen.x, chosen.y, chosen.top_y, chosen.top_width) = (center, y, top as f64, span);
+                diag.top_face_model = "diamond";
+                needs_marker = false;
+            }
+        }
+    }
+    // A fragmented mask can shorten or extend a flat face. On a complete
+    // diamond, both pairs of opposite slopes must meet at the same height.
+    if (needs_marker || (diamond && (chosen.y - flank_y).abs() > gap as f64))
+        && selected.model == "diamond" && !selected.degenerate
+        && bx > 0 && bx + bw < frame.width && flank > 6. * gap as f64
+    {
+        let row = flank_y.round() as usize;
+        let midpoint = || {
+            if !(by..by + bh).contains(&row) {
+                return None;
+            }
+            let mut total = 0;
+            let ink = median(apex + (flank / 3.).round() as usize, row);
+            for d in [flank / 3., 2. * flank / 3.] {
+                let delta = d.round() as usize;
+                let depth = ((flank - delta as f64) * slope).round() as usize;
+                for x in [apex - delta, apex + delta] {
+                    let on_face = |y| bg_dist(median(x, y), ink) <= 8;
+                    let top = (by..=row).rev().take_while(|&y| on_face(y)).last()?;
+                    let end = (row..by + bh).take_while(|&y| on_face(y)).last()?;
+                    if (row - top).abs_diff(depth) > gap || (end - row).abs_diff(depth) > gap
+                        || end + gap >= by + bh
+                        || background(median(x, end + gap), end + gap)
+                    {
+                        return None;
+                    }
+                    total += top + end;
+                }
+            }
+            Some(total as f64 / 8.)
+        };
+        if let Some(y) = midpoint().filter(|&y| {
+            let (_, along, _) = axis_components(chosen.x - piece.x, y - piece.y, slope);
+            y < max_y && (y - axis_y).abs() <= cfg.f("target_consistency_px")
+                && (lower..=max_dist).contains(&along)
+        }) {
+            chosen.y = y;
+            chosen.top_width = 2. * (y - chosen.top_y) / slope;
+            needs_marker = false;
+        }
+    }
+    // A detached cap can fit entirely above the labelled body and its shadow.
+    // Use the nearer flank to exclude the shadow, then require the same intact neck.
+    if chosen.top_y + chosen.top_width * slope < by as f64 {
+        let flank = (chosen.x - bx as f64).min((bx + bw - 1) as f64 - chosen.x);
+        let body = (2. * flank + 1., (by + bh - 1) as f64);
+        if flank > 0. && crate::special_blocks::bottle_lid_from_body(
+            frame, row_bg, &chosen, Some(body), slope,
+        ).is_some() {
+            return aim_bottle_cap(&chosen, chosen_strict);
+        }
+    }
+    let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
+    let width = bw as f64;
+
+    // A whole fitted row can project past both corners of a narrow diamond.
+    // Use its measured span for dots only if the row is centered and unbroken.
+    let limit = cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x;
+    let marker_row = chosen.y.round() as usize;
     let norm_bw = width / scale_x;
     let mut radius = cfg.f("center_dot_max_offset_px") * scale_x;
-    if radius > 0.0
-        && chosen.top_width <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
-        && norm_bw >= cfg.f("center_dot_min_block_width")
+    if radius > 0.0 && norm_bw >= cfg.f("center_dot_min_block_width")
+        && (chosen.top_width <= limit
+            || (diamond && centered_column && width <= limit
+                && (by..by + bh).contains(&marker_row)
+                && (bx..bx + bw).all(|x| visible(x, marker_row))
+                && landing_supported(frame, row_bg, &chosen, axis_y)))
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
+        let projected_only = pawn_cut && !wb.is_white_block;
+        // A break exposes the background, even when the fit itself is in the gap.
+        needs_marker |= projected_only
+            && (chosen.y.round() as usize..=(axis_y.round() as usize).min(by + bh - 1))
+                .any(|y| !visible(apex, y));
+        let lower = if projected_only { near_min } else { lower };
+        let reachable = |dx: f64, dy: f64| {
+            let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
+            dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
+        };
+        let roof_pixel = |x: usize, y| median(x.clamp(bx + 1, bx + bw - 2), y);
+        let on_roof = |x, y, ink, mixed| bg_dist(pixel(x, y), ink) <= 8
+            || (mixed && bg_dist(roof_pixel(x, y), ink) <= 8);
+        let roof_midpoint = |apex: usize, top: f64, bottom: usize, ink, mixed: bool| {
+            let mut end = bottom.saturating_sub(gap);
+            while end < bottom + gap && on_roof(apex, end + 1, ink, mixed) {
+                end += 1;
+            }
+            (top + end as f64) * 0.5
+        };
+        let mut roof_y = None;
+        let bottom = (2. * flank_y - chosen.top_y).round() as usize;
+        let at_border = bx == 0 || bx + bw == frame.width;
+        if wb.is_white_block || (at_border && separate && !needs_marker && selected.model == "diamond") {
+            // Follow the top surface itself. Clipping can shorten its fitted
+            // width, while protruding sides can extend it beyond both corners.
+            let dx = piece.x - chosen.x;
+            let clipped = at_border && (!wb.is_white_block
+                || chosen.x.min(w - 1. - chosen.x) <= 0.5 * chosen.top_width + gap as f64);
+            let left = if clipped { chosen.x > w * 0.5 } else { dx > 0. };
+            if chosen.top_width <= limit && model == "diamond" && bw > gap && bh > gap {
+                let apex = chosen.x.round() as usize;
+                let ink = roof_pixel(apex, by + gap);
+                let colored = !wb.is_white_block && f64::from(hsv_sat_255(ink)) >= cfg.f("block_hue_sat_min");
+                let sample = |x, y| if colored { roof_pixel(x, y) } else { pixel(x, y) };
+                let on_face = |x, y| bg_dist(sample(x, y), ink) <= 8;
+                let off_face = |&x: &usize| {
+                    let y = (chosen.top_y + (x as f64 - chosen.x).abs() * slope).round() as usize;
+                    // Cross a short, brighter reflection only if the face resumes
+                    // underneath it. A background gap or a darker side ends the scan.
+                    for row in y..(y + 2 * gap + 1).min(by + bh) {
+                        if on_face(x, row) {
+                            return false;
+                        }
+                        if row >= y + gap {
+                            let p = sample(x, row);
+                            if p.iter().min() <= ink.iter().max()
+                                || bg_dist(p, row_bg_bgr_at(frame, row_bg, row)) <= 8
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    true
+                };
+                let corner = |left: bool| if left {
+                    (bx..=apex).rev().find(off_face)
+                } else {
+                    (apex..bx + bw).find(off_face)
+                };
+                let bound = if left { bx } else { bx + bw - 1 };
+                let edge = corner(left);
+                let far = edge.unwrap_or(bound);
+                let reach = (chosen.x - far as f64).abs();
+                let mid = chosen.top_y + reach * slope;
+                let bottom = (mid + reach * slope).round() as usize;
+                let shortened = chosen.y < mid
+                    && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
+                // A side wall can reach the frame while both top corners remain visible.
+                let near = corner(!left);
+                let paired = edge.is_some() && near.is_some_and(|near| {
+                    (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
+                });
+                let extended = chosen.y > mid && chosen.top_width > 2. * reach + gap as f64;
+                let row = mid.round() as usize;
+                let lower_edge = |x, y: usize| y + gap < by + bh
+                    && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                // Require the colored surface itself to reach the screen edge.
+                // A bounding box touching it may include a shadow or a sign.
+                let cropped = colored && near.is_none();
+                if cropped || (wb.is_white_block && far.abs_diff(apex) > gap && row < by + bh
+                    && (shortened || (paired && (extended || !visible(apex, row)))))
+                {
+                    // The visible flank must extend at least as far as the cropped
+                    // one, and its projected front must meet a solid side wall.
+                    let closed = lower_edge(apex, bottom);
+                    if cropped && (reach < flank || !closed
+                        || bg_dist(roof_pixel(apex, bottom + gap), row_bg_bgr_at(frame, row_bg, bottom + gap)) <= 6)
+                    {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                    roof_y = Some(if closed {
+                        roof_midpoint(apex, chosen.top_y, bottom, ink, cropped)
+                    } else {
+                        // A curved front can hide the tip. Off axis, require both corners,
+                        // a continuous lower slope and solid pixels down the center.
+                        let inward = |d| if left { far + d } else { far - d };
+                        let half = far.abs_diff(apex) / 2;
+                        let supported = (mid - (piece.y - dx.abs() * slope)).abs() <= gap as f64
+                            || (paired && half > gap && bottom < by + bh
+                                && (row..=bottom).all(|y| visible(apex, y))
+                                && (gap..=half).all(|d| {
+                                    let y = (mid + d as f64 * slope).round() as usize;
+                                    let x = inward(d);
+                                    lower_edge(x, y) && visible(x, y + gap)
+                                }));
+                        if !supported || !on_face(inward(gap), row) {
+                            return Ok(TargetSelection::Ambiguous);
+                        }
+                        mid
+                    });
+                }
+            }
+        }
         if !wb.is_white_block {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
@@ -2601,15 +3429,11 @@ fn find_target(
                 let axis_y = piece.y - (chosen.x - piece.x).abs() * slope;
                 let probe = Block { top_width: span, ..chosen.clone() };
                 (span > chosen.top_width
-                    && span <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
+                    && span <= limit
                     && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&axis_y)
                     && !classify_white_block(frame, &probe, row_bg, cfg).is_white_block)
                     .then_some((l, r, span, axis_y))
             });
-            let reachable = |dx: f64, dy: f64| {
-                let (_, along, cross) = axis_components(dx - piece.x, dy - piece.y, slope);
-                dy < max_y && (lower..=max_dist).contains(&along) && cross / along.abs().max(1.0) <= ratio
-            };
             let valid = |dx: f64, dy: f64, at_axis: bool| {
                 let span = if at_axis {
                     let Some((l, r, span, _)) = observed else { return false };
@@ -2637,22 +3461,47 @@ fn find_target(
             };
             // The rendered landing disc is 18 px wide at reference scale. The jump
             // diagonal must cross that disc on the upper face of the selected block.
-            let projected_marker = |x: f64, y: f64, bw: i32, bh: i32| {
-                let rx = 0.5 * f64::from(bw);
-                let ry = 0.5 * f64::from(bh);
+            let projected_marker = |x: f64, y: f64, dot_w: i32, dot_h: i32| {
+                let rx = 0.5 * f64::from(dot_w);
+                let ry = 0.5 * f64::from(dot_h);
                 let axis_y = piece.y - (x - piece.x).abs() * slope;
-                (rx - 9.0 * scale_x).abs() <= 1.0
-                    && (ry - rx * slope).abs() <= 1.0
-                    && (y - axis_y).abs() <= ry.hypot(rx * slope)
+                let projected_radius = ry.hypot(rx * slope);
+                // Only a clipped face can use its opposite edge to recover the missing half.
+                let edge_depth = match (bx == 0, bx + bw == frame.width) {
+                    (true, false) => (width - 1.0 - chosen.x) * slope + projected_radius,
+                    (false, true) => (chosen.x - bx as f64) * slope + projected_radius,
+                    _ => 0.0,
+                };
+                let face_depth = (0.5 * width * slope).max(edge_depth);
+                marker_size(rx, ry, scale_x, slope)
+                    && (y - axis_y).abs() <= projected_radius
                     && (x - chosen.x).abs() <= horiz_lim.min(2.0 * rx)
-                    && (chosen.top_y..=chosen.top_y + 0.5 * width * slope).contains(&y)
+                    && (chosen.top_y..=chosen.top_y + face_depth).contains(&y)
                     && reachable(x, y)
             };
 
+            // For bright ink compare against both visible ends of the face.
+            // The first mask row can sit on either side of a resampled tip.
+            let mut marker_y = None;
+            if by + 2 * gap <= bottom && bottom + gap < by + bh {
+                let ink = roof_pixel(apex, by + gap);
+                if bg_dist(roof_pixel(apex, bottom - gap), ink) <= 8
+                    && bg_dist(roof_pixel(apex, bottom + gap), ink) > 8
+                {
+                    let mut first = by + gap;
+                    let center = chosen.x.floor() as usize..=chosen.x.ceil() as usize;
+                    while first > by.saturating_sub(gap)
+                        && center.clone().any(|x| on_roof(x, first - 1, ink, true))
+                    {
+                        first -= 1;
+                    }
+                    marker_y = Some(roof_midpoint(apex, first as f64, bottom, ink, true));
+                }
+            }
             if let Some(dot) = find_target_dot(
                 frame,
                 &chosen,
-                piece,
+                Aim { piece: (piece.x, piece.y), target: (chosen.x, marker_y.unwrap_or(flank_y)) },
                 radius,
                 min_dot_area,
                 max_dot_area,
@@ -2661,13 +3510,137 @@ fn find_target(
                 scratch.region,
                 scratch.dot_mask,
                 observed.map(|(_, _, _, y)| (chosen.x.round() as i32, y.round() as i32)),
-                &valid,
+                if projected_only { None } else { Some(&valid) },
                 &projected_marker,
                 &mut diag.dot_candidates,
             ) {
-                chosen.x = dot.0;
                 chosen.y = dot.1;
+                if selected.halo_stripped {
+                    // A residual arc can pull the centroid away from a gap.
+                    // Check the strip between the face midpoint and the mark.
+                    let mid = marker_y.unwrap_or(dot.1);
+                    let mut core = mid.min(dot.1).round() as usize..=mid.max(dot.1).round() as usize;
+                    let min_value = cfg.f("center_dot_val_min");
+                    if core.any(|y| roof_pixel(apex, y).iter().any(|&v| f64::from(v) < min_value))
+                        || !landing_supported(frame, row_bg, &chosen, axis_y)
+                    {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                }
+                chosen.x = dot.0;
                 chosen.dot = Some(dot);
+            }
+        }
+
+        if joined && roof_y.is_none() && chosen.dot.is_none()
+            && by + 2 * gap <= bottom && bottom + gap < frame.height
+        {
+            // A printed stripe changes color. Only a break exposes the background.
+            // Check before refitting so a blended rim cannot restore the old aim.
+            if (by + gap..=bottom - gap).any(|y| background(roof_pixel(apex, y), y)) {
+                return Ok(TargetSelection::Ambiguous);
+            }
+            let far = if piece.x < chosen.x { bx + bw - 1 - gap } else { bx + gap };
+            let ink = roof_pixel(apex, bottom - gap);
+            let front = roof_pixel(apex, bottom + gap);
+            if bg_dist(roof_pixel(far, flank_y.round() as usize), ink) <= 8
+                && !background(front, bottom + gap) && (0..3).all(|c| front[c] < ink[c])
+            {
+                roof_y = Some(roof_midpoint(apex, chosen.top_y, bottom, ink, false));
+            }
+        }
+        if let Some(y) = roof_y.filter(|_| chosen.dot.is_none()) {
+            if !reachable(chosen.x, y) {
+                return Ok(TargetSelection::Ambiguous);
+            }
+            chosen.y = y;
+            chosen.top_width = 2. * (y - chosen.top_y) / slope;
+        }
+        // A neutral disc on a pale top can be darker than the surface.
+        // On a saturated one the brightest channel may not change at all.
+        let x = chosen.x.round() as usize;
+        let y = chosen.y.round() as usize;
+        let pad = 2 * gap;
+        if !needs_marker && chosen.dot.is_none() && x > pad && x + pad + 1 < frame.width
+            && y >= pad + gap && y + pad + gap < frame.height
+        {
+            let face = median(x - pad, y - gap);
+            let uniform = [x - pad, x + pad].into_iter().all(|u| {
+                [y - gap, y + gap].into_iter().all(|v| {
+                    let sample = median(u, v);
+                    bg_dist(sample, face) <= 8 && sample != [245; 3]
+                })
+            });
+            let saturated = face.iter().any(|&p| p >= 245)
+                && f64::from(hsv_sat_255(face)) >= cfg.f("block_hue_sat_min");
+            if uniform && (wb.is_white_block || saturated) {
+                let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
+                let ink = DotInk::OnFace { blend_floor };
+                let query = DotQuery { cx: chosen.x, cy: chosen.y, radius: radius.min(18. * scale_x), ink };
+                let accept = |u: f64, v: f64| {
+                    let (col, row) = (u.round() as usize, v.round() as usize);
+                    // On pale faces a printed band can border a grey ellipse.
+                    // The plain surface must continue past both ends of the disc.
+                    (u - chosen.x).hypot(v - chosen.y) <= gap as f64 && reachable(u, v)
+                        && bg_dist(pixel(col, row), [245; 3]) <= 8
+                        && (!wb.is_white_block || (gap + 1..=pad).all(|d| {
+                            [row - d, row + d].into_iter().all(|v| bg_dist(median(col, v), face) <= 8)
+                        }))
+                };
+                if let Some(dot) = find_dot_if(frame, query, cfg, scratch.region, scratch.dot_mask, accept)?
+                    .filter(|_| landing_supported(frame, row_bg, &chosen, axis_y))
+                {
+                    (chosen.x, chosen.y, chosen.dot) = (dot.0, dot.1, Some(dot));
+                }
+            }
+        }
+    }
+    if needs_marker && chosen.dot.is_none() {
+        // A clipped rim can leave a tip too narrow to overhang the near flank.
+        // Only test the rings if that flank falls short of the projected center.
+        let clipped_rim = selected.degenerate && !selected.halo_stripped
+            && flank_y + (gap as f64) < axis_y;
+        if (one_sided || clipped_rim) && bh > bw && !missing_tip {
+            let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
+            if let Some(ring) = crate::special_blocks::refine_silver_pillar(frame, row_bg, piece, &chosen, roi, cfg)
+                .filter(|r| !r.obscured && points_close((r.x, r.y), (chosen.x, axis_y), gap as f64)
+                    && (r.top_y - chosen.top_y).abs() <= gap as f64)
+            {
+                diag.special_kind = Some(ring.kind);
+                diag.top_face_model = "special";
+                diag.contour_pts = ring.contour;
+                return Ok(TargetSelection::SilverPillar(Block {
+                    x: ring.x, y: ring.y, top_y: ring.top_y, top_width: ring.top_width, ..chosen
+                }));
+            }
+        }
+        return Ok(TargetSelection::Ambiguous);
+    }
+    // A raised narrow platform exposes its cast shadow under both bottom
+    // edges. Wait for contact instead of aiming at the transient position.
+    let center = chosen.x.round() as usize;
+    if diamond && chosen.dot.is_none() && bh > bw && center >= bx + gap && center + gap < bx + bw
+        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
+    {
+        let edge = |x| {
+            let bg = |y| row_bg_bgr_at(frame, row_bg, y);
+            let base = (chosen.y.round() as usize..by + bh)
+                .rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?;
+            // Leave one blended row at the lower edge.
+            if base + 1 + gap >= by + bh {
+                return None;
+            }
+            let shade = (base + 2..=base + 1 + gap).filter(|&y| {
+                let (alpha, orth) = shadow_mix(pixel(x, y), bg(y));
+                (0.62..=0.78).contains(&alpha) && orth <= 9.
+            }).count();
+            Some((base, shade))
+        };
+        let samples = [center - gap, center, center + gap].map(edge);
+        if let [Some((l, left)), Some((c, middle)), Some((r, right))] = samples {
+            // Permit one mixed pixel over the three strips together.
+            if l.max(r) < c && c - l.min(r) <= gap && left + middle + right + 1 >= 3 * gap {
+                return Ok(TargetSelection::Ambiguous);
             }
         }
     }
@@ -2705,20 +3678,9 @@ pub(crate) fn ripple_ring_score(
     let p_x1 = (px0 + pw + 2) as f64;
     let p_y1 = (py0 + ph + 2) as f64;
 
-    let is_bright_neutral = |p: [u8; 3], y: usize| -> bool {
-        let v = p[0].max(p[1]).max(p[2]);
-        let mn = p[0].min(p[1]).min(p[2]);
-        let s = if v == 0 {
-            0
-        } else {
-            (255 * i32::from(v - mn)) / i32::from(v)
-        };
-        let bg = row_bg_bgr_at(curr_frame, row_bg, y);
-        let dist = p[0]
-            .abs_diff(bg[0])
-            .max(p[1].abs_diff(bg[1]))
-            .max(p[2].abs_diff(bg[2]));
-        v >= 232 && s <= 22 && dist >= 12
+    let value = |p: [u8; 3]| p[0].max(p[1]).max(p[2]);
+    let is_bright_neutral = |p, bg| {
+        value(p) >= 232 && hsv_sat_255(p) <= 22 && bg_dist(p, bg) >= 12
     };
 
     let tgt_dir = target.map(|t| {
@@ -2730,6 +3692,10 @@ pub(crate) fn ripple_ring_score(
 
     let mut max_score = 0.0f64;
     const N_ANG: usize = 36;
+    let directions: [_; N_ANG] = std::array::from_fn(|k| {
+        let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
+        (theta.cos(), theta.sin())
+    });
     for r_base in (24..=128).step_by(4) {
         let rx = r_base as f64 * scale_x;
         let ry = rx * slope;
@@ -2738,11 +3704,9 @@ pub(crate) fn ripple_ring_score(
         let mut temporal_hits = 0usize;
         let mut sector_valid = 0usize;
         let mut sector_hits = 0usize;
+        let mut facing_hit = false;
 
-        for k in 0..N_ANG {
-            let theta = std::f64::consts::TAU * (k as f64) / (N_ANG as f64);
-            let ca = theta.cos();
-            let sa = theta.sin();
+        for &(ca, sa) in &directions {
             let fx = piece.x + rx * ca;
             let fy = piece.y + ry * sa;
             if fx < 1.0 || fy < 1.0 || fx >= (w - 1) as f64 || fy >= (h - 1) as f64 {
@@ -2759,41 +3723,38 @@ pub(crate) fn ripple_ring_score(
             valid_samples += 1;
 
             let p = curr_px[yi * w + xi];
-            let mut is_arc = false;
-            if is_bright_neutral(p, yi) {
-                // Verify radial thinness (<= 5 px): at least one of inner/outer +/- 6 px is non-bright.
-                let mut non_bright_nbr = false;
-                for dr in [-6.0, 6.0] {
-                    let nx = (piece.x + (rx + dr * scale_x) * ca).round() as isize;
-                    let ny = (piece.y + ((rx + dr * scale_x) * slope) * sa).round() as isize;
-                    if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
-                        non_bright_nbr = true;
-                        break;
-                    }
-                    let np = curr_px[ny as usize * w + nx as usize];
-                    if !is_bright_neutral(np, ny as usize) {
-                        non_bright_nbr = true;
-                        break;
-                    }
+            let bg = row_bg_bgr_at(curr_frame, row_bg, yi);
+            let radial = |r: f64| {
+                let x = (piece.x + r * ca).round() as isize;
+                let y = (piece.y + r * slope * sa).round() as isize;
+                if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+                    return None;
                 }
-                if non_bright_nbr {
-                    is_arc = true;
-                    static_hits += 1;
-                }
-            }
+                Some((curr_px[y as usize * w + x as usize], row_bg_bgr_at(curr_frame, row_bg, y as usize)))
+            };
+            let bright = is_bright_neutral(p, bg);
+            let is_arc = bright && [-6., 6.].into_iter().any(|dr| {
+                radial(rx + dr * scale_x).is_none_or(|(q, sky)| !is_bright_neutral(q, sky))
+            });
+            // A wide, translucent ring mixes the local sky with white. Check
+            // the same opacity in all channels and a return to sky on this ray.
+            let span = bg_dist(bg, [255; 3]);
+            let lift = bg_dist(p, bg);
+            let glow = !bright && lift > 2 && lift < span && 8 * lift >= span
+                && p.into_iter().zip(bg).all(|(v, b)| {
+                    v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
+                })
+                && [rx - rx / 3., rx + rx / 3.].into_iter().any(|r| {
+                    radial(r).is_some_and(|(q, sky)| bg_dist(q, sky) <= 2)
+                });
+            // A broad tint needs support around the ellipse, not just in one sector.
+            static_hits += usize::from(is_arc || glow);
 
-            let mut is_temporal = false;
-            if let Some(prev) = prev_px {
-                let pp = prev[yi * w + xi];
-                let vc = i32::from(p[0].max(p[1]).max(p[2]));
-                let vp = i32::from(pp[0].max(pp[1]).max(pp[2]));
-                let mn_c = i32::from(p[0].min(p[1]).min(p[2]));
-                let sc = if vc == 0 { 0 } else { (255 * (vc - mn_c)) / vc };
-                if (vc - vp).abs() >= 22 && vc >= 220 && sc <= 25 {
-                    is_temporal = true;
-                    temporal_hits += 1;
-                }
-            }
+            let is_temporal = prev_px.is_some_and(|prev| {
+                value(p) >= 220 && hsv_sat_255(p) <= 25
+                    && value(p).abs_diff(value(prev[yi * w + xi])) >= 22
+            });
+            temporal_hits += usize::from(is_temporal);
 
             if let Some((tx_u, ty_u)) = tgt_dir {
                 let dot = ca * tx_u + (sa * slope) * ty_u;
@@ -2801,6 +3762,8 @@ pub(crate) fn ripple_ring_score(
                     sector_valid += 1;
                     if is_arc || is_temporal {
                         sector_hits += 1;
+                        // A fixed highlight below the pawn can lie inside the sector.
+                        facing_hit |= is_temporal || (yi as f64 - piece.y.round()) * ty_u >= 0.;
                     }
                 }
             }
@@ -2809,16 +3772,18 @@ pub(crate) fn ripple_ring_score(
         if valid_samples >= 8 {
             let static_ratio = static_hits as f64 / valid_samples as f64;
             let temporal_ratio = temporal_hits as f64 / valid_samples as f64;
-            let sector_ratio = if sector_valid >= 4 {
+            let sector_ratio = if sector_valid >= 4 && facing_hit {
                 sector_hits as f64 / sector_valid as f64
             } else {
                 0.0
             };
             max_score = max_score.max(static_ratio).max(temporal_ratio).max(sector_ratio);
+            if max_score == 1.0 {
+                return max_score;
+            }
         }
     }
-
-    max_score.clamp(0.0, 1.0)
+    max_score
 }
 
 fn piece_templates() -> Result<Vec<crate::template::PieceTemplate>, String> {
@@ -2926,12 +3891,87 @@ fn accept_skin(
     }
 }
 
+// Keep the two edges separate. A change along just one side of a stationary
+// object can shift every row midpoint without any camera motion.
+const BOTTLE_ROWS: usize = 11;
+
+#[derive(Clone, Copy)]
+struct BottleView {
+    aim: Aim,
+    edges: Option<[[f64; BOTTLE_ROWS * 2]; 2]>,
+}
+
+impl BottleView {
+    fn new(frame: &Frame, bg: &[u8], p: &Piece, b: &Block) -> Self {
+        let profile = |x: f64, y: f64, width: f64| {
+            let (cx, cy) = (x.round() as usize, y.round() as usize);
+            let radius = (width / 2.).ceil() as usize + 3;
+            let pixels = frame.bgr.as_chunks::<3>().0;
+            let mut edges = [0.; BOTTLE_ROWS * 2];
+            for (i, pair) in edges.chunks_exact_mut(2).enumerate() {
+                let y = cy.checked_sub(BOTTLE_ROWS / 2)? + i;
+                let start = y * frame.width;
+                let row = pixels.get(start..start + frame.width)?;
+                let band = row.get(cx.checked_sub(radius)?..=cx + radius)?;
+                let sky = row_bg_bgr_at(frame, bg, y);
+                let contrast = |&pixel: &[u8; 3]| f64::from(bg_dist(pixel, sky));
+                // Interpolate each edge at half contrast. Background noise outside
+                // the edges must not shift the center of a stationary object.
+                let half = band.iter().map(contrast).fold(0., f64::max) * 0.5;
+                let inside = |pixel: &[u8; 3]| contrast(pixel) >= half;
+                let left = band.iter().position(inside)?;
+                let right = band.iter().rposition(inside)?;
+                let edge = |inner: usize, outer: usize| {
+                    let a = contrast(&band[inner]);
+                    let t = (a - half) / (a - contrast(band.get(outer)?));
+                    Some((cx - radius + inner) as f64 + t * (outer as f64 - inner as f64))
+                };
+                pair[0] = edge(left, left.checked_sub(1)?)?;
+                pair[1] = edge(right, right + 1)?;
+            }
+            Some(edges)
+        };
+        let head = profile(p.x, f64::from(p.bbox[1] + p.bbox[3] / 7), f64::from(p.bbox[2]));
+        let lid = profile(b.x, b.y, b.top_width);
+        Self {
+            aim: Aim { piece: (p.x, p.y), target: (b.x, b.y) },
+            edges: head.zip(lid).map(|(h, l)| [h, l]),
+        }
+    }
+
+    fn moved_with(&self, old: Self, cfg: &Config) -> bool {
+        let aim = self.aim;
+        if !aim.confirmed(Some(old.aim), cfg) || !aim.vector_stable(old.aim, 1.) {
+            return false;
+        }
+        let pawn_still = points_close(aim.piece, old.aim.piece, 0.5);
+        let lid_still = points_close(aim.target, old.aim.target, 0.5);
+        if pawn_still && lid_still {
+            let Some((edges, prior)) = self.edges.zip(old.edges) else { return false };
+            let [head, lid] = [0, 1].map(|i| {
+                let mut dx: [f64; BOTTLE_ROWS * 2] = std::array::from_fn(|j| edges[i][j] - prior[i][j]);
+                let shift = median_f64(&mut dx).unwrap();
+                // An even split between moving and stationary edges is insufficient.
+                if dx.iter().filter(|&&d| d * shift > 0.).count() > BOTTLE_ROWS { shift } else { 0. }
+            });
+            let smaller = head.abs().min(lid.abs());
+            return smaller >= 1. / 32.
+                && head.abs().max(lid.abs()) <= 0.5
+                && (head - lid).abs() <= smaller;
+        }
+        let old = old.aim;
+        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
+        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
+        !pawn_still && !lid_still && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
+    }
+}
+
 pub struct Vision {
     cfg: Config,
     pub masks: crate::masks::Masks,
     templates: Vec<crate::template::PieceTemplate>,
     prior: Option<Piece>,
-    unmarked_bottle: Option<Aim>,
+    unmarked_bottle: Option<BottleView>,
     streak: i32,
     last_target_diag: Option<TargetDiagnostics>,
     region_scratch: RegionScratch,
@@ -3158,7 +4198,7 @@ impl Vision {
             ];
             match selection {
                 _ if prior_lid.is_some_and(|old| {
-                    let same_board = points_close(old.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
+                    let same_board = points_close(old.aim.piece, (p.x, p.y), self.cfg.f("settle_anchor_tol_px"));
                     let lid = match &selection {
                         TargetSelection::UnmarkedBottle(block) => Some(block),
                         TargetSelection::Found { block, .. }
@@ -3166,7 +4206,7 @@ impl Vision {
                         _ => None,
                     };
                     same_board && !lid.is_some_and(|b| {
-                        points_close(old.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
+                        points_close(old.aim.target, (b.x, b.y), self.cfg.f("target_consistency_px"))
                     })
                 }) => {
                     // On the same board another object cannot replace the obscured cap.
@@ -3175,19 +4215,10 @@ impl Vision {
                     d.target = None;
                 }
                 TargetSelection::UnmarkedBottle(block) => {
-                    let aim = Aim { piece: (p.x, p.y), target: (block.x, block.y) };
                     // A single erased marker can be pixel-identical to an unmarked lid.
-                    // Require the pawn and intact bottle to move together between captures.
-                    let corroborated = prior_lid.is_some_and(|old| {
-                        let pawn = (aim.piece.0 - old.piece.0, aim.piece.1 - old.piece.1);
-                        let lid = (aim.target.0 - old.target.0, aim.target.1 - old.target.1);
-                        aim.confirmed(Some(old), &self.cfg)
-                            && aim.vector_stable(old, 1.)
-                            && pawn.0 * lid.0 + pawn.1 * lid.1 > 0.5
-                            && !points_close(aim.piece, old.piece, 0.5)
-                            && !points_close(aim.target, old.target, 0.5)
-                    });
-                    self.unmarked_bottle = if corroborated { prior_lid } else { Some(aim) };
+                    let view = BottleView::new(frame, row_bg, p, &block);
+                    let corroborated = prior_lid.is_some_and(|old| view.moved_with(old, &self.cfg));
+                    self.unmarked_bottle = if corroborated { prior_lid } else { Some(view) };
                     d.ambiguous_target = !corroborated;
                     d.target = corroborated.then_some(block);
                     if corroborated {
@@ -3195,6 +4226,7 @@ impl Vision {
                         diag.top_face_model = "ellipse";
                     }
                 }
+                TargetSelection::SilverPillar(block) => d.target = Some(block),
                 TargetSelection::Ambiguous => {
                     d.ambiguous_target = true;
                     d.target = None;
@@ -3247,26 +4279,39 @@ impl Vision {
                         ) {
                             let [cx, cy, cw, ch] = chosen.bbox;
                             let [sx, sy, sw, sh] = spec.block.bbox;
-                            let overlaps = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
-                            if overlaps {
+                            recovered = cx < sx + sw && cx + cw > sx && cy < sy + sh && cy + ch > sy;
+                            d.ambiguous_target = recovered && spec.obscured;
+                            if recovered && !spec.obscured {
                                 diag.special_kind = spec.kind;
                                 diag.top_face_model = if spec.kind.is_some() { "special" } else { "center-dot" };
                                 diag.contour_pts = spec.contour;
                                 chosen = spec.block;
-                                recovered = true;
                             }
                         }
                     }
                     if !recovered {
-                        if let Some(refined) = crate::special_blocks::refine_and_classify_target(
+                        if let Some(roof) = crate::special_blocks::detect_wechat_pay(frame, p, &chosen, &self.cfg) {
+                            match roof {
+                                PaymentRoof::Confirmed(x, y) => {
+                                    diag.special_kind = Some(crate::special_blocks::SpecialKind::WeChatPay);
+                                    if chosen.dot.is_none() {
+                                        (chosen.x, chosen.y) = (x, y);
+                                        diag.top_face_model = "special";
+                                    }
+                                }
+                                PaymentRoof::Ordinary(y) => chosen.y = y,
+                                PaymentRoof::Obscured => d.ambiguous_target = true,
+                            }
+                        } else if let Some(refined) = crate::special_blocks::refine_and_classify_target(
                             frame,
                             row_bg,
                             p,
                             &chosen,
                             &self.cfg,
                         ) {
-                            diag.special_kind = Some(refined.kind);
-                            if chosen.dot.is_none()
+                            d.ambiguous_target = refined.obscured;
+                            diag.special_kind = (!refined.obscured).then_some(refined.kind);
+                            if !refined.obscured && chosen.dot.is_none()
                                 && (refined.kind != crate::special_blocks::SpecialKind::MedicineBottle
                                     || chosen.top_width
                                         < self.cfg.f("low_ratio_gate") * (chosen.bbox[2] as f64))
@@ -3279,14 +4324,33 @@ impl Vision {
                                 chosen.top_y = refined.top_y;
                                 chosen.top_width = refined.top_width;
                                 diag.top_face_model = "special";
+                                if refined.kind == crate::special_blocks::SpecialKind::VinylRecord {
+                                    align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                                }
                                 if !refined.contour.is_empty() {
                                     diag.contour_pts = refined.contour;
                                 }
                             }
+                        } else if let Some(face) = inset_disc(frame, p, &chosen, &self.cfg)
+                            .filter(|face| face.y < f64::from(max_y))
+                        {
+                            chosen = face;
+                            align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                            diag.top_face_model = "ellipse";
                         }
                     }
-                    d.target = Some(chosen);
+                    d.target = (!d.ambiguous_target).then_some(chosen);
                 }
+            }
+            // Contours fill holes and refinement can move the aim. Check the
+            // raw surface around the final point, including marked and bonus tiles.
+            if d.target.as_ref().is_some_and(|b| {
+                let axis_y = p.y - (b.x - p.x).abs() * self.cfg.f("axis_slope");
+                !landing_supported(frame, row_bg, b, axis_y)
+            }) {
+                d.target = None;
+                d.ambiguous_target = true;
+                diag.special_kind = None;
             }
             self.last_target_diag = Some(diag);
         }
@@ -3614,7 +4678,7 @@ mod tests {
                     cx,
                     cy,
                     radius: 17.,
-                    painted: true,
+                    ink: DotInk::Neutral,
                 },
                 &cfg,
                 &mut RegionScratch::default(),
@@ -3818,6 +4882,43 @@ mod tests {
         }
         vision.reset_prior();
         assert!(vision.detect(&settled).unwrap().target.is_none());
+
+        // Shift by 1/8 pixel. The lid alone cannot establish camera motion.
+        let mut shifted = settled.clone();
+        for row in shifted.bgr.chunks_exact_mut(settled.width * 3) {
+            for x in (3..row.len()).rev() {
+                row[x] = ((7 * u16::from(row[x]) + u16::from(row[x - 3]) + 4) / 8) as u8;
+            }
+        }
+        let mut lid_only = settled.clone();
+        for y in 470..600 {
+            let band = (y * settled.width + 60) * 3..(y * settled.width + 200) * 3;
+            lid_only.bgr[band.clone()].copy_from_slice(&shifted.bgr[band]);
+        }
+        assert!(vision.detect(&lid_only).unwrap().target.is_none());
+        vision.reset_prior();
+        assert!(vision.detect(&settled).unwrap().target.is_none());
+        let lid = vision.detect(&shifted).unwrap().target.unwrap();
+        assert!(lid.dot.is_none() && (lid.x - 154.76).hypot(lid.y - 490.43) < 1.);
+    }
+
+    #[test]
+    fn a_blended_lid_row_needs_ink_inside_and_white_outside() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/bottle-shadow/holdout.png");
+        let mut frame = Frame::read(&path).unwrap();
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        let dot = vision.detect(&frame).unwrap().target.unwrap().dot.unwrap();
+        // The fixture's vertical transition is 255, 253, 249 from outside in.
+        for (outer, edge, inner, intact) in [(255, 252, 249, true), (252, 252, 249, false),
+                                             (255, 252, 255, false), (255, 220, 249, false)] {
+            for (row, value) in (498..).zip([outer, edge, inner]) {
+                frame.bgr.as_chunks_mut::<3>().0[row * frame.width + 388] = [value; 3];
+            }
+            vision.reset_prior();
+            let target = vision.detect(&frame).unwrap().target;
+            assert_eq!(target.map(|t| t.dot), intact.then_some(Some(dot)));
+        }
     }
 
     #[test]
@@ -4064,6 +5165,33 @@ mod tests {
         assert!(diag.white_block.is_some_and(|wb| wb.is_white_block));
         assert!((target.x - 360.0).abs() <= 2.0 && (target.y - 520.0).abs() <= 2.5);
 
+        // An intact perimeter must not hide a missing landing surface.
+        for rx in [18.0, 2.5] {
+            let mut covered = frame.clone();
+            draw_dot_ellipse(&mut covered, 360.0, 520.0, rx, 13.0, [180, 190, 200]);
+            let hidden = vision.detect(&covered).unwrap();
+            assert!(hidden.piece.is_some() && hidden.target.is_none());
+            assert_eq!(vision.last_target_bonus_points(), None);
+            let restored = vision.detect(&frame).unwrap().target.unwrap();
+            assert_eq!((restored.x, restored.y), (target.x, target.y));
+        }
+
+        // Both vertical tips remain visible when one lateral corner is off screen.
+        for (cx, pawn, glint_x) in [(68., 392, 148.), (484., 160, 404.)] {
+            let mut edge = make_synthetic_frame(w, h, [180, 190, 200]);
+            draw_pawn_for_test(&mut edge, pawn, 672);
+            draw_diamond_for_test(&mut edge, cx, 470., 104., slope, [248; 3], [210; 3]);
+            let t = vision.detect(&edge).unwrap().target.unwrap();
+            assert!((t.x - cx).hypot(t.y - 470.) <= 2. && t.dot.is_none());
+            draw_dot_ellipse(&mut edge, cx, 470., 2.5, 13., [180, 190, 200]);
+            assert!(vision.detect(&edge).unwrap().target.is_none());
+
+            draw_diamond_for_test(&mut edge, cx, 470., 104., slope, [246; 3], [210; 3]);
+            draw_dot_ellipse(&mut edge, glint_x, 459., 2., 3., [255; 3]);
+            let lit = vision.detect(&edge).unwrap().target.unwrap();
+            assert_eq!((lit.x, lit.y, lit.dot), (t.x, t.y, t.dot));
+        }
+
         // 2. Pale-cream background ([242, 244, 246]) with [248; 3] top (white_dist = 6 < 12):
         //    must NOT falsely classify as white block (median_bg_dist < 12).
         let row_bg = [242u8, 244, 246].repeat(h);
@@ -4224,6 +5352,19 @@ mod tests {
             [90, 110, 180],
             [65, 80, 140],
         );
+        // A sticker can match either the bright mask or the exact marker ink.
+        for shade in [240, 245] {
+            let mut sticker = f_small.clone();
+            for row in sticker.bgr.chunks_exact_mut(sticker.width * 3).skip(517).take(7) {
+                row[355 * 3..365 * 3].fill(shade);
+            }
+            assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
+            vision.reset_prior();
+            let corner = (517 * sticker.width + 355) * 3;
+            sticker.bgr[corner..corner + 3].copy_from_slice(&f_small.bgr[corner..corner + 3]);
+            assert!(vision.detect(&sticker).unwrap().target.unwrap().dot.is_none());
+            vision.reset_prior();
+        }
         draw_dot_ellipse(&mut f_small, 361.5, 521.0, 7.0, 4.0, [243, 243, 243]);
         let d_small = vision.detect(&f_small).unwrap();
         let t_small = d_small.target.unwrap();
@@ -4713,6 +5854,111 @@ mod tests {
         assert!(detect(&mut vision, &capture).target.is_none());
         draw_dot_ellipse(&mut capture, 295.0, 383.0, 6.0, 3.5, [245; 3]);
         assert!(detect(&mut vision, &capture).target.is_none());
+    }
+
+    #[test]
+    fn covered_faces_cannot_fall_back_to_the_facade() {
+        use crate::special_blocks::SpecialKind::{VinylRecord, WeChatPay};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let mut vision = Vision::new(&Config::default(), "cpu").unwrap();
+        for (name, cx, cy, kind) in [
+            ("special-blocks/payment-target.png", 383usize, 511usize, WeChatPay),
+            ("payment-roof/clipped-right.png", 461, 466, WeChatPay),
+            ("special-blocks/record-target.png", 148, 490, VinylRecord),
+        ] {
+            let source = Frame::read(&root.join(name)).unwrap();
+            let mut plain = source.clone();
+            // Remove the sign/record label without changing the landing surface outline.
+            for row in plain.bgr.chunks_exact_mut(plain.width * 3).skip(cy - 32).take(145) {
+                for pixel in row.as_chunks_mut::<3>().0 {
+                    let [b, g, r] = pixel.map(i32::from);
+                    if kind == VinylRecord && r > g + 35 && r > b + 35 {
+                        *pixel = [118; 3];
+                    } else if kind == WeChatPay && g > r + 30 && g > b + 20 {
+                        *pixel = [170; 3];
+                    }
+                }
+            }
+            if name.contains("clipped") {
+                let mut mirrored = plain.clone();
+                for row in mirrored.bgr.chunks_exact_mut(mirrored.width * 3) {
+                    row.as_chunks_mut::<3>().0.reverse();
+                }
+                let target = vision.detect(&mirrored).unwrap().target.expect(name);
+                let center = ((mirrored.width - 1 - cx) as f64, cy as f64);
+                assert!(points_close((target.x, target.y), center, 2.), "{target:?}");
+                assert!(vision.last_target_diag().unwrap().special_kind.is_none());
+            }
+            for (original, expected) in [(&source, Some(kind)), (&plain, None)] {
+                let intact = vision.detect(original).unwrap().target.expect(name);
+                let center = (cx as f64, cy as f64);
+                assert!(points_close((intact.x, intact.y), center, 2.), "{name}: {intact:?}");
+                assert_eq!(vision.last_target_diag().unwrap().special_kind, expected, "{name}");
+                assert_eq!(vision.last_target_bonus_points(), expected.and_then(|k| k.bonus_points()));
+                if kind == VinylRecord {
+                    // Exercise both the provisional search and the fitted disc.
+                    for marker_y in [cy - 6, cy + 1] {
+                        let mut marked = original.clone();
+                        let (x, y) = (cx as f64, marker_y as f64);
+                        draw_dot_ellipse(&mut marked, x, y, 9., 5., [255; 3]);
+                        assert!(vision.detect(&marked).unwrap().target.expect(name).dot.is_none());
+                        for row in marked.bgr.chunks_exact_mut(marked.width * 3).skip(marker_y - 1).take(3) {
+                            row.as_chunks_mut::<3>().0[cx - 1..=cx + 1].fill([245; 3]);
+                        }
+                        let print = vision.detect(&marked).unwrap().target.expect(name);
+                        assert!(print.dot.is_none());
+                        assert_eq!((print.x, print.y), (intact.x, intact.y));
+                        draw_dot_ellipse(&mut marked, x, y, 9., 5., [245; 3]);
+                        let aim = vision.detect(&marked).unwrap().target.expect(name);
+                        assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, y), 2.), "{aim:?}");
+                        assert_eq!(vision.last_target_diag().unwrap().special_kind, expected);
+                        assert_eq!(vision.last_target_bonus_points(), None);
+                        let restored = vision.detect(original).unwrap().target.expect(name);
+                        assert!(restored.dot.is_none());
+                        assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                    }
+                }
+                let left = cx.saturating_sub(148);
+                for (start, end, top, bottom, slope) in [
+                    (left, cx + 148, cy - 76, cy + 9, 0.),
+                    (cx + 8, cx + 105, cy - 75, cy + 26, 0.),
+                    (left, cx + 1, cy - 86, cy + 150, 0.),
+                    (cx, cx + 148, cy - 86, cy + 150, 0.),
+                    // Follow the front edges so both walls and the sign stay visible.
+                    (left, cx + 148, cy - 86, cy + 83, vision.cfg.f("axis_slope")),
+                ] {
+                    let mut cut = original.clone();
+                    let rows = cut.bgr.chunks_exact_mut(cut.width * 3);
+                    for (y, row) in rows.enumerate().take(bottom).skip(top) {
+                        let pixels = row.as_chunks_mut::<3>().0;
+                        let background = pixels[13];
+                        for (x, p) in pixels.iter_mut().enumerate().take(end).skip(start) {
+                            if (x.abs_diff(cx) as f64) * slope < (bottom - y) as f64 {
+                                *p = background;
+                            }
+                        }
+                    }
+                    for _ in 0..2 {
+                        let seen = vision.detect(&cut).unwrap();
+                        assert!(seen.piece.is_some() && seen.target.is_none(), "{name}: {:?}", seen.target);
+                        assert!(vision.last_target_diag().unwrap().special_kind.is_none());
+                        assert!(vision.last_target_bonus_points().is_none());
+                    }
+                    let restored = vision.detect(original).unwrap().target.expect(name);
+                    assert_eq!((restored.x, restored.y), (intact.x, intact.y));
+                }
+            }
+        }
+
+        // A detached front panel below the jump axis has a solid rim but no roof.
+        let mut panel = make_synthetic_frame(553, 1050, [215; 3]);
+        draw_pawn_for_test(&mut panel, 160, 640);
+        for row in panel.bgr.chunks_exact_mut(panel.width * 3).skip(554).take(74) {
+            row[334 * 3..390 * 3].as_chunks_mut::<3>().0.fill([140, 160, 75]);
+        }
+        vision.reset_prior();
+        let seen = vision.detect(&panel).unwrap();
+        assert!(seen.piece.is_some() && seen.ambiguous_target && seen.target.is_none());
     }
 
     #[test]

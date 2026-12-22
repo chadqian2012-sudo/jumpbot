@@ -643,11 +643,8 @@ impl ResidualAgent {
         actual_hold_ms: f64,
         features: [f64; IN_DIM],
     ) -> Option<PromotionOutcome> {
-        let previous = *calibrator.params(dir);
-        if !calibrator.admit_closed_loop(dir, cl, actual_hold_ms) {
-            return None;
-        }
-        if *calibrator.params(dir) != previous {
+        let (physics_hold_ms, refitted) = calibrator.admit_closed_loop(dir, cl, actual_hold_ms)?;
+        if refitted {
             *self = Self::new(self.seed);
         }
         let source = if cl.method == "dot_truth" {
@@ -655,7 +652,6 @@ impl ResidualAgent {
         } else {
             CleanTruthSource::ClosedLoopE1
         };
-        let physics_hold_ms = calibrator.predict(dir, cl.d_actual);
         let sample = CleanResidualSample::from_truth(features, actual_hold_ms, physics_hold_ms, source)?;
         self.push_and_evaluate(sample)
     }
@@ -926,7 +922,9 @@ mod tests {
         assert_eq!(agent.history_len(), 0);
 
         cl.cross_err = 0.0;
-        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 100., 208., 100., 208.] {
+        // Three interior observations at 136 validate the initial fit against
+        // local timing. Expanding to 208 later puts 172 in the interior too.
+        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 136., 136., 208.] {
             cl.d_actual = d;
             agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
         }
@@ -936,7 +934,8 @@ mod tests {
         assert_eq!(agent.source_counts(), (0, 2));
 
         cl.method = "target_track";
-        let first = agent.observe_landing(&mut calibrator, dir, &cl, 440.0, features).unwrap();
+        cl.d_actual = 172.0;
+        let first = agent.observe_landing(&mut calibrator, dir, &cl, 368.0, features).unwrap();
         assert!(!first.evaluated);
         assert_eq!(first.sample_count, 1);
         assert_eq!(*calibrator.params(dir), crate::closed_loop::DirParams { d_max: 208.0, ..previous });

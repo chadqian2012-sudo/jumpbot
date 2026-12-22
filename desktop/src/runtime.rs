@@ -48,7 +48,11 @@ pub fn run() -> Result<()> {
     let o = Options::parse();
     let root = asset_dir();
     let path = o.config.clone().unwrap_or_else(|| root.join("config.json"));
-    let mut cfg = if path.exists() || o.config.is_some() {
+    let mut cfg = if o.config.is_some()
+        || path
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+    {
         Config::load(&path)?
     } else {
         Config::default()
@@ -876,8 +880,9 @@ fn judge_sim_landing(
     cap: i32,
     actual_bonus: Option<SimReward>,
     detected_bonus: Option<i32>,
-) -> (crate::records::Outcome, i32) {
+) -> Result<(crate::records::Outcome, i32)> {
     let takeoff = *score;
+    records.confirm_takeoff(takeoff)?;
     let mut result = if landed { "landed" } else { "dead" };
     let mut reading = landed.then(|| {
         let base = if hit {
@@ -900,7 +905,7 @@ fn judge_sim_landing(
         detected_bonus, cap, &mut result, &mut landed, &mut reading, Some(takeoff),
         frame_interval, frame_interval, |_| crate::play::DwellPoll::Score(Some(*score)),
     );
-    records.judge_live(result, reading, Some(takeoff), mid, cap, detected_bonus)
+    Ok(records.judge_live(result, reading, Some(takeoff), mid, cap, detected_bonus))
 }
 
 pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBenchReport> {
@@ -957,7 +962,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                            hold: f64,
                            actual_hold: f64,
                            jitter: f64,
-                           along_err: Option<f64>,
+                           (error, achieved): (f64, f64),
                            cross_err: Option<f64>,
                            dot_used: bool,
                            t_opt: Option<&Block>,
@@ -993,7 +998,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             k_a,
             dist,
             hold,
-            along_err.map(|e| (e, 80.0, "closed_loop")),
+            Some((error, achieved, "closed_loop")),
             dot_used,
             0.0,
             backend_name,
@@ -1006,7 +1011,6 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             cat,
             Some(actual_hold),
             Some(jitter),
-            along_err,
             cross_err,
             applied_bonus,
         )
@@ -1131,8 +1135,14 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
 
             let (outcome, applied_bonus) = judge_sim_landing(
-                &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, None, detected_bonus,
-            );
+                &mut records,
+                &mut score_sim,
+                landed_ok,
+                hit_ok,
+                score_cap,
+                None,
+                detected_bonus,
+            )?;
             record_jump(
                 &mut records,
                 "real_fixtures",
@@ -1145,7 +1155,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 hold,
                 actual_hold,
                 jitter,
-                Some(along_err),
+                (along_err, along_true + along_err),
                 Some(0.0),
                 t0.dot.is_some(),
                 Some(t0),
@@ -1563,7 +1573,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         let (outcome, applied_bonus) = judge_sim_landing(
             &mut records, &mut score_sim, landed_ok, hit_ok, score_cap, sc.expected_bonus,
             detected_bonus,
-        );
+        )?;
         record_jump(
             &mut records,
             sc.category,
@@ -1576,7 +1586,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             hold,
             actual_hold,
             jitter,
-            Some(total_along_err),
+            (total_along_err, true_along + total_along_err),
             Some(total_cross_err),
             t0.dot.is_some(),
             Some(t0),
@@ -1671,15 +1681,17 @@ mod tests {
             let mut records = Records::new(PathBuf::new());
             let mut score = 100;
             records.resync(Some(score));
-            let (first, bonus) = judge_sim_landing(
-                &mut records, &mut score, true, true, 32, actual, detected,
-            );
+            let (first, bonus) =
+                judge_sim_landing(&mut records, &mut score, true, true, 32, actual, detected)
+                    .unwrap();
             assert_eq!((first.score, bonus, score), (Some(visible), paid, total));
             let takeoff = score;
-            let (next, bonus) = judge_sim_landing(
-                &mut records, &mut score, true, false, 32, None, None,
+            let (next, bonus) =
+                judge_sim_landing(&mut records, &mut score, true, false, 32, None, None).unwrap();
+            assert_eq!(
+                (next.score, next.hit, bonus),
+                (Some(takeoff + 1), Some(false), 0)
             );
-            assert_eq!((next.score, next.hit, bonus), (Some(takeoff + 1), Some(false), 0));
         }
     }
 
@@ -1891,16 +1903,29 @@ mod tests {
                 );
                 if let Some(orig_piece) = original["piece"].as_object() {
                     let act_piece = actual["piece"].as_object().unwrap();
-                    assert_eq!(act_piece["x"], orig_piece["x"], "{name} piece.x {backend}");
-                    assert_eq!(
-                        act_piece["bbox"], orig_piece["bbox"],
-                        "{name} piece.bbox {backend}"
-                    );
+                    // Independently measured torso centres where the old box
+                    // included part of the platform or lost a shaded edge.
+                    let mut bbox = orig_piece["bbox"].clone();
+                    let mut foot_y = orig_piece["y"].as_f64().unwrap();
+                    let expected_x = match name {
+                        "skin-gold-cardboard.png" => {
+                            // The last three rows of the old box were tape.
+                            bbox = json!([371, 534, 41, 107]);
+                            foot_y = 641.;
+                            json!(390.5)
+                        }
+                        "skin-gold-narrow-pylon.png" => json!(164.5),
+                        "skin-gold-yellow-badge.png" => json!(364.5),
+                        "skin-gold-yellow-platform.png" => json!(357.0),
+                        _ => orig_piece["x"].clone(),
+                    };
+                    assert_eq!(act_piece["x"], expected_x, "{name} piece.x {backend}");
+                    assert_eq!(act_piece["bbox"], bbox, "{name} piece.bbox {backend}");
                     assert_eq!(
                         act_piece["source"], orig_piece["source"],
                         "{name} piece.source {backend}"
                     );
-                    let expected_y = orig_piece["y"].as_f64().unwrap() - expected_y_shift;
+                    let expected_y = foot_y - expected_y_shift;
                     let actual_y = act_piece["y"].as_f64().unwrap();
                     assert!(
                         (actual_y - expected_y).abs() <= 0.05,

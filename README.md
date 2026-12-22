@@ -2,7 +2,127 @@
 
 JumpBot 在 Windows 上读取微信小游戏「跳一跳」的画面，识别棋子和下一块平台，并根据窗口大小计算鼠标按住多久。桌面控制台和识别程序使用 Rust，图像处理使用 OpenCV。
 
-## 下载 v1.8.3（Windows x64）
+## v2.0.1-rc.18 · 纸箱识别与蓄力校准试用版（Windows x64）
+
+### 两种棋子都能按跳跃方向和距离微调蓄力
+
+默认设置下，程序分开记录向左和向右的跳跃。
+同方向有足够的落地记录后，才会比较距离相近的几跳。
+如果前后两段都偏短，就适当延长按压。都偏长时会缩短。
+看不清的落点不参与校准。两段偏差方向相反时，保留原有预测。
+自定义时长映射、偏置和旧版自适应设置保持原有行为。
+试用时可分别观察两种棋子连续跳跃后的中距离落点。实际命中率还需在游戏中验证。
+
+### 小窗口中更容易分清金色棋子和纸箱
+
+金色棋身被明暗交界分开时，会结合两侧轮廓确认肩膀和脚底。
+脚下空隙里的孤立杂点不能作为站稳的依据。台面顶角不清楚时，会从多行可见边缘重新找中心。
+中心附近出现断缝时，程序会等待画面恢复。少数压缩画面里的单个杂点也可能让程序多等。
+
+### 原来的游戏窗口最小化后，程序会等你选回窗口
+
+默认设置会核对游戏标题和程序名。只在文件夹名里找到关键字的窗口会被排除。
+同一局的窗口暂时隐藏时，程序不会自动切到另一扇同名窗口。手动切换后会重新倒计时。
+手动指定后台模式时仍按原规则选择符合条件的最大窗口。
+
+### 识别棋子和落点时会检查脚底和台面
+
+金色棋子与纸箱胶带颜色接近时，程序会按行分开两者。脚下露出整条背景时会等待。
+程序会检查中心点的轮廓和周围的颜色，减少把白色印花当成落点的情况。
+部分菱形台面的边缘不清楚时，程序会沿两侧斜边核对高度。
+检测到落点中间有缺口时会等下一帧。
+
+### 看不清药瓶或画面仍在移动时会等待
+
+小窗口和左右两种方向都按可见的盖面和瓶身来定位。有灰芯时仍优先看灰芯。
+无标记的白盖需要连续两帧，棋子与瓶盖必须一起移动。盖面破损或瓶颈断开时等待。
+光圈检查复用同一组方向，仍保留两帧确认与 600 毫秒的等待上限。部分静止白台仍可能多等。
+
+### 同一局恢复后保留已确认的连击
+
+同一窗口暂停、失焦或读取失败后，回到同一分数会保留已确认的连击。
+重玩后会排除能认出的上局画面。若分数和棋盘都与上一局结束时相同，程序可能暂停，请确认新局画面。
+特殊平台奖励晚到时，下一跳前确认的分数恰好对上，才会补记上一跳、更新命中数和日志。
+中间丢失画面或换局，就保留当时的判定。不能确定的命中仍留空。
+
+### 落地误差只记录能验证的结果
+
+程序会对照落地前后的画面，检查脚点是否落在目标台面范围内。无法确认时误差留空，跳过校准。
+校准会优先用前后画面共有的纹理测量移动距离。棋子遮挡台面时，侧墙纹理也能提供参照。
+接近已校准距离的两端时，蓄力时间平滑回到默认公式。默认系数和计分规则保持不变。
+手动标定按有效样本计数，保留原有的尝试上限。开启自适应后，单次死亡不会再按上一跳的误差猜测加减时长。
+
+日志列名不变。新版的 `error_px` 与 `along_err_px` 都是沿跳跃方向的误差，负值表示偏短。
+`cross_err_px` 是横向偏差，`pixel_center_hit` 用这两个方向估算，不替代按得分记录的 `center_hit`。
+`err_src` 写明测量方法，`err_dot_px` 只记录经过核验的落地白点。
+备注保留本次识别方式、窗口大小和归一化后的起点与目标，以便和截图核对。下方历史版本的字段说明仅适用于对应版本。
+
+### 重玩记分与连击显示
+
+看到开始或重玩画面时，控制台清掉上一局的分数、连击和命中动画。本轮累计命中数仍然保留。
+新局首跳开始后，控制台使用两帧确认的起跳分计算加分。比如从 2 分接着玩，落地时 6 分会提示 +4。
+补记到上一跳的奖励不会重复增加连击。
+
+控制台沿用上一版界面。窗口空间足够时，状态区下方会显示蓄力时间和连击等信息。
+重玩后，后台会用连续两张起跳画面确认新局分数，避免单帧旧画面闪回让新局成绩漏记。
+
+同一窗口重玩后，直到再次发出跳跃，临时闪过的旧画面不会触发重复点击。
+画面中断后，需要重新看到棋子离开起点，才能确认落地。
+补读分数期间如果丢失画面，已确认的得分会保留，下一跳会重新取图。
+
+- 控制台的状态通道断开时，后台会停止。读图期间达到时限，也不会再点击开始或重玩。
+- 首次准备跳跃时会先写入日志表头。目录不可写时会报错停止。如果最终没有按压，日志可能只含表头。
+- 请保留窗口标题和程序名筛选条件。按压坐标从 0 起且须小于 1。读分区域要有正的宽度和高度。
+
+有多个符合条件的游戏窗口时，默认跟随你选到前台的那个。
+如果都不在前台，会等你选择，避免按错窗口。指定后台模式仍按原来的面积规则选择。
+
+- “等待游戏窗口”表示还没找到可用的游戏窗口。请确认小游戏已打开，且没有最小化。
+- “等待切回游戏”表示已找到窗口。点一下游戏标题栏，尽量别点棋盘。
+- “请选择游戏窗口”表示有多个候选。点选想运行的那个窗口的标题栏。
+- 切到别的应用后，脚本会等你切回来再重新倒计时。使用 --no-activate 时不会主动请求前台。
+- 手动探测点击和单次试跳只对最初选中的窗口生效。普通只读采样仍可跟随切换。
+
+本版保留上一版的纸箱、窄台白点定位和按压逻辑。
+形状、亮度都接近白点的印花仍可能触发出手。
+试用时可将完整版 ZIP 解压到独立目录，打开 `jumpbot-desktop.exe`。
+请保留旧版和配置。若提示“未确认落点”，程序已读到棋子，正在核对下一块平台。
+
+**已经安装过 JumpBot？** 退出正在运行的脚本和控制台，双击对应版本的安装包。
+完整版和轻量版各自更新。向导会显示原版本、目标版本和目录，提示升级、降级或修复。
+在这里选“取消”就会退出，原版保持不变。若目录已被其他版本占用，向导会停止，以免覆盖或卸载错误的副本。
+
+- 日常升级建议选“增量更新”。安装包核对文件内容，只替换有变化的程序文件，补回缺失或损坏的文件。
+- 想重装所有程序文件时选“全量更新”。两种方式都在原目录完成，保留已有配置和识别模板，无需联网。
+- 需要卸载时，运行与当前版本和类型对应的卸载程序，确认后由 Windows 登记的卸载向导处理。版本不符时不会卸载。
+
+完整版使用 `jumpbot-setup-2.0.1-rc.18-full.exe` 和 `jumpbot-uninstall-2.0.1-rc.18-full.exe`。
+轻量版文件名以 `-portable.exe` 结尾。以上选项由新版安装包提供，旧安装包的界面不会改变。
+从 ZIP 解压的副本各自独立，请解压到新目录使用。安装和卸载程序不会接管这些副本。
+
+## v2.0.0-official · 重大更新（Windows x64）
+
+这一版修正了按下后重复计算等待时间的问题。准备计时器花掉的时间会从本次蓄力里扣除，松手后再清理资源。
+
+程序会区分盘面印花、魔方方形贴纸和中心标记。白台、近处绿台和小瓶盖的中心被挡住时，程序会先确认落点。没有标记的瓶盖需要观察到位置变化才能确认。遇到暂停，请先检查画面和落点是否清楚。
+
+[查看 2.0.0 离线验证记录](TEST_SUMMARY_v2.0.0-official.md)
+
+## 前一版 v1.9.0-official（Windows x64 本机交付版）
+
+修正了窗口缩小或唱片靠边时瞄点偏离白点的问题。棋子遮住白方块一侧时，程序会用另一侧和顶角推算中心。
+
+支付台只露出部分顶面且没有白点时，确认顶面连续才会按普通平台起跳。若只剩招牌或落点被遮挡，程序会等待画面恢复。
+
+[查看前一版离线验证记录](TEST_SUMMARY_v1.9.0-official.md)
+
+## 历史版本 v1.8.4-official（Windows x64）
+
+本地交付版已修正支付台与木凳的瞄点。平台只露出上沿、落点被挡住时，程序会等待画面恢复。解压完整版或轻量版后，运行 `jumpbot-desktop.exe` 打开控制台。
+
+[查看本版验证记录](TEST_SUMMARY_v1.8.4-official.md)
+
+## 历史下载 v1.8.3（Windows x64）
 
 本版收录七类特殊方块的识别参数。药瓶的纯白盖顶没有灰点时，程序会核对白盖轮廓、瓶颈与蓝标，再用连续画面确认落点。同一局的 500 跳离线回放已完成。[本版验证记录](TEST_SUMMARY_v1.8.3.md) · [v1.8.3 发布页](https://github.com/chadqian2012-sudo/jumpbot/releases/tag/v1.8.3)
 
@@ -35,7 +155,7 @@ Windows x64 软件目录内双击 `jumpbot-desktop.exe` 打开界面。界面由
 
 拖动中间的竖分隔线可以调整两列宽度。左右两列各有一条横分隔线，可以分别调整上、下板块的高度。日志标题右侧的 `A−` 可以缩小字号，让同样的高度多显示几行。`A+` 可以放大。
 
-前台运行时，NVIDIA 性能浮层、QQ 屏幕共享和搜狗输入法在内置白名单内。只要人物和平台仍可识别，脚本就继续跳。工具栏占住默认按压点时，脚本会在游戏区域内另选位置；画面读不清时会等待，鼠标只按在游戏窗口里。对白名单以外的悬浮窗，脚本在反复读不到人物后，会比对游戏自身画面与屏幕；确认人物所在位置被盖住才报告遮挡。普通的窗口边缘相交不会触发这项报错。
+前台运行时，NVIDIA 性能浮层、QQ 屏幕共享和搜狗输入法在内置白名单内。只要人物和平台仍可识别，脚本就继续跳。工具栏占住默认按压点时，脚本会在游戏区域内另选位置。窗口重叠不再让起跳重试次数归零。持续看不清落点或找不到安全按压位置时会暂停。若始终无法识别人物，默认设置下会停止。对白名单以外的悬浮窗，脚本在反复读不到人物后会比对游戏自身画面与屏幕，确认人物被盖住才报告遮挡。普通的窗口边缘相交不会触发这项报错。
 
 启动后手动打开小游戏。按 Alt+P 或点面板按钮暂停，等到显示「已暂停」即可切换窗口。恢复时会重新抓图，F8 可停止整轮。日常启动不限跳数，验收时可在命令行单独给出次数。真实中心命中率来自游戏分数的变化，无法读分的跳跃单独统计。
 
@@ -383,8 +503,8 @@ NVIDIA 与 Intel 各自穷举全部 16,777,216 种 BGR 颜色，HSV 逐通道与
 完整加速版沿用原 jumpbot 安装身份，轻量版安装到 `jumpbot-portable`。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor full -Version 1.1 -PayloadDir "D:\Codex Workspace\jumpbot\dist-accelerated\jumpbot" -OutputDir "D:\Codex Workspace\jumpbot\installer-accelerated"
-powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor portable -Version 1.1 -PayloadDir "D:\Codex Workspace\jumpbot\dist-portable\jumpbot" -OutputDir "D:\Codex Workspace\jumpbot\installer-portable"
+powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor full -Version 1.1 -PayloadDir ".\dist-accelerated\jumpbot" -OutputDir ".\installer-accelerated"
+powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1 -SkipAppBuild -Flavor portable -Version 1.1 -PayloadDir ".\dist-portable\jumpbot" -OutputDir ".\installer-portable"
 ```
 
 OpenCL 的平台和驱动要求参考 [Khronos OpenCL](https://www.khronos.org/opencl/)，
@@ -429,14 +549,14 @@ HSV 使用 OpenCV `RGB2HSV_b` 的整数查表和舍入规则；只上传 BGR 和
 复现命令（全程禁止真实游戏输入）：
 
 ```powershell
-& "D:\Codex Workspace\.venv\Scripts\python.exe" tools\bench_cuda.py --reference fdfcd9b --verify-hsv --out build\cuda_benchmark.json
+& "..\.venv\Scripts\python.exe" tools\bench_cuda.py --reference fdfcd9b --verify-hsv --out build\cuda_benchmark.json
 ```
 
 详细数据（含配置、源码 SHA256、逐帧指纹）：`build/cuda_benchmark.json`。
 单独打包以保留旧版运行数据：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build_app.ps1 -DistRoot "D:\Codex Workspace\jumpbot\dist-cuda" -WorkRoot "D:\Codex Workspace\jumpbot\build\cuda"
+powershell -ExecutionPolicy Bypass -File tools\build_app.ps1 -DistRoot ".\dist-cuda" -WorkRoot ".\build\cuda"
 ```
 
 优化版入口：`dist-cuda/jumpbot/run_long.bat`，自检：`dist-cuda/jumpbot/selftest.bat`。
@@ -587,7 +707,7 @@ powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1
 运行一轮 500 跳：
 
 ```powershell
-& "D:\Codex Workspace\.venv\Scripts\python.exe" "D:\Codex Workspace\jumpbot\jumpbot.py" --max-jumps 500
+& "..\.venv\Scripts\python.exe" ".\jumpbot.py" --max-jumps 500
 ```
 
 一轮约 20~25 分钟（每跳 2~3 秒）。中途按 `F8` 可随时安全停止。
@@ -596,22 +716,22 @@ powershell -ExecutionPolicy Bypass -File tools\installer\build_installer.ps1
 
 | 项目 | 值 |
 | --- | --- |
-| 虚拟环境 | `D:\Codex Workspace\.venv`（基于 Codex 内置 Python 3.12.14 创建） |
+| 虚拟环境 | `..\.venv`（基于 Python 3.12.14 创建） |
 | 依赖 | opencv-python 4.14、numpy 2.5.3、mss 10.2.0 |
 | 系统要求 | Windows；显示器缩放 150%（脚本自己做 DPI 感知，内部用物理像素 2560×1440） |
 
 如需重建环境：
 
 ```powershell
-& "C:\Users\ASUS\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" -m venv "D:\Codex Workspace\.venv"
-& "D:\Codex Workspace\.venv\Scripts\python.exe" -m pip install "opencv-python<5" mss numpy
+py -3.12 -m venv "..\.venv"
+& "..\.venv\Scripts\python.exe" -m pip install "opencv-python<5" mss numpy
 ```
 
 ## 怎么运行
 
 ### 方式 0：直接用打包好的软件（推荐，免装 Python）
 
-产物：`D:\Codex Workspace\jumpbot\dist\jumpbot\`（**479 MB**，内含 GPU 运行时）
+产物：`.\dist\jumpbot\`（**479 MB**，内含 GPU 运行时）
 
 | 文件 | 用途 |
 | --- | --- |
@@ -645,14 +765,14 @@ VS Code 只是编辑器，真正运行是执行 `jumpbot.py`。三种等价方�
    `Ctrl+`` 打开终端，然后
 
    ```powershell
-   cd "D:\Codex Workspace\jumpbot"
+   # 在仓库根目录运行
    & "..\.venv\Scripts\python.exe" .\jumpbot.py
    ```
 
 3. **直接命令行**：
 
    ```powershell
-   & "D:\Codex Workspace\.venv\Scripts\python.exe" "D:\Codex Workspace\jumpbot\jumpbot.py" --max-jumps 50
+   & "..\.venv\Scripts\python.exe" ".\jumpbot.py" --max-jumps 50
    ```
 
 运行前请在微信里打开「跳一跳」小游戏窗口。脚本会自己把该窗口切到前台并占用鼠标，

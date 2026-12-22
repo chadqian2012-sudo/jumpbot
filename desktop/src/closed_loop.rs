@@ -1,7 +1,7 @@
 use crate::{
     landing,
     regions::{Mask, Regions},
-    vision::{axis_components, face_center, find_dot_near, Block, Detection, Piece},
+    vision::{axis_components, face_center, landing_marker, Block, Detection, Piece},
     Config, Frame,
 };
 
@@ -37,7 +37,6 @@ impl JumpDir {
 pub(crate) struct DirParams {
     pub k: f64,
     pub b: f64,
-    pub q: f64,
     pub d_min: f64,
     pub d_max: f64,
     pub promoted: bool,
@@ -48,7 +47,6 @@ impl DirParams {
         Self {
             k: base_k,
             b: base_b,
-            q: 0.0,
             d_min: 0.0,
             d_max: 0.0,
             promoted: false,
@@ -56,12 +54,55 @@ impl DirParams {
     }
 }
 
-pub(crate) fn predict_charge_ms(params: &DirParams, d: f64, base_k: f64, base_b: f64) -> f64 {
-    if params.promoted && (params.d_min..=params.d_max).contains(&d) {
-        params.k * d + params.b + params.q * (d - 260.0).powi(2)
-    } else {
-        base_k * d + base_b
+fn predict_charge_ms(
+    params: &DirParams,
+    d: f64,
+    base_k: f64,
+    base_b: f64,
+    history: &[CalibSample],
+) -> f64 {
+    let base = base_k * d + base_b;
+    if params.promoted && !(params.d_min..=params.d_max).contains(&d) {
+        return base;
     }
+    let mut hold = params.k * d + params.b;
+    if history.len() >= 4 {
+        // Require independent agreement from older and recent jumps in this direction.
+        // A zero prior damps sparse evidence. Bound the slope between adjacent knots.
+        let (older, recent) = history.split_at(history.len() * 2 / 3);
+        let cap = (2. * HUBER_DELTA_MS).min(0.4 * MIN_SPAN_PX * params.k);
+        let correction = |center: f64| {
+            let estimate = |group: &[CalibSample]| {
+                let (mut sum, mut weight) = (0., 1.);
+                for s in group {
+                    let w = 1. - (s.d_actual - center).abs() / MIN_SPAN_PX;
+                    if w > 0. {
+                        let err = s.actual_hold_ms - (params.k * s.d_actual + params.b);
+                        sum += w * err.clamp(-cap, cap);
+                        weight += w;
+                    }
+                }
+                sum / weight
+            };
+            let a = estimate(older);
+            let b = estimate(recent);
+            if a * b > 0. {
+                a.abs().min(b.abs()).copysign(a)
+            } else {
+                0.
+            }
+        };
+        let pos = d / MIN_SPAN_PX;
+        let left = pos.floor() * MIN_SPAN_PX;
+        let a = correction(left);
+        hold += a + (correction(left + MIN_SPAN_PX) - a) * pos.fract();
+    }
+    if !params.promoted {
+        return hold;
+    }
+    // Meet the baseline at both ends without reversing the distance/hold ordering.
+    let margin = (d - params.d_min).min(params.d_max - d) * (0.8 * base_k);
+    hold.clamp(base - margin, base + margin)
 }
 
 /// E2: Bounded 2D Euclidean lateral off-center takeoff compensation.
@@ -92,9 +133,21 @@ pub(crate) struct CalibSample {
     pub reg_trusted: bool,
 }
 
+impl ClosedLoopResult {
+    pub(crate) fn sample(&self, actual_hold_ms: f64) -> CalibSample {
+        CalibSample {
+            d_actual: self.d_actual,
+            actual_hold_ms,
+            cross_err: self.cross_err,
+            reg_trusted: self.reg_trusted,
+        }
+    }
+}
+
 pub(crate) struct OnlineCalibrator {
     base_k: f64,
     base_b: f64,
+    pub(crate) local_timing: bool,
     left: DirParams,
     right: DirParams,
     samples_left: Vec<CalibSample>,
@@ -112,6 +165,7 @@ impl OnlineCalibrator {
         Self {
             base_k,
             base_b,
+            local_timing: true,
             left: DirParams::unpromoted(base_k, base_b),
             right: DirParams::unpromoted(base_k, base_b),
             samples_left: Vec::new(),
@@ -119,15 +173,9 @@ impl OnlineCalibrator {
         }
     }
 
-    pub(crate) fn set_base(&mut self, base_k: f64, base_b: f64) {
-        self.base_k = base_k;
-        self.base_b = base_b;
-        if !self.left.promoted {
-            self.left = DirParams::unpromoted(base_k, base_b);
-        }
-        if !self.right.promoted {
-            self.right = DirParams::unpromoted(base_k, base_b);
-        }
+    fn estimate(&self, dir: JumpDir, d: f64, history: &[CalibSample]) -> f64 {
+        let local = if self.local_timing { history } else { &[] };
+        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b, local)
     }
 
     pub(crate) fn params(&self, dir: JumpDir) -> &DirParams {
@@ -145,7 +193,7 @@ impl OnlineCalibrator {
     }
 
     pub(crate) fn predict(&self, dir: JumpDir, d: f64) -> f64 {
-        predict_charge_ms(self.params(dir), d, self.base_k, self.base_b)
+        self.estimate(dir, d, self.samples(dir))
     }
 
     pub(crate) fn admit_closed_loop(
@@ -153,16 +201,19 @@ impl OnlineCalibrator {
         dir: JumpDir,
         res: &ClosedLoopResult,
         actual_hold_ms: f64,
-    ) -> bool {
-        self.push(
-            dir,
-            CalibSample {
-                d_actual: res.d_actual,
-                actual_hold_ms,
-                cross_err: res.cross_err,
-                reg_trusted: res.reg_trusted,
-            },
-        )
+    ) -> Option<(f64, bool)> {
+        // Use the takeoff history before the oldest jump leaves the rolling window.
+        let previous = *self.params(dir);
+        let expected = self.predict(dir, res.d_actual);
+        if !self.push(dir, res.sample(actual_hold_ms)) {
+            return None;
+        }
+        if *self.params(dir) == previous {
+            return Some((expected, false));
+        }
+        // Rebase the first residual of a new fit without training on its own landing.
+        let (_, history) = self.samples(dir).split_last()?;
+        Some((self.estimate(dir, res.d_actual, history), true))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -191,12 +242,7 @@ impl OnlineCalibrator {
         if n < MIN_PROMOTE_SAMPLES {
             return false;
         }
-        let split = (n * 2) / 3;
-        if split < 4 || n - split < 2 {
-            return false;
-        }
-        let train = &samples[..split];
-        let holdout = &samples[split..];
+        let (train, holdout) = samples.split_at(n * 2 / 3);
 
         let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line_with_bounds(train) else {
             return false;
@@ -208,19 +254,19 @@ impl OnlineCalibrator {
             return false;
         }
 
+        let history = if self.local_timing { train } else { &[] };
         let rmse_cur = rmse_on(holdout, |d| {
-            predict_charge_ms(cur_params, d, self.base_k, self.base_b)
+            predict_charge_ms(cur_params, d, self.base_k, self.base_b, history)
         });
         let candidate = DirParams {
             k: k_cand,
             b: b_cand,
-            q: 0.0,
             d_min,
             d_max,
             promoted: true,
         };
         let rmse_cand = rmse_on(holdout, |d| {
-            predict_charge_ms(&candidate, d, self.base_k, self.base_b)
+            predict_charge_ms(&candidate, d, self.base_k, self.base_b, history)
         });
         if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
             return false;
@@ -233,7 +279,7 @@ impl OnlineCalibrator {
     }
 }
 
-fn sample_admitted(s: &CalibSample) -> bool {
+pub(crate) fn sample_admitted(s: &CalibSample) -> bool {
     s.reg_trusted
         && s.d_actual.is_finite()
         && s.actual_hold_ms.is_finite()
@@ -381,17 +427,24 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
 }
 
 fn decompose_error(
+    target: &Block,
     d_target: f64,
     p1: &Piece,
     c1: (f64, f64),
     u_hat: (f64, f64),
     v_hat: (f64, f64),
-) -> (f64, f64, f64) {
+) -> Option<(f64, f64, f64)> {
     let err_vec = (p1.x - c1.0, p1.y - c1.1);
+    // A connected outline can span both platforms. The foot must still be
+    // within the projected top, with the same margin as the old outline test.
+    let half = 0.55 * target.top_width.min(f64::from(target.bbox[2]));
+    if err_vec.0.abs() > half || err_vec.1.abs() * u_hat.0.abs() > half * u_hat.1.abs() {
+        return None;
+    }
     let along_err = err_vec.0 * u_hat.0 + err_vec.1 * u_hat.1;
     let cross_err = err_vec.0 * v_hat.0 + err_vec.1 * v_hat.1;
     let d_actual = d_target + along_err;
-    (along_err, cross_err, d_actual)
+    (d_actual.is_finite() && d_actual > 0.).then_some((along_err, cross_err, d_actual))
 }
 
 /// E1: Camera-shift-compensated closed-loop displacement measurement.
@@ -424,17 +477,17 @@ pub(crate) fn measure_closed_loop(
         return untrusted_result(d_target, 0.0, 0.0, (p1.x - t0.x, p1.y - t0.y));
     }
 
-    // Strategy 1: Landing white dot ground truth (no +38 px bias).
-    if let Some(res) = try_dot_truth(after, t0, p1, d_target, u_hat, v_hat, cfg) {
-        return res;
-    }
-
-    // Strategy 2: Static background corner / local 17x17 ZNCC patch registration.
+    // Register the scene before considering anything bright near the pawn.
+    // The landing ripple often covers the marker and creates bright crescents.
     if let Some(res) = try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg) {
         return res;
     }
 
-    // Strategy 3: Old target t0 -> new foot platform C1 tracking (uniform backgrounds).
+    if let Some(res) = try_dot_truth(after, t0, p1, d_target, u_hat, v_hat, cfg) {
+        return res;
+    }
+
+    // Track the old target on uniform backgrounds.
     if let Some(res) = try_target_track(
         before, after, t0, p1, d1, bg1, d_target, u_hat, v_hat, cfg,
     ) {
@@ -475,30 +528,9 @@ fn try_dot_truth(
     v_hat: (f64, f64),
     cfg: &Config,
 ) -> Option<ClosedLoopResult> {
-    let radius = cfg.f("center_dot_landing_radius_px");
-    if radius <= 0.0 {
-        return None;
-    }
-    let (dot_x, dot_y, area) = find_dot_near(after, p1.x, p1.y, radius, cfg).ok()??;
-    if area < cfg.f("center_dot_min_area").ceil() as i32 {
-        return None;
-    }
-    if dot_y <= cfg.f("top_bar_ratio") * after.height as f64 {
-        return None;
-    }
-    // Reject decorative highlights high on the pawn's head.
-    if p1.bbox[3] >= 20 {
-        let head_limit = f64::from(p1.bbox[1]) + 0.45 * f64::from(p1.bbox[3]);
-        if dot_y < head_limit
-            && (f64::from(p1.bbox[0]) - 2.0..=f64::from(p1.bbox[0] + p1.bbox[2]) + 2.0)
-                .contains(&dot_x)
-        {
-            return None;
-        }
-    }
-    let c1 = (dot_x, dot_y);
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if cross_err.abs() >= 20.0 || !d_actual.is_finite() || d_actual <= 0.0 {
+    let c1 = landing_marker(after, p1, cfg)?;
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
+    if cross_err.abs() >= 20.0 {
         return None;
     }
     Some(ClosedLoopResult {
@@ -632,8 +664,21 @@ fn try_background_zncc(
     let s_b = (cfg.at("score_roi", 3) * h as f64).ceil() as isize;
     mark_rect(&mut excl_before, w, h, s_l, s_t, s_r, s_b);
 
-    // Mask out p0.bbox (+12 px) and t0.bbox (+12 px).
-    for bbox in [p0.bbox, t0.bbox] {
+    // A shadow can join two platforms. Keep scenery beyond the landing face
+    // available for registration, with the usual margin around the face.
+    let mut footprint = t0.bbox;
+    let half = (t0.top_width * 0.5).ceil() as i32;
+    if half > 0 && half < footprint[2] / 2 {
+        footprint[0] = t0.x.round() as i32 - half;
+        footprint[2] = 2 * half;
+    }
+    // A landed pawn hides the face. The printed wall below it still moves
+    // with the camera, and may carry the only visible corners on a long jump.
+    let bottom = (t0.y + f64::from(half) * cfg.f("axis_slope")).ceil() as i32;
+    if bottom > footprint[1] {
+        footprint[3] = footprint[3].min(bottom - footprint[1]);
+    }
+    for bbox in [p0.bbox, footprint] {
         if bbox[2] > 0 && bbox[3] > 0 {
             mark_rect(
                 &mut excl_before,
@@ -690,10 +735,18 @@ fn try_background_zncc(
         return None;
     }
 
+    let expected_cam_x = (p1.x - t0.x).round() as isize;
+    let expected_cam_y = (p1.y - t0.y).round() as isize;
     let step = 3usize;
     for cy in (y_lo..y_hi).step_by(step) {
+        if !(y_lo as isize..y_hi as isize).contains(&(cy as isize + expected_cam_y)) {
+            continue;
+        }
         let gy_cell = ((cy - y_lo) * GRID_Y / (y_hi - y_lo).max(1)).min(GRID_Y - 1);
         for cx in (x_lo..x_hi).step_by(step) {
+            if !(x_lo as isize..x_hi as isize).contains(&(cx as isize + expected_cam_x)) {
+                continue;
+            }
             if sat_sum_u32(
                 &sat_excl,
                 stride,
@@ -737,15 +790,17 @@ fn try_background_zncc(
             if grad_energy < MIN_GRAD_ENERGY || var_i < 4.0 {
                 continue;
             }
+            // A long edge can match almost perfectly at many offsets along
+            // its length. Rank corners by their weaker gradient direction.
             let min_eig = 0.5 * ((sxx + syy) - (sxx - syy).hypot(2.0 * sxy)) / PATCH_N;
-            if min_eig < 3.0 {
+            if min_eig < 3.0 || min_eig < 0.04 * grad_energy {
                 continue;
             }
             let gx_cell = ((cx - x_lo) * GRID_X / (x_hi - x_lo).max(1)).min(GRID_X - 1);
             cell_lists[gy_cell * GRID_X + gx_cell].push(PatchCandidate {
                 cx,
                 cy,
-                score: min_eig + 0.1 * grad_energy,
+                score: min_eig,
             });
         }
     }
@@ -826,10 +881,6 @@ fn try_background_zncc(
     }
     let sat_excl_a = build_sat_u32(&excl_after, w, h);
     let (sat_a, sat_a2) = build_sat_f64(&gray_a, w, h);
-
-    // IMPORTANT: Center search +-56 px around expected_cam = (p1.x - t0.x, p1.y - t0.y).
-    let expected_cam_x = (p1.x - t0.x).round() as isize;
-    let expected_cam_y = (p1.y - t0.y).round() as isize;
 
     let mut patch_norm = [0.0f64; 289];
     struct Match {
@@ -997,16 +1048,10 @@ fn try_background_zncc(
     let med_dx = median_f64(&mut dxs);
     let med_dy = median_f64(&mut dys);
 
-    let mut dists: Vec<f64> = matches
-        .iter()
-        .map(|m| (m.dx - med_dx).hypot(m.dy - med_dy))
-        .collect();
-    let init_mad = 1.4826 * median_f64(&mut dists);
-    let inlier_gate = (3.0 * init_mad).max(3.5);
-
+    // Wrong matches must not widen their own acceptance region.
     let inliers: Vec<&Match> = matches
         .iter()
-        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= inlier_gate)
+        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= 3.5)
         .collect();
     if inliers.len() < 4 {
         return None;
@@ -1028,10 +1073,7 @@ fn try_background_zncc(
 
     let mean_zncc = inliers.iter().map(|m| m.zncc).sum::<f64>() / inliers.len() as f64;
     let c1 = (t0.x + cam_dx, t0.y + cam_dy);
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if !d_actual.is_finite() || d_actual <= 0.0 {
-        return None;
-    }
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     let confidence = (mean_zncc * (inliers.len() as f64 / 10.0).min(1.0)).clamp(0.0, 1.0);
     Some(ClosedLoopResult {
         d_target,
@@ -1106,13 +1148,11 @@ fn try_target_track(
                 if (bw1 - bw0).abs() <= 0.20 * bw0 {
                     if let Some((cx1, cy1, tw1)) = face_center(&regions, comp_id, stats, slope) {
                         let tw_ok = tw0 <= 10.0 || (tw1 - tw0).abs() <= 0.25 * tw0;
-                        let pos_ok =
-                            (cx1 - p1.x).abs() <= 0.55 * bw0 && (cy1 - p1.y).abs() <= 0.55 * bw0;
-                        if tw_ok && pos_ok {
+                        if tw_ok {
                             let c1 = (cx1, cy1);
-                            let (along_err, cross_err, d_actual) =
-                                decompose_error(d_target, p1, c1, u_hat, v_hat);
-                            if d_actual.is_finite() && d_actual > 0.0 {
+                            if let Some((along_err, cross_err, d_actual)) =
+                                decompose_error(t0, d_target, p1, c1, u_hat, v_hat)
+                            {
                                 return Some(ClosedLoopResult {
                                     d_target,
                                     d_actual,
@@ -1305,10 +1345,7 @@ fn try_target_track(
             return None;
         }
     }
-    let (along_err, cross_err, d_actual) = decompose_error(d_target, p1, c1, u_hat, v_hat);
-    if !d_actual.is_finite() || d_actual <= 0.0 {
-        return None;
-    }
+    let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     Some(ClosedLoopResult {
         d_target,
         d_actual,
@@ -1638,6 +1675,13 @@ mod tests {
         assert!(res.reg_trusted);
         assert_eq!(res.method, "target_track");
         assert!((res.along_err - (-6.0)).abs() < 2.0, "along_err={}", res.along_err);
+
+        // Two connected platforms can pass the outline check even when the
+        // inferred landing is on the other platform, far outside the top.
+        let joined = Block { top_width: 208., bbox: [0, 430, 457, 298], ..t0 };
+        let other = (p1.x + 130., p1.y - 75.);
+        let v_hat = (-u_hat.1, u_hat.0);
+        assert!(decompose_error(&joined, 220., &p1, other, u_hat, v_hat).is_none());
     }
 
     #[test]
@@ -1686,7 +1730,7 @@ mod tests {
         assert_eq!(res.method, "untrusted");
 
         let mut cal = OnlineCalibrator::new(2.61, 18.0);
-        assert!(!cal.admit_closed_loop(JumpDir::Right, &res, 400.0));
+        assert!(cal.admit_closed_loop(JumpDir::Right, &res, 400.0).is_none());
         assert!(cal.samples(JumpDir::Right).is_empty());
     }
 
@@ -1716,6 +1760,54 @@ mod tests {
         );
         let (d_eff3, along3, _) = effective_jump_distance((100.0, 500.0), t0_far, slope);
         assert!((d_eff3 - (along3 + 8.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_timing_needs_agreement_in_both_periods() {
+        let mut cal = OnlineCalibrator::new(2.5, 0.);
+        let sample = |ms| CalibSample {
+            d_actual: 160.,
+            actual_hold_ms: ms,
+            cross_err: 0.,
+            reg_trusted: true,
+        };
+        for ms in [420., 420., 380., 380.] {
+            cal.push(JumpDir::Left, sample(ms));
+        }
+        assert_eq!(cal.predict(JumpDir::Left, 160.), 400.);
+        for ms in [420., 420., 420., 420.] {
+            cal.push(JumpDir::Right, sample(ms));
+        }
+        let adjusted = cal.predict(JumpDir::Right, 160.);
+        assert!(400. < adjusted && adjusted < 416.);
+        assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
+        cal.local_timing = false;
+        assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
+
+        // A perfect fitted line can still make the out-of-range jumps
+        // worse than the existing local prediction. Validate actual timings.
+        let mut prior = OnlineCalibrator::new(2., 0.);
+        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 208., 172., 208.] {
+            prior.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
+        }
+        assert!(!prior.params(JumpDir::Right).promoted);
+        prior.local_timing = false;
+        assert!(prior.try_promote(JumpDir::Right));
+
+        // The first of the 256 observations supports this press, then expires.
+        let mut full = OnlineCalibrator::new(2.61, 18.);
+        full.push(JumpDir::Right, sample(446.04));
+        for _ in 2..MAX_CALIB_SAMPLES {
+            full.push(JumpDir::Right, CalibSample { d_actual: 200., ..sample(540.) });
+        }
+        full.push(JumpDir::Right, sample(446.04));
+        let cl = ClosedLoopResult {
+            d_target: 160., d_actual: 160., along_err: 0., cross_err: 0.,
+            cam_shift: (0., 0.), reg_trusted: true, method: "bg_ncc", confidence: 1.,
+        };
+        let press = full.predict(JumpDir::Right, cl.d_actual);
+        assert!((press - 440.82).abs() < 1e-8);
+        assert_eq!(full.admit_closed_loop(JumpDir::Right, &cl, press), Some((press, false)));
     }
 
     #[test]
@@ -1812,6 +1904,16 @@ mod tests {
         assert!((below - 2.61 * 90.0).abs() < 1e-6);
         let above = cal2.predict(JumpDir::Right, 340.0);
         assert!((above - 2.61 * 340.0).abs() < 1e-6);
+
+        // Check both signs of a nonzero offset, including the exact endpoints.
+        for b in [-24., 24.] {
+            let predict = |d| predict_charge_ms(&DirParams { k: 2.61, b, ..*p }, d, 2.61, 0., &[]);
+            for d in [p.d_min, p.d_max] {
+                assert_eq!(predict(d), 2.61 * d);
+                let span = predict(d + 0.01) - predict(d - 0.01);
+                assert!(span > 0. && span < 0.1);
+            }
+        }
 
         // Case 4: Slope outside +-20% of base_k is rejected.
         let mut cal3 = OnlineCalibrator::new(2.61, 0.0);
