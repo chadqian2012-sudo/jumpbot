@@ -76,23 +76,29 @@ fn predict_charge_ms(
             MIN_SPAN_PX
         };
         let cap = limit.min(0.4 * step * params.k);
-        let correction = |center: f64| {
+        // Anchor the grid to the observed range. Before a fit both bounds are zero.
+        let origin = (params.d_min + params.d_max) * 0.5;
+        let correction = |knot: f64| {
+            let center = origin + knot * step;
             let estimate = |group: &[CalibSample]| {
                 let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
                 let mut lo = group[0].d_actual;
                 let mut hi = lo;
                 let mut total = 0.;
                 for s in group {
-                    let offset = (s.d_actual - center).abs();
+                    let mut offset = ((s.d_actual - origin) / step - knot).abs();
                     let err =
                         (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
-                    let mut w = (1. - offset / step).max(0.);
-                    if !params.promoted {
-                        w = w.sqrt();
+                    if params.promoted {
+                        // The fitted bands are narrower. Give nearby observations
+                        // comparable weight while keeping the same cutoff.
+                        offset = offset.powi(3);
+                    } else {
                         total += err;
                         lo = lo.min(s.d_actual);
                         hi = hi.max(s.d_actual);
                     }
+                    let w = (1. - offset).max(0.).sqrt();
                     sum += w * err;
                     weight += w;
                 }
@@ -116,10 +122,10 @@ fn predict_charge_ms(
                 agreed
             }
         };
-        let pos = d / step;
-        let left = pos.floor() * step;
+        let pos = (d - origin) / step;
+        let left = pos.floor();
         let a = correction(left);
-        hold += a + (correction(left + step) - a) * pos.fract();
+        hold += a + (correction(left + 1.) - a) * (pos - left);
     }
     if !params.promoted {
         return hold;
@@ -1822,6 +1828,8 @@ mod tests {
         };
         let history = [sample(380.), sample(380.), sample(395.)];
         assert!((predict_charge_ms(&fit, 160., 2.4, 0., &history) - 396.).abs() < 1e-8);
+        // Left of the midpoint, 5/8 of the 4 ms correction still applies.
+        assert!((predict_charge_ms(&fit, 150., 2.4, 0., &history) - 373.5).abs() < 1e-8);
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.
