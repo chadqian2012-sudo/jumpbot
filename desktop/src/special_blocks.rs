@@ -615,14 +615,19 @@ fn silver_ring_pair(
                 let bg = row_bg_at(frame, &[], ry0 + y);
                 if (0..3).any(|c| {
                     let at = |x, y| i32::from(pixel(x, y)[c]);
-                    let rim = at(x - 2, y).min(at(x + 2, y)).min(at(x, y - 2)).min(at(x, y + 2));
-                    let peak = rim - at(x, y);
-                    let mixed = at(x, y) - i32::from(bg[c]);
-                    let mut loss = [[at(x - 1, y), at(x + 1, y)], [at(x, y - 1), at(x, y + 1)]]
-                        .map(|[a, b]| (2 * rim - a - b, a.max(b)));
+                    // Estimate the undisturbed level from opposite ends of each axis.
+                    // A shaded edge must not set the reference for the other axis.
+                    let center = at(x, y);
+                    let mixed = center - i32::from(bg[c]);
+                    let mut loss = [(1, 0), (0, 1)].map(|(dx, dy)| {
+                        let (lo, hi) = (at(x - 2 * dx, y - 2 * dy), at(x + 2 * dx, y + 2 * dy));
+                        let (a, b) = (at(x - dx, y - dy), at(x + dx, y + dy));
+                        let rim = (lo + hi + 1) / 2;
+                        (2 * rim - a - b, a.max(b) - lo.min(hi), rim - center)
+                    });
                     loss.sort_unstable();
-                    let [(weak, edge), (strong, _)] = loss;
-                    edge >= rim || strong >= peak || mixed >= strong || mixed <= strong - weak
+                    let [(weak, edge, low), (strong, _, high)] = loss;
+                    edge >= 0 || weak >= low || strong >= high || mixed >= strong || mixed <= strong - weak
                 }) {
                     return true;
                 }
