@@ -73,6 +73,8 @@ fn predict_charge_ms(
     if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
         let limit = 2. * HUBER_DELTA_MS;
+        let residual = |s: &CalibSample| s.actual_hold_ms - (params.k * s.d_actual + params.b);
+        let mut reach = 4.;
         let (mut lo, mut hi) = (history[0].d_actual, history[0].d_actual);
         let (step, bands) = if params.promoted {
             // Tile the measured range from end to end. A fit changing slope alone
@@ -81,7 +83,12 @@ fn predict_charge_ms(
             let bands = (span * base_k / (4. * limit)).floor().max(1.);
             (span / bands, bands)
         } else {
+            // Borrow from farther away only while every observation agrees on the sign.
+            let first = residual(&history[0]);
             for s in history {
+                if first * residual(s) <= 0. {
+                    reach = 2.;
+                }
                 lo = lo.min(s.d_actual);
                 hi = hi.max(s.d_actual);
             }
@@ -90,10 +97,9 @@ fn predict_charge_ms(
         let cap = limit.min(0.4 * step * params.k);
         let correction = |knot: f64| {
             let center = params.d_min + knot * step;
-            // Widen the local sample by at most one interval as evidence grows.
             // A fitted endpoint has neighbours on just one side.
             let scale = if !params.promoted {
-                step / (hi - lo).clamp(step, 2. * step)
+                step / (hi - lo).clamp(step, reach * step)
             } else if knot == 0. || knot == bands {
                 0.5
             } else {
@@ -104,8 +110,7 @@ fn predict_charge_ms(
                 let mut total = 0.;
                 for s in group {
                     let offset = ((s.d_actual - params.d_min) / step - knot).abs() * scale;
-                    let err =
-                        (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
+                    let err = residual(s).clamp(-cap, cap);
                     let w = if params.promoted {
                         (2. * (1. - offset)).clamp(0., 1.).powi(2)
                     } else {
@@ -146,6 +151,8 @@ fn predict_charge_ms(
     hold.clamp(base - margin, base + margin)
 }
 
+const LATERAL_LIMIT_PX: f64 = 8.;
+
 /// E2: Bounded 2D Euclidean lateral off-center takeoff compensation.
 /// Returns `(d_eff, along, cross_vec)`.
 pub(crate) fn effective_jump_distance(
@@ -159,7 +166,7 @@ pub(crate) fn effective_jump_distance(
     let v_hat = (-u_hat.1, u_hat.0);
     let cross_vec = dx * v_hat.0 + dy * v_hat.1;
     let d_eff = if cross_vec.abs() > 1.5 {
-        along.hypot(0.65 * cross_vec).min(along + 8.0)
+        along.hypot(0.65 * cross_vec).min(along + LATERAL_LIMIT_PX)
     } else {
         along
     };
@@ -170,15 +177,17 @@ pub(crate) fn effective_jump_distance(
 pub(crate) struct CalibSample {
     pub d_actual: f64,
     pub actual_hold_ms: f64,
+    pub start_cross: f64,
     pub cross_err: f64,
     pub reg_trusted: bool,
 }
 
 impl ClosedLoopResult {
-    pub(crate) fn sample(&self, actual_hold_ms: f64) -> CalibSample {
+    pub(crate) fn sample(&self, actual_hold_ms: f64, start_cross: f64) -> CalibSample {
         CalibSample {
             d_actual: self.d_actual,
             actual_hold_ms,
+            start_cross,
             cross_err: self.cross_err,
             reg_trusted: self.reg_trusted,
         }
@@ -188,6 +197,7 @@ impl ClosedLoopResult {
 pub(crate) struct OnlineCalibrator {
     base_k: f64,
     base_b: f64,
+    cross_ms_per_px: f64,
     pub(crate) local_timing: bool,
     left: DirParams,
     right: DirParams,
@@ -202,10 +212,11 @@ const HUBER_DELTA_MS: f64 = 8.0;
 const HUBER_ITERS: usize = 8;
 
 impl OnlineCalibrator {
-    pub(crate) fn new(base_k: f64, base_b: f64) -> Self {
+    pub(crate) fn new(base_k: f64, base_b: f64, slope: f64) -> Self {
         Self {
             base_k,
             base_b,
+            cross_ms_per_px: (base_k * slope).clamp(0., 2. * HUBER_DELTA_MS / LATERAL_LIMIT_PX),
             local_timing: true,
             left: DirParams::unpromoted(base_k, base_b),
             right: DirParams::unpromoted(base_k, base_b),
@@ -237,24 +248,48 @@ impl OnlineCalibrator {
         self.estimate(dir, d, self.samples(dir))
     }
 
+    // On the isometric board a turn projects part of the previous miss onto
+    // the new axis. Trust only the fraction of lateral error actually removed
+    // by earlier landings. Reserve one full offset so a single jump cannot enable it.
+    fn lateral_ms(&self, dir: JumpDir, cross: f64) -> f64 {
+        if !self.local_timing {
+            return 0.;
+        }
+        let (mut before, mut after) = (0., LATERAL_LIMIT_PX.powi(2));
+        for sample in self.samples_left.iter().chain(&self.samples_right) {
+            before += sample.start_cross.abs().min(LATERAL_LIMIT_PX).powi(2);
+            after += sample.cross_err.powi(2);
+        }
+        if before <= after {
+            return 0.;
+        }
+        let signed = if dir == JumpDir::Left { cross } else { -cross };
+        self.cross_ms_per_px * signed.clamp(-LATERAL_LIMIT_PX, LATERAL_LIMIT_PX)
+            * (1. - after / before)
+    }
+
+    pub(crate) fn predict_jump(&self, dir: JumpDir, d: f64, cross: f64) -> f64 {
+        self.predict(dir, d) + self.lateral_ms(dir, cross)
+    }
+
     pub(crate) fn admit_closed_loop(
         &mut self,
         dir: JumpDir,
-        res: &ClosedLoopResult,
-        actual_hold_ms: f64,
+        sample: CalibSample,
     ) -> Option<(f64, bool)> {
         // Use the takeoff history before the oldest jump leaves the rolling window.
         let previous = *self.params(dir);
-        let expected = self.predict(dir, res.d_actual);
-        if !self.push(dir, res.sample(actual_hold_ms)) {
+        let lateral = self.lateral_ms(dir, sample.start_cross);
+        let expected = self.predict(dir, sample.d_actual);
+        if !self.push(dir, sample) {
             return None;
         }
         if *self.params(dir) == previous {
-            return Some((expected, false));
+            return Some((expected + lateral, false));
         }
         // Rebase the first residual of a new fit without training on its own landing.
         let (_, history) = self.samples(dir).split_last()?;
-        Some((self.estimate(dir, res.d_actual, history), true))
+        Some((self.estimate(dir, sample.d_actual, history) + lateral, true))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -341,6 +376,7 @@ pub(crate) fn sample_admitted(s: &CalibSample) -> bool {
     s.reg_trusted
         && s.d_actual.is_finite()
         && s.actual_hold_ms.is_finite()
+        && s.start_cross.is_finite()
         && s.cross_err.is_finite()
         && s.cross_err.abs() < 15.0
         && s.d_actual > 20.0
@@ -1749,8 +1785,8 @@ mod tests {
         assert!(!res.reg_trusted);
         assert_eq!(res.method, "untrusted");
 
-        let mut cal = OnlineCalibrator::new(2.61, 18.0);
-        assert!(cal.admit_closed_loop(JumpDir::Right, &res, 400.0).is_none());
+        let mut cal = OnlineCalibrator::new(2.61, 18.0, 0.5774);
+        assert!(cal.admit_closed_loop(JumpDir::Right, res.sample(400.0, 0.)).is_none());
         assert!(cal.samples(JumpDir::Right).is_empty());
     }
 
@@ -1784,13 +1820,28 @@ mod tests {
 
     #[test]
     fn local_timing_needs_agreement_in_both_periods() {
-        let mut cal = OnlineCalibrator::new(2.5, 0.);
+        let mut cal = OnlineCalibrator::new(2.5, 0., 0.5774);
         let sample = |ms| CalibSample {
+            start_cross: 0.,
             d_actual: 160.,
             actual_hold_ms: ms,
             cross_err: 0.,
             reg_trusted: true,
         };
+        // A single landing cannot justify a turn correction. The second jump
+        // must still be labelled from the history available at takeoff.
+        let mut turns = OnlineCalibrator::new(2.5, 0., 0.5);
+        let offset = CalibSample { start_cross: 8., ..sample(400.) };
+        turns.push(JumpDir::Left, offset);
+        assert_eq!(turns.admit_closed_loop(JumpDir::Right, offset), Some((400., false)));
+        assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 405.);
+        assert_eq!(turns.predict_jump(JumpDir::Right, 160., 8.), 395.);
+        turns.local_timing = false;
+        assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
+        turns.local_timing = true;
+        turns.push(JumpDir::Right, CalibSample { cross_err: 8., ..sample(400.) });
+        assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
+
         for ms in [420., 420., 380., 380.] {
             cal.push(JumpDir::Left, sample(ms));
         }
@@ -1823,7 +1874,7 @@ mod tests {
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.
-        let mut prior = OnlineCalibrator::new(2., 0.);
+        let mut prior = OnlineCalibrator::new(2., 0., 0.5774);
         for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 208., 172., 208.] {
             prior.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
         }
@@ -1833,14 +1884,14 @@ mod tests {
 
         // At either endpoint the proposed fit would lose the local correction.
         for edge in [120., 240.] {
-            let mut boundary = OnlineCalibrator::new(2.61, 18.);
+            let mut boundary = OnlineCalibrator::new(2.61, 18., 0.5774);
             for d in [120., 240., 120., 240., 120., 240., 120., 240., edge, 180., 180., 180.] {
                 boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + 52.) });
             }
             assert!(!boundary.params(JumpDir::Right).promoted);
         }
 
-        let mut sparse = OnlineCalibrator::new(2.5, 0.);
+        let mut sparse = OnlineCalibrator::new(2.5, 0., 0.5774);
         for d in [100., 340.] {
             sparse.push(JumpDir::Left, CalibSample { d_actual: d, ..sample(2.5 * d + 16.) });
         }
@@ -1849,7 +1900,7 @@ mod tests {
         }
 
         // The first of the 256 observations supports this press, then expires.
-        let mut full = OnlineCalibrator::new(2.61, 18.);
+        let mut full = OnlineCalibrator::new(2.61, 18., 0.5774);
         full.push(JumpDir::Right, sample(446.04));
         for _ in 2..MAX_CALIB_SAMPLES {
             full.push(JumpDir::Right, CalibSample { d_actual: 200., ..sample(540.) });
@@ -1861,7 +1912,7 @@ mod tests {
         };
         let press = full.predict(JumpDir::Right, cl.d_actual);
         assert!((press - 440.82).abs() < 1e-8);
-        assert_eq!(full.admit_closed_loop(JumpDir::Right, &cl, press), Some((press, false)));
+        assert_eq!(full.admit_closed_loop(JumpDir::Right, cl.sample(press, 0.)), Some((press, false)));
     }
 
     #[test]
@@ -1869,13 +1920,14 @@ mod tests {
         assert_eq!(JumpDir::from_points(200.0, 120.0), JumpDir::Left);
         assert_eq!(JumpDir::from_points(200.0, 320.0), JumpDir::Right);
 
-        let mut cal = OnlineCalibrator::new(2.61, 0.0);
+        let mut cal = OnlineCalibrator::new(2.61, 0.0, 0.5774);
         // Train Right to k=2.85, b=20.0; keep Left unpromoted.
         for i in 0..15 {
             let d = 140.0 + (i % 8) as f64 * 14.0;
             assert!(cal.push(
                 JumpDir::Right,
                 CalibSample {
+                    start_cross: 0.,
                     d_actual: d,
                     actual_hold_ms: 2.85 * d + 20.0,
                     cross_err: 1.0,
@@ -1896,6 +1948,7 @@ mod tests {
             let d = 120.0 + i as f64 * 15.0;
             let t = 2.75 * d + 12.0;
             samples.push(CalibSample {
+                start_cross: 0.,
                 d_actual: d,
                 actual_hold_ms: t,
                 cross_err: 0.5,
@@ -1913,7 +1966,7 @@ mod tests {
 
     #[test]
     fn chronological_holdout_promotion_gate_passes_and_rejects_and_checks_coverage() {
-        let mut cal = OnlineCalibrator::new(2.61, 0.0);
+        let mut cal = OnlineCalibrator::new(2.61, 0.0, 0.5774);
 
         // A better extrapolated line gives no benefit when every holdout uses the baseline.
         for i in 0..15 {
@@ -1922,6 +1975,7 @@ mod tests {
             cal.push(
                 JumpDir::Left,
                 CalibSample {
+                    start_cross: 0.,
                     d_actual: d,
                     actual_hold_ms: 2.80 * d + 24.0 + jitter,
                     cross_err: 0.0,
@@ -1932,12 +1986,13 @@ mod tests {
         assert!(!cal.params(JumpDir::Left).promoted);
 
         // Case 2: Clear systematic bias (+24 ms, k=2.80) -> PASS promotion.
-        let mut cal2 = OnlineCalibrator::new(2.61, 0.0);
+        let mut cal2 = OnlineCalibrator::new(2.61, 0.0, 0.5774);
         for i in 0..15 {
             let d = 150.0 + (i % 8) as f64 * 12.0;
             cal2.push(
                 JumpDir::Right,
                 CalibSample {
+                    start_cross: 0.,
                     d_actual: d,
                     actual_hold_ms: 2.80 * d + 24.0,
                     cross_err: 2.0,
@@ -1970,12 +2025,13 @@ mod tests {
         }
 
         // Case 4: Slope outside +-20% of base_k is rejected.
-        let mut cal3 = OnlineCalibrator::new(2.61, 0.0);
+        let mut cal3 = OnlineCalibrator::new(2.61, 0.0, 0.5774);
         for i in 0..15 {
             let d = 150.0 + (i % 8) as f64 * 12.0;
             cal3.push(
                 JumpDir::Right,
                 CalibSample {
+                    start_cross: 0.,
                     d_actual: d,
                     actual_hold_ms: 3.50 * d, // > 1.20 * 2.61
                     cross_err: 0.0,

@@ -641,9 +641,11 @@ impl ResidualAgent {
         dir: JumpDir,
         cl: &ClosedLoopResult,
         actual_hold_ms: f64,
+        start_cross: f64,
         features: [f64; IN_DIM],
     ) -> Option<PromotionOutcome> {
-        let (physics_hold_ms, refitted) = calibrator.admit_closed_loop(dir, cl, actual_hold_ms)?;
+        let (physics_hold_ms, refitted) =
+            calibrator.admit_closed_loop(dir, cl.sample(actual_hold_ms, start_cross))?;
         if refitted {
             *self = Self::new(self.seed);
         }
@@ -911,13 +913,13 @@ mod tests {
     fn observe_landing_rejects_bad_samples_and_resets_on_range_change() {
         let mut agent = ResidualAgent::default();
         let dir = JumpDir::Right;
-        let mut calibrator = OnlineCalibrator::new(2.0, 0.0);
+        let mut calibrator = OnlineCalibrator::new(2.0, 0.0, 0.5774);
         let mut cl = ClosedLoopResult {
             d_target: 100.0, d_actual: 100.0, along_err: 0.0, cross_err: 15.0,
             cam_shift: (0.0, 0.0), reg_trusted: true, method: "dot_truth", confidence: 1.0,
         };
         let features = [0.0; IN_DIM];
-        assert!(agent.observe_landing(&mut calibrator, dir, &cl, 224.0, features).is_none());
+        assert!(agent.observe_landing(&mut calibrator, dir, &cl, 224.0, 0., features).is_none());
         assert!(calibrator.samples(dir).is_empty());
         assert_eq!(agent.history_len(), 0);
 
@@ -926,7 +928,7 @@ mod tests {
         // validate the first fit, then expanding its range makes 172 interior.
         for d in [172., 172., 172., 172., 100., 100., 100., 100., 208., 136., 136., 136., 208.] {
             cl.d_actual = d;
-            agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
+            agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, 0., features);
         }
         let previous = *calibrator.params(dir);
         assert!(previous.promoted);
@@ -935,7 +937,7 @@ mod tests {
 
         cl.method = "target_track";
         cl.d_actual = 172.0;
-        let first = agent.observe_landing(&mut calibrator, dir, &cl, 368.0, features).unwrap();
+        let first = agent.observe_landing(&mut calibrator, dir, &cl, 368.0, 0., features).unwrap();
         assert!(!first.evaluated);
         assert_eq!(first.sample_count, 1);
         assert_eq!(*calibrator.params(dir), crate::closed_loop::DirParams { d_max: 208.0, ..previous });

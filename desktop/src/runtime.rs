@@ -923,7 +923,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     records.resync(Some(0));
     let mut score_sim = 0i32;
 
-    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"));
+    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"), slope);
     let mut residual_agent = ResidualAgent::default();
     let mut mlp_holdout_evaluations = 0;
 
@@ -1044,7 +1044,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
             let dir = JumpDir::from_points(p0.x, t0.x);
             let phys_hold = calibrator
-                .predict(dir, d_eff)
+                .predict_jump(dir, d_eff, cross_vec)
                 .clamp(min_ms, max_ms);
             let sx = (f.width as f64 / 553.0).max(1e-6);
             let sy = (f.height as f64 / 1050.0).max(1e-6);
@@ -1118,7 +1118,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cl_bg, cfg);
                 if landed_ok {
                     let outcome =
-                        residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat);
+                        residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat);
                     mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
                 }
             }
@@ -1458,7 +1458,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
 
         let diag = vision.last_target_diag().cloned();
         let (d_eff, _, cross_vec) = effective_jump_distance((p0.x, p0.y), (t0.x, t0.y), slope);
-        let phys_hold = calibrator.predict(dir, d_eff).clamp(min_ms, max_ms);
+        let phys_hold = calibrator.predict_jump(dir, d_eff, cross_vec).clamp(min_ms, max_ms);
         let detected_bonus = vision.last_target_bonus_points();
         let feat_pred = build_features(&ResidualFeatureInput {
             d_eff,
@@ -1554,7 +1554,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             );
             if landed_ok {
                 let outcome =
-                    residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat_pred);
+                    residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat_pred);
                 mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
             }
         }

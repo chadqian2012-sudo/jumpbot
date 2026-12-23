@@ -17,8 +17,7 @@ use crate::{
     runtime::{annotated, JumpTiming},
     screen::{CaptureRows, Screen, ScreenState},
     vision::{
-        axis_components, points_close, ripple_ring_score, Aim, Block, Detection, Piece,
-        TargetDiagnostics, Vision,
+        points_close, ripple_ring_score, Aim, Block, Detection, Piece, TargetDiagnostics, Vision,
     },
     Config, Frame, Result,
 };
@@ -1199,7 +1198,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut ema = 0.;
     let mut previous_confirm: Option<ConfirmRecord> = None;
     let mut ripple_wait_start: Option<Instant> = None;
-    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"));
+    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"), cfg.f("axis_slope"));
     let mut residual_agent = ResidualAgent::default();
     let mut attempts = 0;
     let retry_limit = cfg.i("detect_retry_limit");
@@ -1567,12 +1566,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ripple_score
             }
         };
-        let (_, along_dist, cross) =
-            axis_components(t.x - aim.piece.0, t.y - aim.piece.1, cfg.f("axis_slope"));
+        let (d_eff, along_dist, cross_vec) =
+            effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
         if along_dist <= 0.
             || along_dist < cfg.f("min_jump_dist_ratio") * f.width as f64 * 0.4
             || along_dist > cfg.f("max_jump_dist_ratio") * f.width as f64
-            || cross / along_dist.abs().max(1.) > cfg.f("axis_max_cross_ratio") + 0.20
+            || cross_vec.abs() / along_dist.max(1.) > cfg.f("axis_max_cross_ratio") + 0.20
         {
             attempts += 1;
             if attempts >= retry_limit {
@@ -1586,12 +1585,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         }
-        let (d_eff, _along, cross_vec) =
-            effective_jump_distance(aim.piece, aim.target, cfg.f("axis_slope"));
         let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
         let (dist, phys_hold) =
             if !o.calibrate && !o.bias_sweep && (calibrator.local_timing || calibrator.params(dir).promoted) {
-                (d_eff, calibrator.predict(dir, d_eff))
+                (d_eff, calibrator.predict_jump(dir, d_eff, cross_vec))
             } else {
                 timing.distance_and_hold(t, d_eff, ema)
             };
@@ -1803,10 +1800,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let measured = closed_loop.as_ref().filter(|cl| cl.reg_trusted);
         let eligible = closed_loop
             .as_ref()
-            .filter(|cl| sample_admitted(&cl.sample(actual_hold_ms)));
+            .filter(|cl| sample_admitted(&cl.sample(actual_hold_ms, cross_vec)));
         if !o.calibrate && !o.bias_sweep {
             if let Some(cl) = &closed_loop {
-                residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, features);
+                residual_agent.observe_landing(&mut calibrator, dir, cl, actual_hold_ms, cross_vec, features);
             }
         }
         if o.save_debug {
