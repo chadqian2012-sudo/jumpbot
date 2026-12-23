@@ -2556,7 +2556,14 @@ fn inset_disc(
         if b - a < gap {
             return None;
         }
-        (l as f64 + (a + b) as f64 * 0.5, b - a + 1)
+        // A slot can split the rim before an ellipse can be fitted. Do not
+        // fall back to the cabinet corner when the visible hub lacks support.
+        let x = l as f64 + (a + b) as f64 * 0.5;
+        let hub = Block { x, ..block.clone() };
+        if !landing_supported(frame, row_bg, &hub, piece.y - (piece.x - x).abs() * slope) {
+            return Some((hub, true));
+        }
+        (x, b - a + 1)
     } else {
         (block.x, 1)
     };
@@ -2587,16 +2594,18 @@ fn inset_disc(
         return None;
     }
     // A resized slit may no longer match the background. Unlike a spindle
-    // highlight, it splits the same column across the entire hub.
+    // highlight, it splits a column even if one row blends into a flank.
     let split = || {
         let (cx, cy) = (x.round() as usize, y.round() as usize);
         let l = cx.saturating_sub(gap);
         let r = (cx + gap).min(frame.width - 1);
         (x.floor() as usize..=x.ceil() as usize).any(|col| {
-            (cy.saturating_sub(gap)..=(cy + gap).min(frame.height - 1)).all(|row| {
-                let line = &pixels[row * frame.width..];
-                bg_dist(line[col], line[l]) > 4 && bg_dist(line[col], line[r]) > 4
-            })
+            (cy.saturating_sub(gap)..=(cy + gap).min(frame.height - 1))
+                .filter(|&row| {
+                    let line = &pixels[row * frame.width..];
+                    bg_dist(line[col], line[l]) <= 4 || bg_dist(line[col], line[r]) <= 4
+                })
+                .nth(1).is_none()
         })
     };
     let obscured = cabinet && (!landing_supported(frame, row_bg, block, axis_y) || split());
