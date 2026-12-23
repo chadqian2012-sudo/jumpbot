@@ -276,12 +276,11 @@ impl OnlineCalibrator {
         }
         let (train, holdout) = samples.split_at(n * 2 / 3);
 
-        let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line_with_bounds(train) else {
+        let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line(train) else {
             return false;
         };
         if !((0.80 * self.base_k..=1.20 * self.base_k).contains(&k_cand)
-            && (-120.0..=120.0).contains(&b_cand)
-            && (d_max - d_min) >= MIN_SPAN_PX)
+            && (-120.0..=120.0).contains(&b_cand))
         {
             return false;
         }
@@ -337,71 +336,49 @@ fn rmse_on(samples: &[CalibSample], mut pred: impl FnMut(f64) -> f64) -> f64 {
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
-    values.sort_unstable_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
+    let n = values.len();
+    let (lower, mid, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        *mid
     } else {
-        0.5 * (values[mid - 1] + values[mid])
+        0.5 * (lower.iter().copied().max_by(f64::total_cmp).unwrap() + *mid)
     }
 }
 
-pub(crate) fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64)> {
-    fit_robust_line_with_bounds(samples).map(|(k, b, _, _)| (k, b))
-}
-
-fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
-    let valid: Vec<(f64, f64)> = samples
+fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
+    let mut inliers: Vec<_> = samples
         .iter()
-        .filter(|s| sample_admitted(s))
         .map(|s| (s.d_actual, s.actual_hold_ms))
         .collect();
-    let n = valid.len();
-    if n < 4 {
-        return None;
-    }
-    let mut d_min_all = f64::INFINITY;
-    let mut d_max_all = f64::NEG_INFINITY;
-    for &(d, _) in &valid {
-        d_min_all = d_min_all.min(d);
-        d_max_all = d_max_all.max(d);
-    }
-    if d_max_all - d_min_all < MIN_SPAN_PX {
-        return None;
-    }
 
-    // Step 1: Robust initial line via Theil-Sen median slope & intercept.
-    let mut slopes = Vec::with_capacity((n * (n - 1)) / 2);
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let dd = valid[j].0 - valid[i].0;
+    // Only admitted observations enter the fit. Check the span after excluding outliers.
+    let n = inliers.len();
+    let mut scratch = Vec::with_capacity(n * (n - 1) / 2);
+    for (i, &(d, t)) in inliers.iter().enumerate() {
+        for &(next_d, next_t) in &inliers[i + 1..] {
+            let dd = next_d - d;
             if dd.abs() >= 5.0 {
-                slopes.push((valid[j].1 - valid[i].1) / dd);
+                scratch.push((next_t - t) / dd);
             }
         }
     }
-    if slopes.is_empty() {
+    if scratch.is_empty() {
         return None;
     }
-    let mut k = median_f64(&mut slopes);
-    let mut intercepts: Vec<f64> = valid.iter().map(|&(d, t)| t - k * d).collect();
-    let mut b = median_f64(&mut intercepts);
-
-    // Step 2: Residuals and MAD.
-    let mut residuals: Vec<f64> = valid.iter().map(|&(d, t)| t - (k * d + b)).collect();
-    let mut res_copy = residuals.clone();
-    let med_r = median_f64(&mut res_copy);
-    let mut abs_dev: Vec<f64> = residuals.iter().map(|&r| (r - med_r).abs()).collect();
-    let mad = 1.4826 * median_f64(&mut abs_dev);
+    let mut k = median_f64(&mut scratch);
+    scratch.clear();
+    scratch.extend(inliers.iter().map(|&(d, t)| t - k * d));
+    let mut b = median_f64(&mut scratch);
+    let residual = |(d, t): (f64, f64)| t - (k * d + b);
+    scratch.clear();
+    scratch.extend(inliers.iter().copied().map(residual));
+    let med_r = median_f64(&mut scratch);
+    for r in &mut scratch {
+        *r = (*r - med_r).abs();
+    }
+    let mad = 1.4826 * median_f64(&mut scratch);
     let gate = 3.0 * mad.max(4.0);
-
-    // Step 3: 3xMAD outlier exclusion.
-    let inliers: Vec<(f64, f64)> = valid
-        .iter()
-        .zip(residuals.iter())
-        .filter(|(_, &r)| (r - med_r).abs() <= gate)
-        .map(|(&pt, _)| pt)
-        .collect();
+    inliers.retain(|&pt| (residual(pt) - med_r).abs() <= gate);
     if inliers.len() < 4 {
         return None;
     }
@@ -415,8 +392,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
         return None;
     }
 
-    // Step 4: Huber IRLS (8 iterations, delta = 8.0 ms).
-    residuals.resize(inliers.len(), 0.0);
+    // Reuse the median workspace for the Huber weights.
     for iter in 0..HUBER_ITERS {
         let mut sw = 0.0;
         let mut sw_d = 0.0;
@@ -428,7 +404,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
                 let r = (t - (k * d + b)).abs();
                 (HUBER_DELTA_MS / r.max(1e-9)).min(1.0)
             };
-            residuals[idx] = w;
+            scratch[idx] = w;
             sw += w;
             sw_d += w * d;
             sw_t += w * t;
@@ -440,7 +416,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
         let mean_t = sw_t / sw;
         let mut sdd = 0.0;
         let mut sdt = 0.0;
-        for (&(d, t), &w) in inliers.iter().zip(residuals.iter()) {
+        for (&(d, t), &w) in inliers.iter().zip(&scratch) {
             let dd = d - mean_d;
             sdd += w * dd * dd;
             sdt += w * dd * (t - mean_t);
@@ -1901,7 +1877,7 @@ mod tests {
         samples[3].actual_hold_ms += 250.0;
         samples[9].actual_hold_ms -= 180.0;
 
-        let (k, b) = fit_robust_line(&samples).expect("fit should succeed");
+        let (k, b, _, _) = fit_robust_line(&samples).expect("fit should succeed");
         assert!((k - 2.75).abs() < 0.01, "k={k}");
         assert!((b - 12.0).abs() < 1.0, "b={b}");
     }
