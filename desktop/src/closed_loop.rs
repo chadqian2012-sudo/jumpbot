@@ -90,7 +90,7 @@ fn predict_charge_ms(
             // Include its neighbour to cover two intervals, as in the interior.
             let scale = if knot == 0. || knot == bands { 0.5 } else { 1. };
             let estimate = |group: &[CalibSample]| {
-                let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
+                let (mut sum, mut weight) = (0., 0.25);
                 let mut total = 0.;
                 for s in group {
                     let offset = ((s.d_actual - params.d_min) / step - knot).abs();
@@ -105,10 +105,13 @@ fn predict_charge_ms(
                     sum += w * err;
                     weight += w;
                 }
-                // Before fitting, interpolate between observed distances only.
-                // The two periods share the span but estimate the bias independently.
-                if hi - lo > step && (lo..=hi).contains(&center) {
-                    sum += total / group.len() as f64;
+                // Before fitting, a period's mean and the neutral prior each count
+                // for a quarter sample. Fade the mean beyond the observed span.
+                if hi - lo > step {
+                    let outside = (lo - center).max(center - hi);
+                    let prior = 0.25 * (2. - outside / step).clamp(0., 1.);
+                    sum += prior * (total / group.len() as f64);
+                    weight += prior;
                 }
                 sum / weight
             };
@@ -303,15 +306,20 @@ impl OnlineCalibrator {
             let (old, new) = (error(cur_params), error(&candidate));
             current += old;
             proposed += new;
-            // A better overall fit must not make newly covered jumps worse.
-            if cur_params.promoted && !(cur_params.d_min..=cur_params.d_max).contains(&s.d_actual) {
+            // Check changes of coverage separately. Even a first fit can lose
+            // useful local estimates where it switches back to the baseline.
+            if !(d_min..=d_max).contains(&s.d_actual)
+                || cur_params.promoted && !(cur_params.d_min..=cur_params.d_max).contains(&s.d_actual)
+            {
                 outside += new - old;
             }
         }
         let rmse_cur = (current / holdout.len() as f64).sqrt();
         let rmse_cand = (proposed / holdout.len() as f64).sqrt();
-        if outside <= 0. && rmse_cur.is_finite()
-            && rmse_cand <= 0.90 * rmse_cur && rmse_cur - rmse_cand >= 1.0
+        if outside <= 0.
+            && rmse_cur.is_finite()
+            && rmse_cand <= 0.90 * rmse_cur
+            && rmse_cur - rmse_cand >= 1.0
         {
             *cur_params = candidate;
             return true;
