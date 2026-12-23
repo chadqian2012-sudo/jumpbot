@@ -64,7 +64,7 @@ pub fn asset_dir() -> PathBuf {
     // Cargo can run tests outside the checkout when CARGO_TARGET_DIR is set.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR");
     dir.ancestors()
-        .chain(manifest.as_deref().and_then(|p| Path::new(p).parent()))
+        .chain(manifest.iter().flat_map(|p| Path::new(p).ancestors()))
         .find(|&p| {
             (p == dir || p.join("desktop/Cargo.toml").is_file()) && p.join("templates").is_dir()
         })
