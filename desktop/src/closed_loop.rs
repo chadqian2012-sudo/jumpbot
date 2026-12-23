@@ -69,17 +69,21 @@ fn predict_charge_ms(
     if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
         let limit = 2. * HUBER_DELTA_MS;
-        let step = if params.promoted {
+        let (step, bands) = if params.promoted {
             // Tile the measured range from end to end. A fit changing slope alone
             // must not move the observations into different bands.
             let span = params.d_max - params.d_min;
-            span / (span * base_k / (4. * limit)).floor().max(1.)
+            let bands = (span * base_k / (4. * limit)).floor().max(1.);
+            (span / bands, bands)
         } else {
-            MIN_SPAN_PX
+            (MIN_SPAN_PX, 0.)
         };
         let cap = limit.min(0.4 * step * params.k);
         let correction = |knot: f64| {
             let center = params.d_min + knot * step;
+            // An endpoint has only one adjacent interval in the fitted range.
+            // Include its neighbour to cover two intervals, as in the interior.
+            let scale = if knot == 0. || knot == bands { 0.5 } else { 1. };
             let estimate = |group: &[CalibSample]| {
                 let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
                 let mut lo = group[0].d_actual;
@@ -89,16 +93,14 @@ fn predict_charge_ms(
                     let offset = ((s.d_actual - params.d_min) / step - knot).abs();
                     let err =
                         (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
-                    let mut w = (1. - offset).max(0.);
-                    if params.promoted {
-                        // Give the nearest knot full weight and taper the other.
-                        w = (2. * w).min(1.).powi(2);
+                    let w = if params.promoted {
+                        (2. * (1. - offset * scale)).clamp(0., 1.).powi(2)
                     } else {
-                        w = w.sqrt();
                         total += err;
                         lo = lo.min(s.d_actual);
                         hi = hi.max(s.d_actual);
-                    }
+                        (1. - offset).max(0.).sqrt()
+                    };
                     sum += w * err;
                     weight += w;
                 }
