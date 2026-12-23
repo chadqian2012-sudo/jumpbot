@@ -2397,11 +2397,9 @@ fn visible_bottle_lid(
     None
 }
 
-// Reject visible cuts through the face. For an unbroken top, keep the longest
-// flat chord so we can distinguish a platform from a wall after checking marks.
-fn intact_top_chord(
-    frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64, partial: bool,
-) -> Option<std::ops::Range<usize>> {
+// A horizontal break wider than the first chord of an intact ellipse
+// exposes the wall or cuts through the landing surface. Keep solid, unclipped flat tops.
+fn has_cut_face(frame: &Frame, mask: &[u8], row_bg: &[u8], block: &Block, slope: f64, partial: bool) -> bool {
     let [left, top, width, height] = block.bbox.map(|v| v as usize);
     let right = left + width;
     let depth = (2. * frame.height as f64 / 1050.).round().max(1.) as usize;
@@ -2414,7 +2412,6 @@ fn intact_top_chord(
     let span = if partial { block.top_width } else { block.top_width.min(width as f64) };
     let half_face = (0.5 * span * slope).floor() as usize;
     let end = height.saturating_sub(half_face).min((width as f64 * slope).ceil() as usize);
-    let mut chord = 0..0;
     for y in top.max(depth)..top + end {
         let row = y * frame.width;
         let above = row - depth * frame.width;
@@ -2427,19 +2424,17 @@ fn intact_top_chord(
                 || bg_dist(pixels[above + x], pixels[row + x]) <= 8
             {
                 start = x + step;
-            } else if (x - start) as f64 > max_chord {
-                if y > top + depth || left == 0 || right == frame.width
-                    || bg_dist(pixels[row + x], pixels[row + start]) > 8
-                {
-                    return None;
-                }
-                if x + 1 - start > chord.len() {
-                    chord = start..x + 1;
-                }
+            } else if (x - start) as f64 > max_chord
+                && (y > top + depth
+                    || left == 0
+                    || right == frame.width
+                    || bg_dist(pixels[row + x], pixels[row + start]) > 8)
+            {
+                return true;
             }
         }
     }
-    Some(chord)
+    false
 }
 
 fn marker_size(rx: f64, ry: f64, scale_x: f64, slope: f64) -> bool {
@@ -3129,9 +3124,9 @@ fn find_target(
         chosen.y = cy;
         return aim_bottle_cap(&chosen, chosen_strict);
     }
-    let Some(chord) = intact_top_chord(frame, block_mask, row_bg, &chosen, slope, partial) else {
+    if has_cut_face(frame, block_mask, row_bg, &chosen, slope, partial) {
         return Ok(TargetSelection::Ambiguous);
-    };
+    }
     // Detached left cast shadow of a bottle.
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
@@ -3210,15 +3205,19 @@ fn find_target(
     let missing_tip = top[apex] == 0;
     let dx = (chosen.x - piece.x).abs();
     let axis_y = piece.y - dx * slope;
-    // A short fit can also come from a curved rim. A flat panel spans
-    // its width on the first row, allowing the usual small mask gaps.
-    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+    // A wall spans the first row even with small mask gaps. For a shallow
+    // remnant, project the whole panel's midpoint instead of a fitted corner.
+    let tall_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64 && misses_axis(&chosen);
+    let mid_x = bx as f64 + (width - 1.) * 0.5;
+    let shallow_wall = width * slope > bh as f64
+        && piece.y - (mid_x - piece.x).abs() * slope + (gap as f64) < by as f64;
+    let flat_wall = (tall_wall || shallow_wall)
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
-    let mut needs_marker = selected.degenerate
-        || ((flat_wall || one_sided) && misses_axis(&chosen))
+    let mut needs_marker = selected.degenerate || flat_wall
+        || (one_sided && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
         || (separate && (model == "ellipse" || centered_column)
             && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
@@ -3658,12 +3657,7 @@ fn find_target(
             }
         }
     }
-    // A surviving corner can fit the jump axis even when the entire face is
-    // missing. Check the midpoint of the full chord and keep confirmed dots.
-    let mid = (chord.start + chord.end) as f64 * 0.5 - 0.5;
-    let shallow_wall = chord.len() as f64 * slope > bh as f64
-        && piece.y - (mid - piece.x).abs() * slope + (gap as f64) < by as f64;
-    if (needs_marker || shallow_wall) && chosen.dot.is_none() {
+    if needs_marker && chosen.dot.is_none() {
         // A clipped rim can leave a tip too narrow to overhang the near flank.
         // Only test the rings if that flank falls short of the projected center.
         let clipped_rim = selected.degenerate && !selected.halo_stripped
