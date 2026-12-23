@@ -148,9 +148,8 @@ impl Game<'_> {
             let choice = Window::find(self.c, self.o.background)?;
             let missing = choice.selected.is_none() && !choice.multiple;
             // A minimized or temporarily untitled game still owns its handle.
-            // Its disappearance from the list must not activate another game.
             self.observed_window
-                .take_if(|(generation, old)| *generation != g || !old.same_instance_exists());
+                .take_if(|(_, old)| !old.same_instance_exists());
             if !missing {
                 wait = now;
             }
@@ -159,15 +158,14 @@ impl Game<'_> {
                 let Ok(guard) = self.ctl.guard(g, false) else {
                     continue;
                 };
-                let arrived = self.observed_window.is_none();
+                // Resume may request focus once for the same instance, never for a different one.
+                let observed = self.observed_window.as_ref();
+                let same = observed.filter(|(_, old)| (old.hwnd, old.pid) == (w.hwnd, w.pid));
+                let arrived = observed.is_none() || same.is_some_and(|(last, _)| *last != g);
                 let foreground = self.o.background
                     || w.is_foreground()
                     || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
-                if self
-                    .observed_window
-                    .as_ref()
-                    .is_none_or(|(_, old)| foreground && !same_window(old, &w))
-                {
+                if arrived || (foreground && same.is_none()) {
                     self.observed_window = Some((g, w.clone()));
                 }
                 drop(guard);
@@ -1333,9 +1331,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 "acquiring",
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
             );
-            let button = (session, dead);
-            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == button)
-            {
+            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == dead) {
                 *repeats += 1;
                 if *repeats >= retry_limit {
                     return Err("开始/重玩按钮持续未消失".into());
@@ -1352,7 +1348,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         if !dead {
                             finished_board = None;
                         }
-                        pressed_button = Some((button, 0_i64));
+                        pressed_button = Some((dead, 0_i64));
                         score_window = Some(session);
                         attempts = 0;
                         records.resync(None);
