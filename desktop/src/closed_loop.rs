@@ -68,37 +68,37 @@ fn predict_charge_ms(
     let mut hold = params.k * d + params.b;
     if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
-        // Four correction limits between knots keep at least half of a fitted line's slope.
         let limit = 2. * HUBER_DELTA_MS;
         let step = if params.promoted {
-            4. * limit / params.k
+            // Tile the measured range from end to end. A fit changing slope alone
+            // must not move the observations into different bands.
+            let span = params.d_max - params.d_min;
+            span / (span * base_k / (4. * limit)).floor().max(1.)
         } else {
             MIN_SPAN_PX
         };
         let cap = limit.min(0.4 * step * params.k);
-        // Anchor the grid to the observed range. Before a fit both bounds are zero.
-        let origin = (params.d_min + params.d_max) * 0.5;
         let correction = |knot: f64| {
-            let center = origin + knot * step;
+            let center = params.d_min + knot * step;
             let estimate = |group: &[CalibSample]| {
                 let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
                 let mut lo = group[0].d_actual;
                 let mut hi = lo;
                 let mut total = 0.;
                 for s in group {
-                    let mut offset = ((s.d_actual - origin) / step - knot).abs();
+                    let offset = ((s.d_actual - params.d_min) / step - knot).abs();
                     let err =
                         (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
+                    let mut w = (1. - offset).max(0.);
                     if params.promoted {
-                        // The fitted bands are narrower. Give nearby observations
-                        // comparable weight while keeping the same cutoff.
-                        offset = offset.powi(3);
+                        // Give the nearest knot full weight and taper the other.
+                        w = (2. * w).min(1.).powi(2);
                     } else {
+                        w = w.sqrt();
                         total += err;
                         lo = lo.min(s.d_actual);
                         hi = hi.max(s.d_actual);
                     }
-                    let w = (1. - offset).max(0.).sqrt();
                     sum += w * err;
                     weight += w;
                 }
@@ -122,10 +122,10 @@ fn predict_charge_ms(
                 agreed
             }
         };
-        let pos = (d - origin) / step;
+        let pos = (d - params.d_min) / step;
         let left = pos.floor();
         let a = correction(left);
-        hold += a + (correction(left + 1.) - a) * (pos - left);
+        hold += a + (correction(left + 1.) - a) * pos.fract();
     }
     if !params.promoted {
         return hold;
@@ -1828,8 +1828,8 @@ mod tests {
         };
         let history = [sample(380.), sample(380.), sample(395.)];
         assert!((predict_charge_ms(&fit, 160., 2.4, 0., &history) - 396.).abs() < 1e-8);
-        // Left of the midpoint, 5/8 of the 4 ms correction still applies.
-        assert!((predict_charge_ms(&fit, 150., 2.4, 0., &history) - 373.5).abs() < 1e-8);
+        // Four 30 px intervals. Halfway to the next knot only 2 ms remain.
+        assert!((predict_charge_ms(&fit, 145., 2.4, 0., &history) - 362.).abs() < 1e-8);
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.
