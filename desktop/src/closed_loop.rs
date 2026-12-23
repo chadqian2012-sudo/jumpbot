@@ -90,7 +90,7 @@ fn predict_charge_ms(
             // Include its neighbour to cover two intervals, as in the interior.
             let scale = if knot == 0. || knot == bands { 0.5 } else { 1. };
             let estimate = |group: &[CalibSample]| {
-                let (mut sum, mut weight) = (0., 0.25);
+                let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
                 let mut total = 0.;
                 for s in group {
                     let offset = ((s.d_actual - params.d_min) / step - knot).abs();
@@ -105,13 +105,12 @@ fn predict_charge_ms(
                     sum += w * err;
                     weight += w;
                 }
-                // Before fitting, a period's mean and the neutral prior each count
-                // for a quarter sample. Fade the mean beyond the observed span.
+                // Before fitting, fade each period's mean to zero at the
+                // observed limits. Repeated distances alone give no trend.
                 if hi - lo > step {
-                    let outside = (lo - center).max(center - hi);
-                    let prior = 0.25 * (2. - outside / step).clamp(0., 1.);
-                    sum += prior * (total / group.len() as f64);
-                    weight += prior;
+                    let margin = (center - lo).min(hi - center);
+                    let support = (margin / step).clamp(0., 1.);
+                    sum += support * (total / group.len() as f64);
                 }
                 sum / weight
             };
@@ -298,7 +297,11 @@ impl OnlineCalibrator {
         // the observations available before that landing.
         let (mut current, mut proposed, mut outside) = (0., 0., 0.);
         for (i, s) in holdout.iter().enumerate() {
-            let history = if self.local_timing { &samples[..train.len() + i] } else { &[] };
+            let history = if self.local_timing {
+                &samples[..train.len() + i]
+            } else {
+                &[]
+            };
             let error = |params: &DirParams| {
                 let ms = predict_charge_ms(params, s.d_actual, self.base_k, self.base_b, history);
                 (s.actual_hold_ms - ms).powi(2)
