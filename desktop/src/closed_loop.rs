@@ -43,6 +43,10 @@ pub(crate) struct DirParams {
 }
 
 impl DirParams {
+    fn uses_baseline(&self, d: f64) -> bool {
+        self.promoted && (d <= self.d_min || d >= self.d_max)
+    }
+
     pub(crate) fn unpromoted(base_k: f64, base_b: f64) -> Self {
         Self {
             k: base_k,
@@ -62,7 +66,7 @@ fn predict_charge_ms(
     history: &[CalibSample],
 ) -> f64 {
     let base = base_k * d + base_b;
-    if params.promoted && !(params.d_min..=params.d_max).contains(&d) {
+    if params.uses_baseline(d) {
         return base;
     }
     let mut hold = params.k * d + params.b;
@@ -86,18 +90,24 @@ fn predict_charge_ms(
         let cap = limit.min(0.4 * step * params.k);
         let correction = |knot: f64| {
             let center = params.d_min + knot * step;
-            // An endpoint has only one adjacent interval in the fitted range.
-            // Include its neighbour to cover two intervals, as in the interior.
-            let scale = if knot == 0. || knot == bands { 0.5 } else { 1. };
+            // Widen the local sample by at most one interval as evidence grows.
+            // A fitted endpoint has neighbours on just one side.
+            let scale = if !params.promoted {
+                step / (hi - lo).clamp(step, 2. * step)
+            } else if knot == 0. || knot == bands {
+                0.5
+            } else {
+                1.
+            };
             let estimate = |group: &[CalibSample]| {
                 let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
                 let mut total = 0.;
                 for s in group {
-                    let offset = ((s.d_actual - params.d_min) / step - knot).abs();
+                    let offset = ((s.d_actual - params.d_min) / step - knot).abs() * scale;
                     let err =
                         (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
                     let w = if params.promoted {
-                        (2. * (1. - offset * scale)).clamp(0., 1.).powi(2)
+                        (2. * (1. - offset)).clamp(0., 1.).powi(2)
                     } else {
                         total += err;
                         (1. - offset).max(0.).sqrt()
@@ -105,12 +115,10 @@ fn predict_charge_ms(
                     sum += w * err;
                     weight += w;
                 }
-                // Before fitting, fade each period's mean to zero at the
-                // observed limits. Repeated distances alone give no trend.
-                if hi - lo > step {
-                    let margin = (center - lo).min(hi - center);
-                    let support = (margin / step).clamp(0., 1.);
-                    sum += support * (total / group.len() as f64);
+                // The mean can affect both adjacent intervals. Keep them
+                // inside the observed span and leave half the prior neutral.
+                if (center - lo).min(hi - center) >= step {
+                    sum += 0.5 * (total / group.len() as f64);
                 }
                 sum / weight
             };
@@ -311,9 +319,7 @@ impl OnlineCalibrator {
             proposed += new;
             // Check changes of coverage separately. Even a first fit can lose
             // useful local estimates where it switches back to the baseline.
-            if !(d_min..=d_max).contains(&s.d_actual)
-                || cur_params.promoted && !(cur_params.d_min..=cur_params.d_max).contains(&s.d_actual)
-            {
+            if candidate.uses_baseline(s.d_actual) || cur_params.uses_baseline(s.d_actual) {
                 outside += new - old;
             }
         }
@@ -1824,6 +1830,23 @@ mod tests {
         assert!(!prior.params(JumpDir::Right).promoted);
         prior.local_timing = false;
         assert!(prior.try_promote(JumpDir::Right));
+
+        // At either endpoint the proposed fit would lose the local correction.
+        for edge in [120., 240.] {
+            let mut boundary = OnlineCalibrator::new(2.61, 18.);
+            for d in [120., 240., 120., 240., 120., 240., 120., 240., edge, 180., 180., 180.] {
+                boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + 52.) });
+            }
+            assert!(!boundary.params(JumpDir::Right).promoted);
+        }
+
+        let mut sparse = OnlineCalibrator::new(2.5, 0.);
+        for d in [100., 340.] {
+            sparse.push(JumpDir::Left, CalibSample { d_actual: d, ..sample(2.5 * d + 16.) });
+        }
+        for d in [90., 100., 340., 350.] {
+            assert_eq!(sparse.predict(JumpDir::Left, d), 2.5 * d);
+        }
 
         // The first of the 256 observations supports this press, then expires.
         let mut full = OnlineCalibrator::new(2.61, 18.);
