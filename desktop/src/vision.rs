@@ -3205,15 +3205,19 @@ fn find_target(
     let missing_tip = top[apex] == 0;
     let dx = (chosen.x - piece.x).abs();
     let axis_y = piece.y - dx * slope;
-    // A short fit can also come from a curved rim. A flat panel spans
-    // its width on the first row, allowing the usual small mask gaps.
-    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+    // A wall spans the first row even with small mask gaps. For a shallow
+    // remnant, project the whole panel's midpoint instead of a fitted corner.
+    let tall_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64 && misses_axis(&chosen);
+    let mid_x = bx as f64 + (width - 1.) * 0.5;
+    let shallow_wall = width * slope > bh as f64
+        && piece.y - (mid_x - piece.x).abs() * slope + (gap as f64) < by as f64;
+    let flat_wall = (tall_wall || shallow_wall)
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
-    let mut needs_marker = selected.degenerate
-        || ((flat_wall || one_sided) && misses_axis(&chosen))
+    let mut needs_marker = selected.degenerate || flat_wall
+        || (one_sided && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
         || (separate && (model == "ellipse" || centered_column)
             && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
