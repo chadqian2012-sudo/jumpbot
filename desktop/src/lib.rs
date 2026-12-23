@@ -60,13 +60,15 @@ impl Frame {
 
 pub fn asset_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("Windows executable path");
-    exe.ancestors()
-        .skip(1)
-        .find(|p| {
-            p == &exe.parent().unwrap() && p.join("templates").is_dir()
-                || p.join("desktop/Cargo.toml").is_file() && p.join("templates").is_dir()
+    let dir = exe.parent().unwrap();
+    // Cargo can run tests outside the checkout when CARGO_TARGET_DIR is set.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR");
+    dir.ancestors()
+        .chain(manifest.iter().flat_map(|p| Path::new(p).ancestors()))
+        .find(|&p| {
+            (p == dir || p.join("desktop/Cargo.toml").is_file()) && p.join("templates").is_dir()
         })
-        .unwrap_or_else(|| exe.parent().unwrap())
+        .unwrap_or(dir)
         .to_path_buf()
 }
 

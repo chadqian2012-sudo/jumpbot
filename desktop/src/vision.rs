@@ -2501,24 +2501,40 @@ fn align_record_marker(
     }
 }
 
-// A label can vanish while its inset platform still has a complete, uniform rim.
-// Fit that rim only after the ordinary apex fit stopped short and classification failed.
-fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Option<Block> {
-    let [left, top, width, height] = block.bbox.map(|v| v as usize);
-    let slope = cfg.f("axis_slope");
-    let min_width = cfg.f("low_ratio_gate") * width as f64;
-    let axis_y = piece.y - (piece.x - block.x).abs() * slope;
-    let tolerance = scaled_topface_gap(frame.width) as f64;
-    if block.dot.is_some() || block.top_width >= min_width || axis_y - block.y <= tolerance {
+// A missing label can leave a narrow apex, or a cabinet whose top corner
+// is off the spindle. In either case measure the visible rim before moving.
+fn inset_disc(
+    frame: &Frame,
+    row_bg: &[u8],
+    piece: &Piece,
+    block: &Block,
+    cfg: &Config,
+) -> Option<(Block, bool)> {
+    if block.dot.is_some() {
         return None;
     }
-    // The provisional apex can be on the deck. Sample both sides of the label
-    // on the projected diameter, then let the visible rim determine the center.
-    let sy = axis_y.round() as usize;
-    let l = (block.x - 0.5 * min_width).round() as usize;
-    let r = (block.x + 0.5 * min_width).round() as usize;
+    let [left, top, width, height] = block.bbox.map(|v| v as usize);
+    let slope = cfg.f("axis_slope");
+    let gate = cfg.f("low_ratio_gate");
+    let gap = scaled_topface_gap(frame.width);
+    let cabinet = block.top_width >= gate * width as f64;
+    let axis_y = piece.y - (piece.x - block.x).abs() * slope;
+    let (row, span, inset) = if cabinet {
+        // The box includes shadow. Sample inside the visible top instead.
+        (block.y, block.top_width, gap as f64)
+    } else {
+        if axis_y - block.y <= gap as f64 {
+            return None;
+        }
+        (axis_y, width as f64, 0.)
+    };
+    let min_width = gate * span;
+    let sy = row.round() as usize;
+    let reach = 0.5 * min_width - inset;
+    let l = (block.x - reach).round() as usize;
+    let r = (block.x + reach).round() as usize;
     let bottom = top + height.min((width as f64 * slope).ceil() as usize);
-    if !(top..bottom).contains(&sy) || l < left || r >= left + width {
+    if !(top..bottom).contains(&sy) || l < left || l >= r || r >= left + width {
         return None;
     }
     let pixels = frame.bgr.as_chunks::<3>().0;
@@ -2527,12 +2543,37 @@ fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Opti
     if !on_rim(&pixels[sy * frame.width + r]) {
         return None;
     }
+    let (anchor, chord) = if cabinet {
+        // A light neutral ring must enclose a darker hub. Use the hub width
+        // as the minimum solid run so lettering cannot extend a rim chord.
+        if bg_dist(ink, [ink[1]; 3]) > 4 {
+            return None;
+        }
+        let band = &pixels[sy * frame.width + l..=sy * frame.width + r];
+        let dark = |p: &[u8; 3]| p.iter().all(|&v| v < ink[1].saturating_sub(4));
+        let a = band.iter().position(dark)?;
+        let b = band.iter().rposition(dark)?;
+        if b - a < gap {
+            return None;
+        }
+        // A slot can split the rim before an ellipse can be fitted. Do not
+        // fall back to the cabinet corner when the visible hub lacks support.
+        let x = l as f64 + (a + b) as f64 * 0.5;
+        let hub = Block { x, ..block.clone() };
+        if !landing_supported(frame, row_bg, &hub, piece.y - (piece.x - x).abs() * slope) {
+            return Some((hub, true));
+        }
+        (x, b - a + 1)
+    } else {
+        (block.x, 1)
+    };
+    let solid = |run: &[[u8; 3]]| run.iter().all(on_rim);
     let mut spans = Vec::new();
     let mut first = top;
     for y in top..bottom {
         let band = &pixels[y * frame.width + left..][..width];
-        if let Some(l) = band.iter().position(on_rim) {
-            let r = band.iter().rposition(on_rim)?;
+        if let Some(l) = band.windows(chord).position(solid) {
+            let r = band.windows(chord).rposition(solid)? + chord - 1;
             spans.push((spans.len(), left + l, left + r));
         } else if y <= sy {
             spans.clear();
@@ -2544,20 +2585,37 @@ fn inset_disc(frame: &Frame, piece: &Piece, block: &Block, cfg: &Config) -> Opti
     let (x, cy, diameter, error) = fit_upper_half_ellipse(&spans, frame.width, width, height, slope)?;
     let y = first as f64 + cy;
     let (_, _, cross) = axis_components(x - piece.x, y - piece.y, slope);
-    (diameter > min_width
-        && diameter < width as f64
-        && error <= 1.5
-        && (x - block.x).abs() <= tolerance
-        && cross <= cfg.f("target_consistency_px")
-        && cross < axis_components(block.x - piece.x, block.y - piece.y, slope).2
-        && (cy * 2. - spans.len() as f64).abs() < tolerance)
-        .then(|| Block {
-            x,
-            y,
-            top_y: first as f64,
-            top_width: diameter,
-            ..block.clone()
+    if diameter <= min_width || diameter >= width as f64 || error > 1.5
+        || (x - anchor).abs() > gap as f64
+        || cross > cfg.f("target_consistency_px")
+        || (cy * 2. - spans.len() as f64).abs() >= gap as f64
+        || (!cabinet && cross >= axis_components(block.x - piece.x, block.y - piece.y, slope).2)
+    {
+        return None;
+    }
+    // A resized slit may no longer match the background. Unlike a spindle
+    // highlight, it splits a column even if one row blends into a flank.
+    let split = || {
+        let (cx, cy) = (x.round() as usize, y.round() as usize);
+        let l = cx.saturating_sub(gap);
+        let r = (cx + gap).min(frame.width - 1);
+        (x.floor() as usize..=x.ceil() as usize).any(|col| {
+            (cy.saturating_sub(gap)..=(cy + gap).min(frame.height - 1))
+                .filter(|&row| {
+                    let line = &pixels[row * frame.width..];
+                    bg_dist(line[col], line[l]) <= 4 || bg_dist(line[col], line[r]) <= 4
+                })
+                .nth(1).is_none()
         })
+    };
+    let obscured = cabinet && (!landing_supported(frame, row_bg, block, axis_y) || split());
+    Some((Block {
+        x,
+        y,
+        top_y: first as f64,
+        top_width: diameter,
+        ..block.clone()
+    }, obscured))
 }
 
 enum TargetSelection {
@@ -3147,15 +3205,19 @@ fn find_target(
     let missing_tip = top[apex] == 0;
     let dx = (chosen.x - piece.x).abs();
     let axis_y = piece.y - dx * slope;
-    // A short fit can also come from a curved rim. A flat panel spans
-    // its width on the first row, allowing the usual small mask gaps.
-    let flat_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64
+    // A wall spans the first row even with small mask gaps. For a shallow
+    // remnant, project the whole panel's midpoint instead of a fitted corner.
+    let tall_wall = bh > bw && chosen.y <= chosen.top_y + gap as f64 && misses_axis(&chosen);
+    let mid_x = bx as f64 + (width - 1.) * 0.5;
+    let shallow_wall = width * slope > bh as f64
+        && piece.y - (mid_x - piece.x).abs() * slope + (gap as f64) < by as f64;
+    let flat_wall = (tall_wall || shallow_wall)
         && top[bx..bx + bw].iter().filter(|&&v| v == 0).count() <= gap;
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
-    let mut needs_marker = selected.degenerate
-        || ((flat_wall || one_sided) && misses_axis(&chosen))
+    let mut needs_marker = selected.degenerate || flat_wall
+        || (one_sided && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
         || (separate && (model == "ellipse" || centered_column)
             && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
@@ -4331,12 +4393,15 @@ impl Vision {
                                     diag.contour_pts = refined.contour;
                                 }
                             }
-                        } else if let Some(face) = inset_disc(frame, p, &chosen, &self.cfg)
-                            .filter(|face| face.y < f64::from(max_y))
+                        } else if let Some((face, obscured)) = inset_disc(frame, row_bg, p, &chosen, &self.cfg)
+                            .filter(|(face, _)| face.y < f64::from(max_y))
                         {
-                            chosen = face;
-                            align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
-                            diag.top_face_model = "ellipse";
+                            d.ambiguous_target = obscured;
+                            if !obscured {
+                                chosen = face;
+                                align_record_marker(frame, p, &mut chosen, &self.cfg, &mut scratch, &mut diag);
+                                diag.top_face_model = "ellipse";
+                            }
                         }
                     }
                     d.target = (!d.ambiguous_target).then_some(chosen);

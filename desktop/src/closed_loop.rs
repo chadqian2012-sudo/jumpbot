@@ -43,6 +43,10 @@ pub(crate) struct DirParams {
 }
 
 impl DirParams {
+    fn uses_baseline(&self, d: f64) -> bool {
+        self.promoted && (d <= self.d_min || d >= self.d_max)
+    }
+
     pub(crate) fn unpromoted(base_k: f64, base_b: f64) -> Self {
         Self {
             k: base_k,
@@ -62,40 +66,77 @@ fn predict_charge_ms(
     history: &[CalibSample],
 ) -> f64 {
     let base = base_k * d + base_b;
-    if params.promoted && !(params.d_min..=params.d_max).contains(&d) {
+    if params.uses_baseline(d) {
         return base;
     }
     let mut hold = params.k * d + params.b;
-    if history.len() >= 4 {
-        // Require independent agreement from older and recent jumps in this direction.
-        // A zero prior damps sparse evidence. Bound the slope between adjacent knots.
+    if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
-        let cap = (2. * HUBER_DELTA_MS).min(0.4 * MIN_SPAN_PX * params.k);
-        let correction = |center: f64| {
+        let limit = 2. * HUBER_DELTA_MS;
+        let (mut lo, mut hi) = (history[0].d_actual, history[0].d_actual);
+        let (step, bands) = if params.promoted {
+            // Tile the measured range from end to end. A fit changing slope alone
+            // must not move the observations into different bands.
+            let span = params.d_max - params.d_min;
+            let bands = (span * base_k / (4. * limit)).floor().max(1.);
+            (span / bands, bands)
+        } else {
+            for s in history {
+                lo = lo.min(s.d_actual);
+                hi = hi.max(s.d_actual);
+            }
+            (MIN_SPAN_PX, 0.)
+        };
+        let cap = limit.min(0.4 * step * params.k);
+        let correction = |knot: f64| {
+            let center = params.d_min + knot * step;
+            // Widen the local sample by at most one interval as evidence grows.
+            // A fitted endpoint has neighbours on just one side.
+            let scale = if !params.promoted {
+                step / (hi - lo).clamp(step, 2. * step)
+            } else if knot == 0. || knot == bands {
+                0.5
+            } else {
+                1.
+            };
             let estimate = |group: &[CalibSample]| {
-                let (mut sum, mut weight) = (0., 1.);
+                let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
+                let mut total = 0.;
                 for s in group {
-                    let w = 1. - (s.d_actual - center).abs() / MIN_SPAN_PX;
-                    if w > 0. {
-                        let err = s.actual_hold_ms - (params.k * s.d_actual + params.b);
-                        sum += w * err.clamp(-cap, cap);
-                        weight += w;
-                    }
+                    let offset = ((s.d_actual - params.d_min) / step - knot).abs() * scale;
+                    let err =
+                        (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
+                    let w = if params.promoted {
+                        (2. * (1. - offset)).clamp(0., 1.).powi(2)
+                    } else {
+                        total += err;
+                        (1. - offset).max(0.).sqrt()
+                    };
+                    sum += w * err;
+                    weight += w;
+                }
+                // The mean can affect both adjacent intervals. Keep them
+                // inside the observed span and leave half the prior neutral.
+                if (center - lo).min(hi - center) >= step {
+                    sum += 0.5 * (total / group.len() as f64);
                 }
                 sum / weight
             };
             let a = estimate(older);
             let b = estimate(recent);
-            if a * b > 0. {
+            let agreed = (a * b).max(0.).sqrt().copysign(a);
+            // Only the part both periods support may undo a validated correction.
+            let fitted = params.k * center + params.b - (base_k * center + base_b);
+            if agreed * fitted < 0. {
                 a.abs().min(b.abs()).copysign(a)
             } else {
-                0.
+                agreed
             }
         };
-        let pos = d / MIN_SPAN_PX;
-        let left = pos.floor() * MIN_SPAN_PX;
+        let pos = (d - params.d_min) / step;
+        let left = pos.floor();
         let a = correction(left);
-        hold += a + (correction(left + MIN_SPAN_PX) - a) * pos.fract();
+        hold += a + (correction(left + 1.) - a) * pos.fract();
     }
     if !params.promoted {
         return hold;
@@ -244,20 +285,15 @@ impl OnlineCalibrator {
         }
         let (train, holdout) = samples.split_at(n * 2 / 3);
 
-        let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line_with_bounds(train) else {
+        let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line(train) else {
             return false;
         };
         if !((0.80 * self.base_k..=1.20 * self.base_k).contains(&k_cand)
-            && (-120.0..=120.0).contains(&b_cand)
-            && (d_max - d_min) >= MIN_SPAN_PX)
+            && (-120.0..=120.0).contains(&b_cand))
         {
             return false;
         }
 
-        let history = if self.local_timing { train } else { &[] };
-        let rmse_cur = rmse_on(holdout, |d| {
-            predict_charge_ms(cur_params, d, self.base_k, self.base_b, history)
-        });
         let candidate = DirParams {
             k: k_cand,
             b: b_cand,
@@ -265,13 +301,35 @@ impl OnlineCalibrator {
             d_max,
             promoted: true,
         };
-        let rmse_cand = rmse_on(holdout, |d| {
-            predict_charge_ms(&candidate, d, self.base_k, self.base_b, history)
-        });
-        if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
-            return false;
+        // Keep the fitted lines fixed. Replay each prediction with exactly
+        // the observations available before that landing.
+        let (mut current, mut proposed, mut outside) = (0., 0., 0.);
+        for (i, s) in holdout.iter().enumerate() {
+            let history = if self.local_timing {
+                &samples[..train.len() + i]
+            } else {
+                &[]
+            };
+            let error = |params: &DirParams| {
+                let ms = predict_charge_ms(params, s.d_actual, self.base_k, self.base_b, history);
+                (s.actual_hold_ms - ms).powi(2)
+            };
+            let (old, new) = (error(cur_params), error(&candidate));
+            current += old;
+            proposed += new;
+            // Check changes of coverage separately. Even a first fit can lose
+            // useful local estimates where it switches back to the baseline.
+            if candidate.uses_baseline(s.d_actual) || cur_params.uses_baseline(s.d_actual) {
+                outside += new - old;
+            }
         }
-        if rmse_cand <= 0.90 * rmse_cur && (rmse_cur - rmse_cand) >= 1.0 {
+        let rmse_cur = (current / holdout.len() as f64).sqrt();
+        let rmse_cand = (proposed / holdout.len() as f64).sqrt();
+        if outside <= 0.
+            && rmse_cur.is_finite()
+            && rmse_cand <= 0.90 * rmse_cur
+            && rmse_cur - rmse_cand >= 1.0
+        {
             *cur_params = candidate;
             return true;
         }
@@ -289,87 +347,50 @@ pub(crate) fn sample_admitted(s: &CalibSample) -> bool {
         && s.actual_hold_ms > 20.0
 }
 
-fn rmse_on(samples: &[CalibSample], mut pred: impl FnMut(f64) -> f64) -> f64 {
-    if samples.is_empty() {
-        return f64::INFINITY;
-    }
-    let mse = samples
-        .iter()
-        .map(|s| {
-            let err = s.actual_hold_ms - pred(s.d_actual);
-            err * err
-        })
-        .sum::<f64>()
-        / samples.len() as f64;
-    mse.sqrt()
-}
-
 fn median_f64(values: &mut [f64]) -> f64 {
-    values.sort_unstable_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
+    let n = values.len();
+    let (lower, mid, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        *mid
     } else {
-        0.5 * (values[mid - 1] + values[mid])
+        0.5 * (lower.iter().copied().max_by(f64::total_cmp).unwrap() + *mid)
     }
 }
 
-pub(crate) fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64)> {
-    fit_robust_line_with_bounds(samples).map(|(k, b, _, _)| (k, b))
-}
-
-fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
-    let valid: Vec<(f64, f64)> = samples
+fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
+    let mut inliers: Vec<_> = samples
         .iter()
-        .filter(|s| sample_admitted(s))
         .map(|s| (s.d_actual, s.actual_hold_ms))
         .collect();
-    let n = valid.len();
-    if n < 4 {
-        return None;
-    }
-    let mut d_min_all = f64::INFINITY;
-    let mut d_max_all = f64::NEG_INFINITY;
-    for &(d, _) in &valid {
-        d_min_all = d_min_all.min(d);
-        d_max_all = d_max_all.max(d);
-    }
-    if d_max_all - d_min_all < MIN_SPAN_PX {
-        return None;
-    }
 
-    // Step 1: Robust initial line via Theil-Sen median slope & intercept.
-    let mut slopes = Vec::with_capacity((n * (n - 1)) / 2);
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let dd = valid[j].0 - valid[i].0;
+    // Only admitted observations enter the fit. Check the span after excluding outliers.
+    let n = inliers.len();
+    let mut scratch = Vec::with_capacity(n * (n - 1) / 2);
+    for (i, &(d, t)) in inliers.iter().enumerate() {
+        for &(next_d, next_t) in &inliers[i + 1..] {
+            let dd = next_d - d;
             if dd.abs() >= 5.0 {
-                slopes.push((valid[j].1 - valid[i].1) / dd);
+                scratch.push((next_t - t) / dd);
             }
         }
     }
-    if slopes.is_empty() {
+    if scratch.is_empty() {
         return None;
     }
-    let mut k = median_f64(&mut slopes);
-    let mut intercepts: Vec<f64> = valid.iter().map(|&(d, t)| t - k * d).collect();
-    let mut b = median_f64(&mut intercepts);
-
-    // Step 2: Residuals and MAD.
-    let mut residuals: Vec<f64> = valid.iter().map(|&(d, t)| t - (k * d + b)).collect();
-    let mut res_copy = residuals.clone();
-    let med_r = median_f64(&mut res_copy);
-    let mut abs_dev: Vec<f64> = residuals.iter().map(|&r| (r - med_r).abs()).collect();
-    let mad = 1.4826 * median_f64(&mut abs_dev);
+    let mut k = median_f64(&mut scratch);
+    scratch.clear();
+    scratch.extend(inliers.iter().map(|&(d, t)| t - k * d));
+    let mut b = median_f64(&mut scratch);
+    let residual = |(d, t): (f64, f64)| t - (k * d + b);
+    scratch.clear();
+    scratch.extend(inliers.iter().copied().map(residual));
+    let med_r = median_f64(&mut scratch);
+    for r in &mut scratch {
+        *r = (*r - med_r).abs();
+    }
+    let mad = 1.4826 * median_f64(&mut scratch);
     let gate = 3.0 * mad.max(4.0);
-
-    // Step 3: 3xMAD outlier exclusion.
-    let inliers: Vec<(f64, f64)> = valid
-        .iter()
-        .zip(residuals.iter())
-        .filter(|(_, &r)| (r - med_r).abs() <= gate)
-        .map(|(&pt, _)| pt)
-        .collect();
+    inliers.retain(|&pt| (residual(pt) - med_r).abs() <= gate);
     if inliers.len() < 4 {
         return None;
     }
@@ -383,8 +404,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
         return None;
     }
 
-    // Step 4: Huber IRLS (8 iterations, delta = 8.0 ms).
-    residuals.resize(inliers.len(), 0.0);
+    // Reuse the median workspace for the Huber weights.
     for iter in 0..HUBER_ITERS {
         let mut sw = 0.0;
         let mut sw_d = 0.0;
@@ -396,7 +416,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
                 let r = (t - (k * d + b)).abs();
                 (HUBER_DELTA_MS / r.max(1e-9)).min(1.0)
             };
-            residuals[idx] = w;
+            scratch[idx] = w;
             sw += w;
             sw_d += w * d;
             sw_t += w * t;
@@ -408,7 +428,7 @@ fn fit_robust_line_with_bounds(samples: &[CalibSample]) -> Option<(f64, f64, f64
         let mean_t = sw_t / sw;
         let mut sdd = 0.0;
         let mut sdt = 0.0;
-        for (&(d, t), &w) in inliers.iter().zip(residuals.iter()) {
+        for (&(d, t), &w) in inliers.iter().zip(&scratch) {
             let dd = d - mean_d;
             sdd += w * dd * dd;
             sdt += w * dd * (t - mean_t);
@@ -1781,8 +1801,25 @@ mod tests {
         let adjusted = cal.predict(JumpDir::Right, 160.);
         assert!(400. < adjusted && adjusted < 416.);
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
+        // Unequal evidence: 12 ms in the older part and 16/3 ms in the recent part.
+        cal.push(JumpDir::Right, sample(400.));
+        assert_eq!(cal.predict(JumpDir::Right, 160.), 408.);
         cal.local_timing = false;
         assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
+
+        // The fit adds 16 ms. Older observations would cancel most of it,
+        // but the recent observation supports giving back just 4 ms.
+        let fit = DirParams {
+            k: 2.4,
+            b: 16.,
+            d_min: 100.,
+            d_max: 220.,
+            promoted: true,
+        };
+        let history = [sample(380.), sample(380.), sample(395.)];
+        assert!((predict_charge_ms(&fit, 160., 2.4, 0., &history) - 396.).abs() < 1e-8);
+        // Four 30 px intervals. Halfway to the next knot only 2 ms remain.
+        assert!((predict_charge_ms(&fit, 145., 2.4, 0., &history) - 362.).abs() < 1e-8);
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.
@@ -1793,6 +1830,23 @@ mod tests {
         assert!(!prior.params(JumpDir::Right).promoted);
         prior.local_timing = false;
         assert!(prior.try_promote(JumpDir::Right));
+
+        // At either endpoint the proposed fit would lose the local correction.
+        for edge in [120., 240.] {
+            let mut boundary = OnlineCalibrator::new(2.61, 18.);
+            for d in [120., 240., 120., 240., 120., 240., 120., 240., edge, 180., 180., 180.] {
+                boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + 52.) });
+            }
+            assert!(!boundary.params(JumpDir::Right).promoted);
+        }
+
+        let mut sparse = OnlineCalibrator::new(2.5, 0.);
+        for d in [100., 340.] {
+            sparse.push(JumpDir::Left, CalibSample { d_actual: d, ..sample(2.5 * d + 16.) });
+        }
+        for d in [90., 100., 340., 350.] {
+            assert_eq!(sparse.predict(JumpDir::Left, d), 2.5 * d);
+        }
 
         // The first of the 256 observations supports this press, then expires.
         let mut full = OnlineCalibrator::new(2.61, 18.);
@@ -1852,7 +1906,7 @@ mod tests {
         samples[3].actual_hold_ms += 250.0;
         samples[9].actual_hold_ms -= 180.0;
 
-        let (k, b) = fit_robust_line(&samples).expect("fit should succeed");
+        let (k, b, _, _) = fit_robust_line(&samples).expect("fit should succeed");
         assert!((k - 2.75).abs() < 0.01, "k={k}");
         assert!((b - 12.0).abs() < 1.0, "b={b}");
     }

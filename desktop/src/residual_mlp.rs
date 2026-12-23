@@ -472,7 +472,6 @@ pub(crate) struct ResidualAgent {
     history: Vec<CleanResidualSample>,
     feat_min: [f64; IN_DIM],
     feat_max: [f64; IN_DIM],
-    has_coverage: bool,
     seed: u64,
 }
 
@@ -490,7 +489,6 @@ impl ResidualAgent {
             history: Vec::new(),
             feat_min: [0.0; IN_DIM],
             feat_max: [0.0; IN_DIM],
-            has_coverage: false,
             seed,
         }
     }
@@ -504,7 +502,7 @@ impl ResidualAgent {
     }
 
     pub(crate) fn coverage_bounds(&self) -> Option<([f64; IN_DIM], [f64; IN_DIM])> {
-        self.has_coverage.then_some((self.feat_min, self.feat_max))
+        self.is_promoted().then_some((self.feat_min, self.feat_max))
     }
 
     pub(crate) fn source_counts(&self) -> (usize, usize) {
@@ -562,8 +560,8 @@ impl ResidualAgent {
 
     /// Leak-free chronological 2/3-train / 1/3-holdout promotion gate (E4).
     ///
-    /// Deterministically re-initializes `shadow` from `self.seed` and trains for
-    /// 4 epochs strictly on `&history[..split]`, then evaluates holdout RMSE on
+    /// Trains from the same seed for 4 epochs on each distinct training prefix.
+    /// Every new observation still contributes to the holdout RMSE on
     /// `&history[split..]`. Promotes `shadow -> active` only when `n >= 15`,
     /// `rmse_shadow <= 0.90 * rmse_active`, and `rmse_active - rmse_shadow >= 1.0`.
     pub(crate) fn evaluate_promotion(&mut self) -> PromotionOutcome {
@@ -584,10 +582,13 @@ impl ResidualAgent {
         let train = &self.history[..split];
         let holdout = &self.history[split..];
 
-        self.shadow = TinyResidualMlp::new(self.seed);
-        for _ in 0..PROMOTE_EPOCHS {
-            for s in train {
-                self.shadow.train_step(&s.features, s.target_residual_ms);
+        // The prefix only grows until the window fills. An eviction changes it even at equal length.
+        if n == MAX_HISTORY || self.shadow.steps != (split * PROMOTE_EPOCHS) as u64 {
+            self.shadow = TinyResidualMlp::new(self.seed);
+            for _ in 0..PROMOTE_EPOCHS {
+                for s in train {
+                    self.shadow.train_step(&s.features, s.target_residual_ms);
+                }
             }
         }
 
@@ -621,7 +622,6 @@ impl ResidualAgent {
             self.active = Some(self.shadow.clone());
             self.feat_min = cand_min;
             self.feat_max = cand_max;
-            self.has_coverage = true;
         }
 
         PromotionOutcome {
@@ -670,7 +670,7 @@ impl ResidualAgent {
     /// active training feature coverage `[feat_min, feat_max]`.
     #[inline]
     pub(crate) fn predict_residual_ms(&self, features: &[f64; IN_DIM], physics_hold_ms: f64) -> f64 {
-        let (Some(model), true) = (&self.active, self.has_coverage) else {
+        let Some(model) = &self.active else {
             return 0.0;
         };
         if !Self::in_coverage(features, &self.feat_min, &self.feat_max) {
@@ -922,9 +922,9 @@ mod tests {
         assert_eq!(agent.history_len(), 0);
 
         cl.cross_err = 0.0;
-        // Three interior observations at 136 validate the initial fit against
-        // local timing. Expanding to 208 later puts 172 in the interior too.
-        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 136., 136., 208.] {
+        // Recent jumps at 100 cannot correct 208 locally. The three 136 jumps
+        // validate the first fit, then expanding its range makes 172 interior.
+        for d in [172., 172., 172., 172., 100., 100., 100., 100., 208., 136., 136., 136., 208.] {
             cl.d_actual = d;
             agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
         }
