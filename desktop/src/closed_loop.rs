@@ -66,33 +66,60 @@ fn predict_charge_ms(
         return base;
     }
     let mut hold = params.k * d + params.b;
-    if history.len() >= 4 {
-        // Require independent agreement from older and recent jumps in this direction.
-        // A zero prior damps sparse evidence. Bound the slope between adjacent knots.
+    if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
-        let cap = (2. * HUBER_DELTA_MS).min(0.4 * MIN_SPAN_PX * params.k);
+        // Four correction limits between knots keep at least half of a fitted line's slope.
+        let limit = 2. * HUBER_DELTA_MS;
+        let step = if params.promoted {
+            4. * limit / params.k
+        } else {
+            MIN_SPAN_PX
+        };
+        let cap = limit.min(0.4 * step * params.k);
         let correction = |center: f64| {
             let estimate = |group: &[CalibSample]| {
-                let (mut sum, mut weight) = (0., 1.);
+                let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
+                let mut lo = group[0].d_actual;
+                let mut hi = lo;
+                let mut total = 0.;
                 for s in group {
-                    let w = 1. - (s.d_actual - center).abs() / MIN_SPAN_PX;
-                    if w > 0. {
-                        let err = s.actual_hold_ms - (params.k * s.d_actual + params.b);
-                        sum += w * err.clamp(-cap, cap);
-                        weight += w;
+                    let offset = (s.d_actual - center).abs();
+                    let err =
+                        (s.actual_hold_ms - (params.k * s.d_actual + params.b)).clamp(-cap, cap);
+                    let mut w = (1. - offset / step).max(0.);
+                    if !params.promoted {
+                        w = w.sqrt();
+                        total += err;
+                        lo = lo.min(s.d_actual);
+                        hi = hi.max(s.d_actual);
                     }
+                    sum += w * err;
+                    weight += w;
+                }
+                // Before a fit, use one observation's worth of the group's mean only
+                // across a measured span. Fade it out past the nearest end.
+                if hi - lo > step {
+                    let outside = (lo - center).max(center - hi);
+                    let support = (2. - outside / step).clamp(0., 1.);
+                    sum += support * (total / group.len() as f64);
                 }
                 sum / weight
             };
             let a = estimate(older);
             let b = estimate(recent);
-            // The signed geometric mean fades to zero if either period lacks support.
-            (a * b).max(0.).sqrt().copysign(a)
+            let agreed = (a * b).max(0.).sqrt().copysign(a);
+            // Only the part both periods support may undo a validated correction.
+            let fitted = params.k * center + params.b - (base_k * center + base_b);
+            if agreed * fitted < 0. {
+                a.abs().min(b.abs()).copysign(a)
+            } else {
+                agreed
+            }
         };
-        let pos = d / MIN_SPAN_PX;
-        let left = pos.floor() * MIN_SPAN_PX;
+        let pos = d / step;
+        let left = pos.floor() * step;
         let a = correction(left);
-        hold += a + (correction(left + MIN_SPAN_PX) - a) * pos.fract();
+        hold += a + (correction(left + step) - a) * pos.fract();
     }
     if !params.promoted {
         return hold;
@@ -1783,6 +1810,18 @@ mod tests {
         assert_eq!(cal.predict(JumpDir::Right, 160.), 408.);
         cal.local_timing = false;
         assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
+
+        // The fit adds 16 ms. Older observations would cancel most of it,
+        // but the recent observation supports giving back just 4 ms.
+        let fit = DirParams {
+            k: 2.4,
+            b: 16.,
+            d_min: 100.,
+            d_max: 220.,
+            promoted: true,
+        };
+        let history = [sample(380.), sample(380.), sample(395.)];
+        assert!((predict_charge_ms(&fit, 160., 2.4, 0., &history) - 396.).abs() < 1e-8);
 
         // A perfect fitted line can still make the out-of-range jumps
         // worse than the existing local prediction. Validate actual timings.

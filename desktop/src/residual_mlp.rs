@@ -922,9 +922,9 @@ mod tests {
         assert_eq!(agent.history_len(), 0);
 
         cl.cross_err = 0.0;
-        // Three interior observations at 136 validate the initial fit against
-        // local timing. Expanding to 208 later puts 172 in the interior too.
-        for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 136., 136., 208.] {
+        // Recent jumps at 100 cannot correct 208 locally. The three 136 jumps
+        // validate the first fit, then expanding its range makes 172 interior.
+        for d in [172., 172., 172., 172., 100., 100., 100., 100., 208., 136., 136., 136., 208.] {
             cl.d_actual = d;
             agent.observe_landing(&mut calibrator, dir, &cl, 2.0 * d + 24.0, features);
         }
