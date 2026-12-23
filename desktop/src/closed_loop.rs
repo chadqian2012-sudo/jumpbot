@@ -69,6 +69,7 @@ fn predict_charge_ms(
     if history.len() >= 2 {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
         let limit = 2. * HUBER_DELTA_MS;
+        let (mut lo, mut hi) = (history[0].d_actual, history[0].d_actual);
         let (step, bands) = if params.promoted {
             // Tile the measured range from end to end. A fit changing slope alone
             // must not move the observations into different bands.
@@ -76,6 +77,10 @@ fn predict_charge_ms(
             let bands = (span * base_k / (4. * limit)).floor().max(1.);
             (span / bands, bands)
         } else {
+            for s in history {
+                lo = lo.min(s.d_actual);
+                hi = hi.max(s.d_actual);
+            }
             (MIN_SPAN_PX, 0.)
         };
         let cap = limit.min(0.4 * step * params.k);
@@ -86,8 +91,6 @@ fn predict_charge_ms(
             let scale = if knot == 0. || knot == bands { 0.5 } else { 1. };
             let estimate = |group: &[CalibSample]| {
                 let (mut sum, mut weight) = (0., if params.promoted { 0.25 } else { 1. });
-                let mut lo = group[0].d_actual;
-                let mut hi = lo;
                 let mut total = 0.;
                 for s in group {
                     let offset = ((s.d_actual - params.d_min) / step - knot).abs();
@@ -97,19 +100,15 @@ fn predict_charge_ms(
                         (2. * (1. - offset * scale)).clamp(0., 1.).powi(2)
                     } else {
                         total += err;
-                        lo = lo.min(s.d_actual);
-                        hi = hi.max(s.d_actual);
                         (1. - offset).max(0.).sqrt()
                     };
                     sum += w * err;
                     weight += w;
                 }
-                // Before a fit, use one observation's worth of the group's mean only
-                // across a measured span. Fade it out past the nearest end.
-                if hi - lo > step {
-                    let outside = (lo - center).max(center - hi);
-                    let support = (2. - outside / step).clamp(0., 1.);
-                    sum += support * (total / group.len() as f64);
+                // Before fitting, interpolate between observed distances only.
+                // The two periods share the span but estimate the bias independently.
+                if hi - lo > step && (lo..=hi).contains(&center) {
+                    sum += total / group.len() as f64;
                 }
                 sum / weight
             };
@@ -285,10 +284,6 @@ impl OnlineCalibrator {
             return false;
         }
 
-        let history = if self.local_timing { train } else { &[] };
-        let rmse_cur = rmse_on(holdout, |d| {
-            predict_charge_ms(cur_params, d, self.base_k, self.base_b, history)
-        });
         let candidate = DirParams {
             k: k_cand,
             b: b_cand,
@@ -296,13 +291,28 @@ impl OnlineCalibrator {
             d_max,
             promoted: true,
         };
-        let rmse_cand = rmse_on(holdout, |d| {
-            predict_charge_ms(&candidate, d, self.base_k, self.base_b, history)
-        });
-        if !rmse_cur.is_finite() || !rmse_cand.is_finite() {
-            return false;
+        // Keep the fitted lines fixed. Replay each prediction with exactly
+        // the observations available before that landing.
+        let (mut current, mut proposed, mut outside) = (0., 0., 0.);
+        for (i, s) in holdout.iter().enumerate() {
+            let history = if self.local_timing { &samples[..train.len() + i] } else { &[] };
+            let error = |params: &DirParams| {
+                let ms = predict_charge_ms(params, s.d_actual, self.base_k, self.base_b, history);
+                (s.actual_hold_ms - ms).powi(2)
+            };
+            let (old, new) = (error(cur_params), error(&candidate));
+            current += old;
+            proposed += new;
+            // A better overall fit must not make newly covered jumps worse.
+            if cur_params.promoted && !(cur_params.d_min..=cur_params.d_max).contains(&s.d_actual) {
+                outside += new - old;
+            }
         }
-        if rmse_cand <= 0.90 * rmse_cur && (rmse_cur - rmse_cand) >= 1.0 {
+        let rmse_cur = (current / holdout.len() as f64).sqrt();
+        let rmse_cand = (proposed / holdout.len() as f64).sqrt();
+        if outside <= 0. && rmse_cur.is_finite()
+            && rmse_cand <= 0.90 * rmse_cur && rmse_cur - rmse_cand >= 1.0
+        {
             *cur_params = candidate;
             return true;
         }
@@ -318,21 +328,6 @@ pub(crate) fn sample_admitted(s: &CalibSample) -> bool {
         && s.cross_err.abs() < 15.0
         && s.d_actual > 20.0
         && s.actual_hold_ms > 20.0
-}
-
-fn rmse_on(samples: &[CalibSample], mut pred: impl FnMut(f64) -> f64) -> f64 {
-    if samples.is_empty() {
-        return f64::INFINITY;
-    }
-    let mse = samples
-        .iter()
-        .map(|s| {
-            let err = s.actual_hold_ms - pred(s.d_actual);
-            err * err
-        })
-        .sum::<f64>()
-        / samples.len() as f64;
-    mse.sqrt()
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
