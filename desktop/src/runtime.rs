@@ -912,16 +912,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     let score_cap = cfg.i("score_bonus_cap") as i32;
     let contact_offset_px = cfg.f("piece_anchor_dy_ratio").abs() * 1050.0;
 
-    // Use one root for the template and fixtures. Cargo may run tests in
-    // an external target directory, but a package must not read its build tree.
-    let mut root = asset_dir();
-    if !root.join("templates").is_dir() {
-        root = PathBuf::from(
-            std::env::var_os("CARGO_MANIFEST_DIR")
-                .ok_or("missing templates/piece.png for simulation benchmark")?,
-        );
-        root.pop();
-    }
+    let root = asset_dir();
     let pawn_tpl = Frame::read(&root.join("templates/piece.png"))?;
 
     // Exercise real hold_precise_timed sub-ms timing path on representative durations.
