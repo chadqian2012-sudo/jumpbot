@@ -430,17 +430,6 @@ struct SimScenario {
     expected_bonus: Option<SimReward>,
 }
 
-fn find_repo_file(rel: &str) -> Option<PathBuf> {
-    let a = asset_dir().join(rel);
-    if a.exists() {
-        return Some(a);
-    }
-    let m = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.join(rel));
-    m.filter(|p| p.exists())
-}
-
 fn sim_set_px(frame: &mut Frame, x: i32, y: i32, bgr: [u8; 3]) {
     if x >= 0 && y >= 0 && (x as usize) < frame.width && (y as usize) < frame.height {
         let i = (y as usize * frame.width + x as usize) * 3;
@@ -923,9 +912,17 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     let score_cap = cfg.i("score_bonus_cap") as i32;
     let contact_offset_px = cfg.f("piece_anchor_dy_ratio").abs() * 1050.0;
 
-    let pawn_path = find_repo_file("templates/piece.png")
-        .ok_or_else(|| "missing templates/piece.png for simulation benchmark".to_string())?;
-    let pawn_tpl = Frame::read(&pawn_path)?;
+    // Use one root for the template and fixtures. Cargo may run tests in
+    // an external target directory, but a package must not read its build tree.
+    let mut root = asset_dir();
+    if !root.join("templates").is_dir() {
+        root = PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .ok_or("missing templates/piece.png for simulation benchmark")?,
+        );
+        root.pop();
+    }
+    let pawn_tpl = Frame::read(&root.join("templates/piece.png"))?;
 
     // Exercise real hold_precise_timed sub-ms timing path on representative durations.
     let _timer_samples = bench_hold_precise_ms(&[20.0, 40.0, 80.0, 120.0]);
@@ -1017,7 +1014,8 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     };
 
     // Part 1: Real fixtures from tests/fixtures/
-    if let Some(fixtures_dir) = find_repo_file("tests/fixtures") {
+    let fixtures_dir = root.join("tests/fixtures");
+    if fixtures_dir.is_dir() {
         let mut fixture_paths = Vec::new();
         for entry in fs::read_dir(&fixtures_dir).map_err(|e| e.to_string())? {
             let p = entry.map_err(|e| e.to_string())?.path();
