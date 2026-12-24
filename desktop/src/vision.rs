@@ -3430,13 +3430,13 @@ fn find_target(
                 let row = mid.round() as usize;
                 let lower_edge = |x, y: usize| y + gap < by + bh
                     && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                let closed = lower_edge(apex, bottom);
                 // A pawn can hide the near corner while its center stays outside.
                 // Use the closed face only to verify ink, never to move an unmarked aim.
                 let col = opposite.round() as usize;
-                if wb.is_white_block && !clipped && !separate && by + 2 * gap <= bottom
-                    && lower_edge(apex, bottom)
+                if wb.is_white_block && !clipped && !separate && closed && by + 2 * gap <= bottom
                     && (bx..bx + bw).contains(&col) && piece_mask[row * frame.width + col] != 0
-                    && (by + gap..=bottom - gap).all(|y| on_face(apex, y))
+                    && (by + gap..bottom - gap).all(|y| on_face(apex, y))
                 {
                     covered_center = Some(roof_midpoint(apex, chosen.top_y, bottom, ink, false));
                 }
@@ -3448,7 +3448,6 @@ fn find_target(
                 {
                     // The visible flank must extend at least as far as the cropped
                     // one, and its projected front must meet a solid side wall.
-                    let closed = lower_edge(apex, bottom);
                     if cropped && (reach < flank || !closed
                         || bg_dist(roof_pixel(apex, bottom + gap), row_bg_bgr_at(frame, row_bg, bottom + gap)) <= 6)
                     {
@@ -3633,14 +3632,19 @@ fn find_target(
         // A neutral disc on a pale top can be darker than the surface.
         // On a saturated one the brightest channel may not change at all.
         let x = chosen.x.round() as usize;
-        let probe_y = covered_center.map_or(chosen.y, |_| axis_y);
+        let probe_y = match covered_center {
+            Some(cy) if (axis_y - cy).abs() < (chosen.y - cy).abs() => axis_y,
+            _ => chosen.y,
+        };
         let y = probe_y.round() as usize;
         let pad = 2 * gap;
         if !needs_marker && chosen.dot.is_none() && x > pad && x + pad + 1 < frame.width
             && y >= pad + gap && y + pad + gap < frame.height
         {
             let face = median(x - pad, y - gap);
-            let uniform = [x - pad, x + pad].into_iter().all(|u| {
+            // At a covered corner the fit can sample the pawn's shadow.
+            // Check the same four patches at the actual ink row instead.
+            let uniform = |y: usize| [x - pad, x + pad].into_iter().all(|u| {
                 [y - gap, y + gap].into_iter().all(|v| {
                     let sample = median(u, v);
                     bg_dist(sample, face) <= 8 && sample != [245; 3]
@@ -3648,7 +3652,7 @@ fn find_target(
             });
             let saturated = face.iter().any(|&p| p >= 245)
                 && f64::from(hsv_sat_255(face)) >= cfg.f("block_hue_sat_min");
-            if uniform && (wb.is_white_block || saturated) {
+            if (wb.is_white_block || saturated) && (covered_center.is_some() || uniform(y)) {
                 let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
                 let ink = DotInk::OnFace { blend_floor };
                 let query = DotQuery { cx: chosen.x, cy: probe_y, radius: radius.min(18. * scale_x), ink };
@@ -3657,7 +3661,9 @@ fn find_target(
                     // On pale faces a printed band can border a grey ellipse.
                     // The plain surface must continue past both ends of the disc.
                     (u - chosen.x).hypot(v - probe_y) <= gap as f64 && reachable(u, v)
-                        && covered_center.is_none_or(|cy| (u - chosen.x).hypot(v - cy) <= gap as f64)
+                        && covered_center.is_none_or(|cy| {
+                            (u - chosen.x).hypot(v - cy) <= gap as f64 && uniform(row)
+                        })
                         && bg_dist(pixel(col, row), [245; 3]) <= 8
                         && (!wb.is_white_block || (gap + 1..=pad).all(|d| {
                             [row - d, row + d].into_iter().all(|v| bg_dist(median(col, v), face) <= 8)
