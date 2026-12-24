@@ -3372,6 +3372,7 @@ fn find_target(
             (top + end as f64) * 0.5
         };
         let mut roof_y = None;
+        let mut covered_center = None;
         let bottom = (2. * flank_y - chosen.top_y).round() as usize;
         let at_border = bx == 0 || bx + bw == frame.width;
         if wb.is_white_block || (at_border && separate && !needs_marker && selected.model == "diamond") {
@@ -3421,13 +3422,24 @@ fn find_target(
                     && (clipped || dx.abs() < (chosen.x - bound as f64).abs());
                 // A side wall can reach the frame while both top corners remain visible.
                 let near = corner(!left);
+                let opposite = 2. * chosen.x - far as f64;
                 let paired = edge.is_some() && near.is_some_and(|near| {
-                    (2. * chosen.x - (near + far) as f64).abs() <= gap as f64
+                    (opposite - near as f64).abs() <= gap as f64
                 });
                 let extended = chosen.y > mid && chosen.top_width > 2. * reach + gap as f64;
                 let row = mid.round() as usize;
                 let lower_edge = |x, y: usize| y + gap < by + bh
                     && on_face(x, y.saturating_sub(gap)) && !on_face(x, y + gap);
+                // A pawn can hide the near corner while its center stays outside.
+                // Use the closed face only to verify ink, never to move an unmarked aim.
+                let col = opposite.round() as usize;
+                if wb.is_white_block && !clipped && !separate && by + 2 * gap <= bottom
+                    && lower_edge(apex, bottom)
+                    && (bx..bx + bw).contains(&col) && piece_mask[row * frame.width + col] != 0
+                    && (by + gap..=bottom - gap).all(|y| on_face(apex, y))
+                {
+                    covered_center = Some(roof_midpoint(apex, chosen.top_y, bottom, ink, false));
+                }
                 // Require the colored surface itself to reach the screen edge.
                 // A bounding box touching it may include a shadow or a sign.
                 let cropped = colored && near.is_none();
@@ -3621,7 +3633,8 @@ fn find_target(
         // A neutral disc on a pale top can be darker than the surface.
         // On a saturated one the brightest channel may not change at all.
         let x = chosen.x.round() as usize;
-        let y = chosen.y.round() as usize;
+        let probe_y = covered_center.map_or(chosen.y, |_| axis_y);
+        let y = probe_y.round() as usize;
         let pad = 2 * gap;
         if !needs_marker && chosen.dot.is_none() && x > pad && x + pad + 1 < frame.width
             && y >= pad + gap && y + pad + gap < frame.height
@@ -3638,12 +3651,13 @@ fn find_target(
             if uniform && (wb.is_white_block || saturated) {
                 let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
                 let ink = DotInk::OnFace { blend_floor };
-                let query = DotQuery { cx: chosen.x, cy: chosen.y, radius: radius.min(18. * scale_x), ink };
+                let query = DotQuery { cx: chosen.x, cy: probe_y, radius: radius.min(18. * scale_x), ink };
                 let accept = |u: f64, v: f64| {
                     let (col, row) = (u.round() as usize, v.round() as usize);
                     // On pale faces a printed band can border a grey ellipse.
                     // The plain surface must continue past both ends of the disc.
-                    (u - chosen.x).hypot(v - chosen.y) <= gap as f64 && reachable(u, v)
+                    (u - chosen.x).hypot(v - probe_y) <= gap as f64 && reachable(u, v)
+                        && covered_center.is_none_or(|cy| (u - chosen.x).hypot(v - cy) <= gap as f64)
                         && bg_dist(pixel(col, row), [245; 3]) <= 8
                         && (!wb.is_white_block || (gap + 1..=pad).all(|d| {
                             [row - d, row + d].into_iter().all(|v| bg_dist(median(col, v), face) <= 8)
