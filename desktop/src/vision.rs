@@ -3438,27 +3438,48 @@ fn find_target(
                     && (bx..bx + bw).contains(&col) && piece_mask[row * frame.width + col] != 0
                 {
                     let cy = roof_midpoint(apex, chosen.top_y, bottom, ink, false);
-                    if (by + gap..bottom - gap).all(|y| on_face(apex, y)) {
-                        covered_center = Some(cy);
-                    } else if apex >= gap && apex + gap < frame.width {
-                        // A split can blend with the pale surface during resizing.
-                        // Require a continuous background trace across the center.
+                    let center = cy.round() as usize;
+                    if apex >= gap && apex + gap < frame.width && center >= gap {
+                        // A slit blended with neutral ink retains the background's channel order.
                         let loss = |p: [u8; 3]| std::array::from_fn(|c| ink[c].saturating_sub(p[c]));
                         let exposed = |x, y| {
                             let p = pixel(x, y);
                             matches_background(frame, row_bg, y, |bg| {
+                                if bg_dist(p, bg) <= 6 {
+                                    return true;
+                                }
+                                let mut order = [0, 1, 2];
+                                order.sort_unstable_by_key(|&c| bg[c]);
+                                let [lo, mid, hi] = order;
                                 let (mix, error) = shadow_mix(loss(p), loss(bg));
-                                bg_dist(p, bg) <= 6 || (p != [p[0]; 3] && mix > 0. && mix < 1. && error <= 6.)
+                                bg[hi] > bg[lo] && p[hi] > p[lo] && (p[lo]..=p[hi]).contains(&p[mid])
+                                    && mix > 0. && mix < 1. && error <= 6.
                             })
                         };
-                        let center = cy.round() as usize;
-                        let mut rows = center.saturating_sub(gap)..=center + gap;
-                        if rows.clone().all(|y| exposed(apex, y))
-                            || rows.any(|y| !on_face(apex, y)
-                                && (apex - gap..=apex + gap).all(|x| exposed(x, y)))
+                        // Both ends must be exposed. Bridge only one interior outlier.
+                        let split = |x: usize, y: usize, dx: usize, dy: usize| {
+                            let mut bridged = false;
+                            let mut distinct = false;
+                            for i in 0..=2 * gap {
+                                let (u, v) = (x + i * dx, y + i * dy);
+                                if exposed(u, v) {
+                                    distinct |= !on_face(u, v);
+                                } else if bridged || i == 0 || i == 2 * gap {
+                                    return false;
+                                } else {
+                                    bridged = true;
+                                }
+                            }
+                            distinct
+                        };
+                        if split(apex, center - gap, 0, 1)
+                            || (center - gap..=center + gap).any(|y| split(apex - gap, y, 1, 0))
                         {
                             return Ok(TargetSelection::Ambiguous);
                         }
+                    }
+                    if (by + gap..bottom - gap).all(|y| on_face(apex, y)) {
+                        covered_center = Some(cy);
                     }
                 }
                 // Require the colored surface itself to reach the screen edge.
