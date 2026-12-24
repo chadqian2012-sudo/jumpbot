@@ -83,10 +83,10 @@ fn predict_charge_ms(
             let bands = (span * base_k / (4. * limit)).floor().max(1.);
             (span / bands, bands)
         } else {
-            // Borrow from farther away only while every observation agrees on the sign.
-            let first = residual(&history[0]);
+            // Borrow from farther away only for a consistent error outside the noise band.
+            let sign = residual(&history[0]).signum();
             for s in history {
-                if first * residual(s) <= 0. {
+                if sign * residual(s) < HUBER_DELTA_MS {
                     reach = 2.;
                 }
                 lo = lo.min(s.d_actual);
@@ -248,28 +248,26 @@ impl OnlineCalibrator {
         self.estimate(dir, d, self.samples(dir))
     }
 
-    // On the isometric board a turn projects part of the previous miss onto
-    // the new axis. Trust only the fraction of lateral error actually removed
-    // by earlier landings. Reserve one full offset so a single jump cannot enable it.
-    fn lateral_ms(&self, dir: JumpDir, cross: f64) -> f64 {
+    // Aim offsets affect the target only. Fit, validate and label measured travel
+    // against the unadjusted prediction, even after changing the distance fit.
+    pub(crate) fn predict_jump(&self, dir: JumpDir, d: f64, cross: f64) -> f64 {
+        let hold = self.predict(dir, d);
         if !self.local_timing {
-            return 0.;
+            return hold;
         }
+        // Use the reduction in squared lateral error across trusted landings.
+        // Reserve one full offset so a single jump cannot enable the correction.
         let (mut before, mut after) = (0., LATERAL_LIMIT_PX.powi(2));
         for sample in self.samples_left.iter().chain(&self.samples_right) {
             before += sample.start_cross.abs().min(LATERAL_LIMIT_PX).powi(2);
             after += sample.cross_err.powi(2);
         }
         if before <= after {
-            return 0.;
+            return hold;
         }
         let signed = if dir == JumpDir::Left { cross } else { -cross };
-        self.cross_ms_per_px * signed.clamp(-LATERAL_LIMIT_PX, LATERAL_LIMIT_PX)
+        hold + self.cross_ms_per_px * signed.clamp(-LATERAL_LIMIT_PX, LATERAL_LIMIT_PX)
             * (1. - after / before)
-    }
-
-    pub(crate) fn predict_jump(&self, dir: JumpDir, d: f64, cross: f64) -> f64 {
-        self.predict(dir, d) + self.lateral_ms(dir, cross)
     }
 
     pub(crate) fn admit_closed_loop(
@@ -279,17 +277,16 @@ impl OnlineCalibrator {
     ) -> Option<(f64, bool)> {
         // Use the takeoff history before the oldest jump leaves the rolling window.
         let previous = *self.params(dir);
-        let lateral = self.lateral_ms(dir, sample.start_cross);
         let expected = self.predict(dir, sample.d_actual);
         if !self.push(dir, sample) {
             return None;
         }
         if *self.params(dir) == previous {
-            return Some((expected + lateral, false));
+            return Some((expected, false));
         }
         // Rebase the first residual of a new fit without training on its own landing.
         let (_, history) = self.samples(dir).split_last()?;
-        Some((self.estimate(dir, sample.d_actual, history) + lateral, true))
+        Some((self.estimate(dir, sample.d_actual, history), true))
     }
 
     pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
@@ -1839,7 +1836,9 @@ mod tests {
         turns.local_timing = false;
         assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
         turns.local_timing = true;
-        turns.push(JumpDir::Right, CalibSample { cross_err: 8., ..sample(400.) });
+        // The target adjustment must not be learned again from a measured 160 px jump.
+        let drift = CalibSample { cross_err: 12., ..offset };
+        assert_eq!(turns.admit_closed_loop(JumpDir::Right, drift), Some((400., false)));
         assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
 
         for ms in [420., 420., 380., 380.] {
