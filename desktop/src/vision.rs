@@ -3436,9 +3436,51 @@ fn find_target(
                 let col = opposite.round() as usize;
                 if wb.is_white_block && !clipped && !separate && closed && by + 2 * gap <= bottom
                     && (bx..bx + bw).contains(&col) && piece_mask[row * frame.width + col] != 0
-                    && (by + gap..bottom - gap).all(|y| on_face(apex, y))
                 {
-                    covered_center = Some(roof_midpoint(apex, chosen.top_y, bottom, ink, false));
+                    let cy = roof_midpoint(apex, chosen.top_y, bottom, ink, false);
+                    let center = cy.round() as usize;
+                    if apex >= gap && apex + gap < frame.width && center >= gap {
+                        // A slit blended with neutral ink retains the background's channel order.
+                        let loss = |p: [u8; 3]| std::array::from_fn(|c| ink[c].saturating_sub(p[c]));
+                        let exposed = |x, y| {
+                            let p = pixel(x, y);
+                            matches_background(frame, row_bg, y, |bg| {
+                                if bg_dist(p, bg) <= 6 {
+                                    return true;
+                                }
+                                let mut order = [0, 1, 2];
+                                order.sort_unstable_by_key(|&c| bg[c]);
+                                let [lo, mid, hi] = order;
+                                let (mix, error) = shadow_mix(loss(p), loss(bg));
+                                bg[hi] > bg[lo] && p[hi] > p[lo] && (p[lo]..=p[hi]).contains(&p[mid])
+                                    && mix > 0. && mix < 1. && error <= 6.
+                            })
+                        };
+                        // Both ends must be exposed. Bridge only one interior outlier.
+                        let split = |x: usize, y: usize, dx: usize, dy: usize| {
+                            let mut bridged = false;
+                            let mut distinct = false;
+                            for i in 0..=2 * gap {
+                                let (u, v) = (x + i * dx, y + i * dy);
+                                if exposed(u, v) {
+                                    distinct |= !on_face(u, v);
+                                } else if bridged || i == 0 || i == 2 * gap {
+                                    return false;
+                                } else {
+                                    bridged = true;
+                                }
+                            }
+                            distinct
+                        };
+                        if split(apex, center - gap, 0, 1)
+                            || (center - gap..=center + gap).any(|y| split(apex - gap, y, 1, 0))
+                        {
+                            return Ok(TargetSelection::Ambiguous);
+                        }
+                    }
+                    if (by + gap..bottom - gap).all(|y| on_face(apex, y)) {
+                        covered_center = Some(cy);
+                    }
                 }
                 // Require the colored surface itself to reach the screen edge.
                 // A bounding box touching it may include a shadow or a sign.
@@ -3632,11 +3674,16 @@ fn find_target(
         // A neutral disc on a pale top can be darker than the surface.
         // On a saturated one the brightest channel may not change at all.
         let x = chosen.x.round() as usize;
-        let probe_y = match covered_center {
-            Some(cy) if (axis_y - cy).abs() < (chosen.y - cy).abs() => axis_y,
-            _ => chosen.y,
+        // Project the measured face center onto the jump line. Sampling the
+        // diagonal at the apex's x instead overstates the distance to the line.
+        let probe = match covered_center {
+            Some(cy) if (axis_y - cy).abs() < (chosen.y - cy).abs() => {
+                let ((ux, uy), along, _) = axis_components(chosen.x - piece.x, cy - piece.y, slope);
+                (piece.x + ux * along, piece.y + uy * along)
+            }
+            _ => (chosen.x, chosen.y),
         };
-        let y = probe_y.round() as usize;
+        let y = probe.1.round() as usize;
         let pad = 2 * gap;
         if !needs_marker && chosen.dot.is_none() && x > pad && x + pad + 1 < frame.width
             && y >= pad + gap && y + pad + gap < frame.height
@@ -3655,12 +3702,12 @@ fn find_target(
             if (wb.is_white_block || saturated) && (covered_center.is_some() || uniform(y)) {
                 let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
                 let ink = DotInk::OnFace { blend_floor };
-                let query = DotQuery { cx: chosen.x, cy: probe_y, radius: radius.min(18. * scale_x), ink };
+                let query = DotQuery { cx: chosen.x, cy: probe.1, radius: radius.min(18. * scale_x), ink };
                 let accept = |u: f64, v: f64| {
                     let (col, row) = (u.round() as usize, v.round() as usize);
                     // On pale faces a printed band can border a grey ellipse.
                     // The plain surface must continue past both ends of the disc.
-                    (u - chosen.x).hypot(v - probe_y) <= gap as f64 && reachable(u, v)
+                    (u - probe.0).hypot(v - probe.1) <= gap as f64 && reachable(u, v)
                         && covered_center.is_none_or(|cy| {
                             (u - chosen.x).hypot(v - cy) <= gap as f64 && uniform(row)
                         })

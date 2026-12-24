@@ -70,10 +70,17 @@ fn predict_charge_ms(
         return base;
     }
     let mut hold = params.k * d + params.b;
-    if history.len() >= 2 {
+    let residual = |s: &CalibSample| s.actual_hold_ms - (params.k * s.d_actual + params.b);
+    if let [s] = history {
+        // One landing supports only nearby distances and errors above the noise band.
+        let deviation = residual(s);
+        let cap = HUBER_DELTA_MS.min(0.4 * MIN_SPAN_PX * params.k);
+        let excess = (deviation.abs() - HUBER_DELTA_MS).clamp(0., cap);
+        let proximity = (1. - (s.d_actual - d).abs() / MIN_SPAN_PX).max(0.);
+        hold += excess.copysign(deviation) * proximity;
+    } else if !history.is_empty() {
         let (older, recent) = history.split_at(history.len() * 2 / 3);
         let limit = 2. * HUBER_DELTA_MS;
-        let residual = |s: &CalibSample| s.actual_hold_ms - (params.k * s.d_actual + params.b);
         let mut reach = 4.;
         let (mut lo, mut hi) = (history[0].d_actual, history[0].d_actual);
         let (step, bands) = if params.promoted {
@@ -255,9 +262,9 @@ impl OnlineCalibrator {
         if !self.local_timing {
             return hold;
         }
-        // Use the reduction in squared lateral error across trusted landings.
-        // Reserve one full offset so a single jump cannot enable the correction.
-        let (mut before, mut after) = (0., LATERAL_LIMIT_PX.powi(2));
+        // Reserve one full offset so a single jump cannot enable lateral correction.
+        let reserve = LATERAL_LIMIT_PX.powi(2);
+        let (mut before, mut after) = (0., reserve);
         for sample in self.samples_left.iter().chain(&self.samples_right) {
             before += sample.start_cross.abs().min(LATERAL_LIMIT_PX).powi(2);
             after += sample.cross_err.powi(2);
@@ -265,9 +272,10 @@ impl OnlineCalibrator {
         if before <= after {
             return hold;
         }
+        // Convert the supported drop in squared error back to a distance fraction.
+        let gain = ((before - after) * (before - reserve)).sqrt() / before;
         let signed = if dir == JumpDir::Left { cross } else { -cross };
-        hold + self.cross_ms_per_px * signed.clamp(-LATERAL_LIMIT_PX, LATERAL_LIMIT_PX)
-            * (1. - after / before)
+        hold + self.cross_ms_per_px * signed.clamp(-LATERAL_LIMIT_PX, LATERAL_LIMIT_PX) * gain
     }
 
     pub(crate) fn admit_closed_loop(
@@ -335,7 +343,8 @@ impl OnlineCalibrator {
         };
         // Keep the fitted lines fixed. Replay each prediction with exactly
         // the observations available before that landing.
-        let (mut current, mut proposed, mut outside) = (0., 0., 0.);
+        let (mut current, mut proposed) = (0., 0.);
+        let (mut outside, mut inside) = (0., 0.);
         for (i, s) in holdout.iter().enumerate() {
             let history = if self.local_timing {
                 &samples[..train.len() + i]
@@ -349,15 +358,18 @@ impl OnlineCalibrator {
             let (old, new) = (error(cur_params), error(&candidate));
             current += old;
             proposed += new;
-            // Check changes of coverage separately. Even a first fit can lose
-            // useful local estimates where it switches back to the baseline.
             if candidate.uses_baseline(s.d_actual) || cur_params.uses_baseline(s.d_actual) {
                 outside += new - old;
+            } else {
+                // Gains at the ends must not hide larger misses inside the common range.
+                let noise = HUBER_DELTA_MS.powi(2);
+                inside += new.max(noise) - old.max(noise);
             }
         }
         let rmse_cur = (current / holdout.len() as f64).sqrt();
         let rmse_cand = (proposed / holdout.len() as f64).sqrt();
         if outside <= 0.
+            && inside <= 0.
             && rmse_cur.is_finite()
             && rmse_cand <= 0.90 * rmse_cur
             && rmse_cur - rmse_cand >= 1.0
@@ -1841,7 +1853,11 @@ mod tests {
         assert_eq!(turns.admit_closed_loop(JumpDir::Right, drift), Some((400., false)));
         assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
 
-        for ms in [420., 420., 380., 380.] {
+        // A lone large miss has limited reach. Later conflicting evidence cancels it.
+        cal.push(JumpDir::Left, sample(420.));
+        assert_eq!(cal.predict(JumpDir::Left, 180.), 454.);
+        assert_eq!(cal.predict(JumpDir::Left, 200.), 500.);
+        for ms in [420., 380., 380.] {
             cal.push(JumpDir::Left, sample(ms));
         }
         assert_eq!(cal.predict(JumpDir::Left, 160.), 400.);
@@ -1881,11 +1897,17 @@ mod tests {
         prior.local_timing = false;
         assert!(prior.try_promote(JumpDir::Right));
 
-        // At either endpoint the proposed fit would lose the local correction.
-        for edge in [120., 240.] {
+        // Reject a lost local correction at either endpoint, and the reverse:
+        // better endpoints hiding a larger miss at 180 px.
+        for (bias, holdout) in [
+            (52., [(120., 52.), (180., 52.), (180., 52.), (180., 52.)]),
+            (52., [(240., 52.), (180., 52.), (180., 52.), (180., 52.)]),
+            (42., [(180., 30.), (120., 18.), (240., 18.), (120., 18.)]),
+        ] {
             let mut boundary = OnlineCalibrator::new(2.61, 18., 0.5774);
-            for d in [120., 240., 120., 240., 120., 240., 120., 240., edge, 180., 180., 180.] {
-                boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + 52.) });
+            let train = [120., 240.].into_iter().cycle().take(8).map(|d| (d, bias));
+            for (d, b) in train.chain(holdout) {
+                boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + b) });
             }
             assert!(!boundary.params(JumpDir::Right).promoted);
         }
