@@ -1360,8 +1360,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                                 old.ratios,
                                 [0; 3],
                             );
-                            // Defer Fonts::new + WM_SETFONT x24 until timer 2 settle so
-                            // live WM_SIZE frames stay well under 16ms.
+                            // Showing a settled window also sends WM_SIZE. A pending resize
+                            // still needs its timer restored after minimization.
+                            if next == old && !s.fast_resize {
+                                return;
+                            }
                             s.layout = next;
                             s.fast_resize = true;
                             live = Some((old, next));

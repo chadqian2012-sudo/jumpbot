@@ -192,7 +192,7 @@ impl Divider {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Layout {
     pub scale: f32,
     pub w: i32,
