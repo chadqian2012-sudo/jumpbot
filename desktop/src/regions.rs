@@ -13,7 +13,6 @@ pub(crate) struct RegionScratch {
     spans: Vec<Span>,
     parents: Vec<usize>,
     exterior: Vec<bool>,
-    ids: Vec<usize>,
     labels: Vec<i32>,
     span_heads: Vec<u32>,
     span_next: Vec<u32>,
@@ -25,6 +24,10 @@ pub(crate) struct PieceRegions {
 }
 
 impl PieceRegions {
+    pub(crate) fn recycle(self, buf: &mut Vec<u64>) {
+        self.mask.recycle(buf);
+    }
+
     pub(crate) fn foreground_in(&self, bounds: [i32; 4], silhouette: Option<&[u8]>) -> usize {
         let [x, y, w, h] = bounds.map(|n| n as usize);
         let mut count = 0;
@@ -567,12 +570,6 @@ impl Mask {
     }
 
     pub(crate) fn piece_with(mut self, scratch: &mut RegionScratch) -> PieceRegions {
-        if self.is_empty() {
-            return PieceRegions {
-                mask: self,
-                stats: vec![[0; 5]],
-            };
-        }
         self.erode_with(2, &mut scratch.morph);
         if self.is_empty() {
             return PieceRegions {
@@ -582,7 +579,7 @@ impl Mask {
         }
         self.grow_with(4, &mut scratch.morph);
         self.erode_with(2, &mut scratch.morph);
-        let stats = self.stats_only_with(true, scratch);
+        let stats = self.component_stats(scratch);
         PieceRegions { mask: self, stats }
     }
 
@@ -612,7 +609,7 @@ impl Mask {
         const CLOSE_RADIUS: usize = 2;
         let neighbor_distance = 2 * CLOSE_RADIUS + 1;
         let mut strips = Vec::new();
-        for stats in self.stats_only_with(true, scratch).into_iter().skip(1) {
+        for stats in self.component_stats(scratch).into_iter().skip(1) {
             let [x, y, w, h, _] = stats.map(|v| v as usize);
             if h < 3 || w / h < 3 {
                 continue;
@@ -670,41 +667,13 @@ impl Mask {
     }
 
     pub(crate) fn spans_with<'a>(&self, scratch: &'a mut RegionScratch) -> BlockRegionsRef<'a> {
-        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
-        scratch.ids.clear();
-        scratch.ids.resize(scratch.parents.len(), 0);
-        let mut stats = vec![[0; 5]];
+        let stats = self.component_stats(scratch);
         scratch.span_heads.clear();
-        scratch.span_heads.push(u32::MAX);
-        scratch.span_next.resize(scratch.spans.len(), u32::MAX);
+        scratch.span_heads.resize(stats.len(), u32::MAX);
+        scratch.span_next.clear();
         for (idx, span) in scratch.spans.iter().enumerate() {
-            let parent = root(&mut scratch.parents, span.id);
-            let id = if scratch.ids[parent] == 0 {
-                let id = stats.len();
-                scratch.ids[parent] = id;
-                stats.push([
-                    span.x as i32,
-                    span.y as i32,
-                    span.end as i32,
-                    span.y as i32 + 1,
-                    0,
-                ]);
-                scratch.span_heads.push(u32::MAX);
-                id
-            } else {
-                scratch.ids[parent]
-            };
-            let s = &mut stats[id];
-            s[0] = s[0].min(span.x as i32);
-            s[2] = s[2].max(span.end as i32);
-            s[3] = span.y as i32 + 1;
-            s[4] += (span.end - span.x) as i32;
-            scratch.span_next[idx] = scratch.span_heads[id];
-            scratch.span_heads[id] = idx as u32;
-        }
-        for s in &mut stats[1..] {
-            s[2] -= s[0];
-            s[3] -= s[1];
+            scratch.span_next.push(scratch.span_heads[span.id]);
+            scratch.span_heads[span.id] = idx as u32;
         }
         BlockRegionsRef {
             width: self.width,
@@ -784,32 +753,33 @@ impl Mask {
         }
     }
 
-    fn stats_only_with(&self, diagonal: bool, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
-        self.spans_into(diagonal, &mut scratch.spans, &mut scratch.parents);
-        scratch.ids.clear();
-        scratch.ids.resize(scratch.parents.len(), 0);
-        let mut stats = vec![[0; 5]];
-        for span in &scratch.spans {
-            let parent = root(&mut scratch.parents, span.id);
-            let id = if scratch.ids[parent] == 0 {
-                let id = stats.len();
-                scratch.ids[parent] = id;
-                stats.push([
-                    span.x as i32,
-                    span.y as i32,
-                    span.end as i32,
-                    span.y as i32 + 1,
-                    0,
-                ]);
-                id
+    fn component_stats(&self, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
+        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
+        // Unions point to smaller indices. Compact in first-pixel order in place.
+        let mut count = 0;
+        for i in 0..scratch.parents.len() {
+            let parent = scratch.parents[i];
+            scratch.parents[i] = if i == parent {
+                count += 1;
+                count
             } else {
-                scratch.ids[parent]
+                scratch.parents[parent]
             };
-            let s = &mut stats[id];
-            s[0] = s[0].min(span.x as i32);
-            s[2] = s[2].max(span.end as i32);
-            s[3] = span.y as i32 + 1;
-            s[4] += (span.end - span.x) as i32;
+        }
+        let mut stats = Vec::with_capacity(count + 1);
+        stats.push([0; 5]);
+        for span in &mut scratch.spans {
+            span.id = scratch.parents[span.id];
+            let (x, y, end) = (span.x as i32, span.y as i32, span.end as i32);
+            if span.id == stats.len() {
+                stats.push([x, y, end, y + 1, end - x]);
+            } else {
+                let s = &mut stats[span.id];
+                s[0] = s[0].min(x);
+                s[2] = s[2].max(end);
+                s[3] = y + 1;
+                s[4] += end - x;
+            }
         }
         for s in &mut stats[1..] {
             s[2] -= s[0];
@@ -819,40 +789,13 @@ impl Mask {
     }
 
     pub(crate) fn regions_with<'a>(&self, scratch: &'a mut RegionScratch) -> RegionsRef<'a> {
-        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
-        scratch.ids.clear();
-        scratch.ids.resize(scratch.parents.len(), 0);
-        let mut stats = vec![[0; 5]];
+        let stats = self.component_stats(scratch);
         let needed = self.width * self.height;
         scratch.labels.clear();
         scratch.labels.resize(needed, 0);
         for span in &scratch.spans {
-            let parent = root(&mut scratch.parents, span.id);
-            let id = if scratch.ids[parent] == 0 {
-                let id = stats.len();
-                scratch.ids[parent] = id;
-                stats.push([
-                    span.x as i32,
-                    span.y as i32,
-                    span.end as i32,
-                    span.y as i32 + 1,
-                    0,
-                ]);
-                id
-            } else {
-                scratch.ids[parent]
-            };
-            let s = &mut stats[id];
-            s[0] = s[0].min(span.x as i32);
-            s[2] = s[2].max(span.end as i32);
-            s[3] = span.y as i32 + 1;
-            s[4] += (span.end - span.x) as i32;
-            scratch.labels[span.y * self.width + span.x..span.y * self.width + span.end]
-                .fill(id as i32);
-        }
-        for s in &mut stats[1..] {
-            s[2] -= s[0];
-            s[3] -= s[1];
+            let base = span.y * self.width;
+            scratch.labels[base + span.x..base + span.end].fill(span.id as i32);
         }
         RegionsRef {
             labels: &scratch.labels[..needed],
@@ -908,13 +851,22 @@ pub(crate) struct BlockRegionsRef<'a> {
 }
 
 impl BlockRegionsRef<'_> {
-    pub(crate) fn fill_component(&self, id: usize, by: usize, value: u8, mask: &mut [u8]) {
+    pub(crate) fn component_rows(&self, id: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         let mut cur = self.span_heads[id];
-        while cur != u32::MAX {
+        std::iter::from_fn(move || {
+            if cur == u32::MAX {
+                return None;
+            }
             let span = &self.spans[cur as usize];
-            let base = (span.y - by) * self.width;
-            mask[base + span.x..base + span.end].fill(value);
             cur = self.span_next[cur as usize];
+            Some((span.y, span.x, span.end))
+        })
+    }
+
+    pub(crate) fn fill_component(&self, id: usize, by: usize, value: u8, mask: &mut [u8]) {
+        for (y, x, end) in self.component_rows(id) {
+            let base = (y - by) * self.width;
+            mask[base + x..base + end].fill(value);
         }
     }
 
@@ -926,16 +878,8 @@ impl BlockRegionsRef<'_> {
         pad: usize,
         dst: &mut Mask,
     ) {
-        let mut cur = self.span_heads[id];
-        while cur != u32::MAX {
-            let span = &self.spans[cur as usize];
-            dst.paint_span(
-                span.y - by + pad,
-                span.x - bx + pad,
-                span.end - bx + pad,
-                true,
-            );
-            cur = self.span_next[cur as usize];
+        for (y, x, end) in self.component_rows(id) {
+            dst.paint_span(y - by + pad, x - bx + pad, end - bx + pad, true);
         }
     }
 }

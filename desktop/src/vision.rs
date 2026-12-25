@@ -4234,37 +4234,24 @@ impl Vision {
         check_frame(frame)?;
         self.last_target_diag = None;
         // Direct callers also supply native-size frames that never enter the resizer.
-        if !outline_cleaned {
-            if let Some(outline) = frame.capture_outline() {
-                if outline[0] == 0 && outline[1] == 0 && self.masks.is_cpu_only_path() {
-                    self.masks.compute_into_tb(
-                        frame,
-                        [outline[2], outline[3]],
-                        &mut out.piece_mask,
-                        &mut out.block_mask,
-                    )?;
-                } else {
-                    frame.clean_capture_outline_into(outline, &mut self.outline_frame);
-                    self.masks.compute_into_tb(
-                        &self.outline_frame,
-                        [0, 0],
-                        &mut out.piece_mask,
-                        &mut out.block_mask,
-                    )?;
-                }
-            } else {
-                self.masks
-                    .compute_into_tb(frame, [0, 0], &mut out.piece_mask, &mut out.block_mask)?;
+        let (source, border) = match (!outline_cleaned).then(|| frame.capture_outline()).flatten() {
+            Some([0, 0, top, bottom]) if self.masks.is_cpu_only_path() => (frame, [top, bottom]),
+            Some(outline) => {
+                frame.clean_capture_outline_into(outline, &mut self.outline_frame);
+                (&self.outline_frame, [0, 0])
             }
-        } else {
-            self.masks
-                .compute_into_tb(frame, [0, 0], &mut out.piece_mask, &mut out.block_mask)?;
-        }
+            None => (frame, [0, 0]),
+        };
+        self.masks.compute_into_tb(source, border, &mut out.piece_mask, &mut out.block_mask)?;
         let expected = frame.width * frame.height;
         if out.piece_mask.len() != expected || out.block_mask.len() != expected {
             return Err("Mask dimensions differ from the BGR frame".into());
         }
-        out.piece = self.find_piece(frame, &mut out.piece_mask, &mut out.block_mask)?;
+        let parts = Mask::from_pixels_into(&out.piece_mask, frame.width, frame.height, &mut self.piece_bits)
+            .piece_with(&mut self.region_scratch);
+        let piece = self.find_piece(frame, &parts, &mut out.piece_mask, &mut out.block_mask);
+        parts.recycle(&mut self.piece_bits);
+        out.piece = piece?;
         out.target = None;
         out.ambiguous_target = false;
         if want_target {
@@ -4492,14 +4479,13 @@ impl Vision {
     fn find_piece(
         &mut self,
         frame: &Frame,
+        parts: &crate::regions::PieceRegions,
         pm: &mut [u8],
         bm: &mut [u8],
     ) -> Result<Option<Piece>, String> {
         let (w, h) = (frame.width as f64, frame.height as f64);
         let cfg = &self.cfg;
         let contact_offset_px = cfg.f("piece_anchor_dy_ratio").abs() * h;
-        let parts = Mask::from_pixels_into(pm, frame.width, frame.height, &mut self.piece_bits)
-            .piece_with(&mut self.region_scratch);
         let min_area = cfg.f("piece_min_area_ratio") * (w * h);
         let max_area = cfg.f("piece_max_area_ratio") * (w * h);
         let foot_ratio = cfg.f("piece_min_y_ratio");
