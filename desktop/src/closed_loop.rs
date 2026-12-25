@@ -951,10 +951,15 @@ fn try_background_zncc(
             for (j, row) in patch.chunks_exact(SIDE).enumerate() {
                 let start = (top + j) % WINDOW * w + first;
                 let values = &gray_rows[start..][..SIDE + PAD];
-                for (i, &p) in row.iter().enumerate() {
+                // Offsets are two pixels apart. Pair the columns in order, then add the odd tail.
+                for i in 0..HALF {
                     for k in 0..LANES {
-                        dot[k] += p * f64::from(values[i + 2 * k]);
+                        dot[k] += row[2 * i] * f64::from(values[2 * (i + k)]);
+                        dot[k] += row[2 * i + 1] * f64::from(values[2 * (i + k) + 1]);
                     }
+                }
+                for k in 0..LANES {
+                    dot[k] += row[SIDE - 1] * f64::from(values[SIDE - 1 + 2 * k]);
                 }
             }
             std::array::from_fn(|k| {
