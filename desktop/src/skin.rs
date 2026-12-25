@@ -1,8 +1,7 @@
 use crate::Frame;
-use opencv::{
-    core::{Mat, Point, Rect, Vec3b},
-    imgproc, Result as CvResult,
-};
+use opencv::{core::{Point, Rect}, Result as CvResult};
+#[cfg(test)]
+use opencv::{core::{Mat, Vec3b}, imgproc};
 
 mod contours;
 mod material;
@@ -234,71 +233,53 @@ impl SkinScratch {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn split_lab_3ch_ssse3(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let n = ch0.len();
-    let m0a = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let m0b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
-    let m0c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
-    let m1a = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let m1b = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1);
-    let m1c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14);
-    let m2a = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let m2b = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1);
-    let m2c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let p = src.as_ptr().add(i * 3);
-        let a = _mm_loadu_si128(p.cast());
-        let b = _mm_loadu_si128(p.add(16).cast());
-        let c = _mm_loadu_si128(p.add(32).cast());
-        let c0 = _mm_or_si128(
-            _mm_or_si128(_mm_shuffle_epi8(a, m0a), _mm_shuffle_epi8(b, m0b)),
-            _mm_shuffle_epi8(c, m0c),
-        );
-        let c1 = _mm_or_si128(
-            _mm_or_si128(_mm_shuffle_epi8(a, m1a), _mm_shuffle_epi8(b, m1b)),
-            _mm_shuffle_epi8(c, m1c),
-        );
-        let c2 = _mm_or_si128(
-            _mm_or_si128(_mm_shuffle_epi8(a, m2a), _mm_shuffle_epi8(b, m2b)),
-            _mm_shuffle_epi8(c, m2c),
-        );
-        _mm_storeu_si128(ch0.as_mut_ptr().add(i).cast(), c0);
-        _mm_storeu_si128(ch1.as_mut_ptr().add(i).cast(), c1);
-        _mm_storeu_si128(ch2.as_mut_ptr().add(i).cast(), c2);
-        i += 16;
-    }
-    while i < n {
-        let p = i * 3;
-        ch0[i] = src[p];
-        ch1[i] = src[p + 1];
-        ch2[i] = src[p + 2];
-        i += 1;
-    }
-}
+// Convert the material pixels and the three Canny planes together. The 8-bit
+// path only needs sRGB linearisation and the CIE Lab transfer curve.
+fn convert_lab(bgr: &[u8], lab: &mut [u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
+    use std::sync::LazyLock;
 
-fn split_lab_3ch(src: &[u8], ch0: &mut [u8], ch1: &mut [u8], ch2: &mut [u8]) {
-    let n = ch0.len().min(ch1.len()).min(ch2.len()).min(src.len() / 3);
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("ssse3") && n >= 16 {
-        // SAFETY: SSSE3 support verified and all output slices have length `n` with `src.len() >= 3 * n`.
-        unsafe { split_lab_3ch_ssse3(&src[..n * 3], &mut ch0[..n], &mut ch1[..n], &mut ch2[..n]) };
-        return;
-    }
-    for (((p, d0), d1), d2) in src[..n * 3]
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(&mut ch0[..n])
-        .zip(&mut ch1[..n])
-        .zip(&mut ch2[..n])
-    {
-        *d0 = p[0];
-        *d1 = p[1];
-        *d2 = p[2];
+    const LINEAR: usize = 255 * 8;
+    const UNIT: i32 = 1 << 15;
+    // D65-normalised XYZ columns in BGR order. Each row sums to 4096,
+    // so a weighted average still indexes 0..=LINEAR.
+    static XYZ: LazyLock<[[[u32; 3]; 256]; 3]> = LazyLock::new(|| {
+        [[778, 296, 3575], [1541, 2929, 448], [1777, 871, 73]].map(|weights| {
+            std::array::from_fn(|i| {
+                let c = i as f64 / 255.0;
+                let v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+                let linear = (v * LINEAR as f64).round_ties_even() as u32;
+                weights.map(|w| w * linear)
+            })
+        })
+    });
+    static CURVE: LazyLock<[u16; LINEAR + 1]> = LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let t = i as f64 / LINEAR as f64;
+            let f = if t < 216.0 / 24389.0 { t * (841.0 / 108.0) + 4.0 / 29.0 } else { t.cbrt() };
+            // Quantise through single precision for OpenCV's 8-bit rounding.
+            (f as f32 * UNIT as f32).round_ties_even() as u16
+        })
+    });
+    let [blue, green, red] = &*XYZ;
+    let curve = &*CURVE;
+    let src = bgr.as_chunks::<3>().0;
+    let dst = lab.as_chunks_mut::<3>().0;
+    let n = src.len();
+    let (dst, l, a, b) = (&mut dst[..n], &mut l[..n], &mut a[..n], &mut b[..n]);
+    for i in 0..n {
+        let [bb, gg, rr] = src[i];
+        let cb = &blue[bb as usize];
+        let cg = &green[gg as usize];
+        let cr = &red[rr as usize];
+        let [x, y, z] = [0, 1, 2].map(|k| {
+            let index = (cb[k] + cg[k] + cr[k] + 2048) >> 12;
+            i32::from(curve[index as usize])
+        });
+        let quantize = |v: i32| ((v + UNIT / 2) >> 15) as u8;
+        l[i] = quantize(296 * y - (16 * 255 * UNIT + 50) / 100);
+        a[i] = quantize(128 * UNIT + 500 * (x - y));
+        b[i] = quantize(128 * UNIT + 200 * (y - z));
+        dst[i] = [l[i], a[i], b[i]];
     }
 }
 
@@ -1411,10 +1392,8 @@ fn visit(
         }
     }
     let top = (f64::from(height) * 0.35) as i32;
-    let crop_rows = height - top;
-    let crop_cols = width;
-    let crop_rows_u = crop_rows as usize;
-    let crop_cols_u = crop_cols as usize;
+    let crop_rows_u = (height - top) as usize;
+    let crop_cols_u = frame.width;
     let crop_len = crop_rows_u * crop_cols_u;
     scratch.lab_buf.resize(crop_len * 3, 0);
     scratch.gray_buf.resize(crop_len, 0);
@@ -1451,14 +1430,12 @@ fn visit(
     let avx2 = false;
     {
         struct ColorBand<'a> {
-            rows: i32,
             bgr: &'a [u8],
             lab: &'a mut [u8],
             gray: &'a mut [u8],
             ch0: &'a mut [u8],
             ch1: &'a mut [u8],
             ch2: &'a mut [u8],
-            err: Option<opencv::Error>,
         }
         let n_bands = pool_threads.min(crop_rows_u).max(1);
         let [c0, c1, c2] = &mut scratch.ch_bufs;
@@ -1486,41 +1463,16 @@ fn visit(
             rem_c1 = rc1;
             let (ch2, rc2) = rem_c2.split_at_mut(px);
             rem_c2 = rc2;
-            bands.push(ColorBand {
-                rows: rows as i32,
-                bgr,
-                lab,
-                gray,
-                ch0,
-                ch1,
-                ch2,
-                err: None,
-            });
+            bands.push(ColorBand { bgr, lab, gray, ch0, ch1, ch2 });
         }
         let run_color = |_i: usize, band: &mut ColorBand<'_>| {
-            let res = (|| -> CvResult<()> {
-                let src_mat =
-                    Mat::new_rows_cols_with_bytes::<Vec3b>(band.rows, crop_cols, band.bgr)?;
-                let mut lab_mat =
-                    Mat::new_rows_cols_with_bytes_mut::<Vec3b>(band.rows, crop_cols, band.lab)?;
-                imgproc::cvt_color_def(&src_mat, &mut lab_mat, imgproc::COLOR_BGR2Lab)?;
-                crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
-                split_lab_3ch(band.lab, band.ch0, band.ch1, band.ch2);
-                Ok(())
-            })();
-            if let Err(e) = res {
-                band.err = Some(e);
-            }
+            convert_lab(band.bgr, band.lab, band.ch0, band.ch1, band.ch2);
+            crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
         };
         if n_bands > 1 {
             scratch.pool.as_ref().unwrap().for_each_mut(&mut bands, run_color);
         } else {
             run_color(0, &mut bands[0]);
-        }
-        for band in bands {
-            if let Some(e) = band.err {
-                return Err(e);
-            }
         }
     }
     {
@@ -2450,6 +2402,10 @@ mod tests {
                 ..Selection::default()
             };
             visit(frame, None, true, &mut selection, &mut scratch).unwrap();
+            assert!(scratch.lab_buf == seq_lab.data_bytes().unwrap());
+            for (i, plane) in scratch.ch_bufs.iter().enumerate() {
+                assert!(plane == seq_channels.get(i).unwrap().data_bytes().unwrap());
+            }
             let seq_g = seq_gray.data_bytes().unwrap();
             let bgr_crop = &frame.bgr[top as usize * frame.width * 3..];
             let g_diffs: Vec<_> = scratch
