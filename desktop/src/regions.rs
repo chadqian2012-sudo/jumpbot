@@ -720,11 +720,14 @@ impl Mask {
 
     // Special platforms need totals, not reusable contours. Keep just two rows
     // while resolving bridges, then replay the same runs in first-pixel order.
-    pub(crate) fn visit_components(&self, mut visit: impl FnMut(usize, usize, usize, usize)) {
+    pub(crate) fn collect_components<T>(
+        &self,
+        mut visit: impl FnMut(&mut Vec<T>, usize, usize, usize, usize),
+    ) -> Vec<T> {
         let mut rows = Vec::new();
         let mut parents = Vec::new();
         self.label_runs::<false>(true, &mut rows, &mut parents);
-        Self::compact(&mut parents);
+        let mut stats = Vec::with_capacity(Self::compact(&mut parents));
         let mut ids = parents.into_iter();
         self.scan_runs::<false>(true, &mut rows, |y, start, end, mut neighbors| {
             // A new label was created exactly when there were no neighbours.
@@ -732,9 +735,10 @@ impl Mask {
                 Some(span) => span.id,
                 None => ids.next().unwrap(),
             };
-            visit(id, y, start, end);
+            visit(&mut stats, id, y, start, end);
             id
         });
+        stats
     }
 
     fn scan_runs<const KEEP: bool>(

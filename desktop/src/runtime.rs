@@ -66,6 +66,24 @@ pub fn run() -> Result<()> {
             &root.join("templates"),
         );
     }
+    // Single-threaded OpenCV needs no parallel plugin search on the DLL path.
+    // Keep explicit plugin selections and multi-threaded configurations intact.
+    if cfg.i("cv2_threads") <= 1 && !std::env::vars_os().any(|(key, _)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("OPENCV_PARALLEL_") || key.starts_with("OPENCV_CORE_")
+    }) {
+        unsafe extern "C" {
+            fn _putenv_s(name: *const i8, value: *const i8) -> i32;
+        }
+        for key in [
+            c"OPENCV_PARALLEL_PRIORITY_ONETBB",
+            c"OPENCV_PARALLEL_PRIORITY_TBB",
+            c"OPENCV_PARALLEL_PRIORITY_OPENMP",
+        ] {
+            // OpenCV reads the Windows C runtime environment. Set it before starting workers.
+            unsafe { _putenv_s(key.as_ptr(), c"0".as_ptr()) };
+        }
+    }
     if o.bench_sim {
         let report = run_offline_sim_benchmark(&cfg, cfg.s("masks_backend"))?;
         println!(
@@ -901,6 +919,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         backend
     };
     let mut vision = Vision::new(cfg, req_backend)?;
+    let pool = vision.shared_pool();
     let slope = cfg.f("axis_slope");
     let norm = (1.0 + slope * slope).sqrt();
     let min_ms = cfg.f("press_duration_min_ms");
@@ -1103,7 +1122,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             vision.reset_prior();
             let d1 = vision.detect_with_outline_cleaned(&after_f, false)?;
             if let Some(p1) = &d1.piece {
-                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg);
+                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg, pool.as_deref());
                 if landed_ok {
                     let outcome =
                         residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat);
@@ -1538,6 +1557,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 p1,
                 &d1,
                 cfg,
+                pool.as_deref(),
             );
             if landed_ok {
                 let outcome =

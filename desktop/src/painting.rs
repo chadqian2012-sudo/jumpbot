@@ -1209,16 +1209,16 @@ impl Scene {
         .enumerate()
         {
             let card_px = l.pixels(rect(x, y, w, h));
-            let hit_px = RECT {
-                left: card_px.left,
-                top: card_px.top,
-                right: card_px.right,
-                bottom: card_px.bottom + 3,
-            };
-            if !hits(hit_px) {
+            let mut with_shadow = card_px;
+            with_shadow.bottom += 3;
+            let mut visible = RECT::default();
+            if IntersectRect(&mut visible, &with_shadow, &dirty) == 0 {
                 continue;
             }
-            fill(dc, card_px, c.panel);
+            if visible.top < card_px.bottom {
+                visible.bottom = visible.bottom.min(card_px.bottom);
+                fill(dc, visible, c.panel);
+            }
             let top_col = match idx {
                 2 => lerp_color(card_top_base, amber, 0.40 * lrow_hover),
                 3 => lerp_color(card_top_base, amber, 0.40 * rrow_hover),
@@ -3889,9 +3889,6 @@ pub fn release_buffers() {
 // Retain the displayed image for immediate resize previews. The supersampling
 // and window scratch surfaces have no readers between paints.
 pub fn idle() {
-    if SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize)) {
-        return;
-    }
     BACKBUF.take();
     DIAGRAM_BUF.with_borrow_mut(|buf| {
         buf.ss = Surface::default();

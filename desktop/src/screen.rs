@@ -456,6 +456,19 @@ pub(crate) struct CaptureRows {
 }
 
 impl CaptureRows {
+    pub(crate) fn native(cfg: &Config, width: usize, height: usize) -> Option<Self> {
+        let tolerance = cfg.i("window_size_tol_px") as usize;
+        (width.abs_diff(cfg.i("window_ref_width") as usize) <= tolerance
+            && height.abs_diff(cfg.i("window_ref_height") as usize) <= tolerance)
+            .then_some(Self {
+                source: height,
+                destination: height,
+                source_top: 0,
+                destination_top: 0,
+                outline_cleaned: false,
+            })
+    }
+
     pub(crate) fn outline_cleaned(self) -> bool {
         self.outline_cleaned
     }
@@ -601,25 +614,22 @@ impl Frame {
         if !self.valid() || width == 0 || height == 0 {
             return Err("截图像素无效".into());
         }
-        let tolerance = cfg.i("window_size_tol_px") as usize;
-        let mut rows = CaptureRows {
-            source: self.height,
-            destination: self.height,
-            source_top: 0,
-            destination_top: 0,
-            outline_cleaned: false,
-        };
-        if self.width.abs_diff(width) <= tolerance && self.height.abs_diff(height) <= tolerance {
+        if let Some(rows) = CaptureRows::native(cfg, self.width, self.height) {
             return Ok((false, rows));
         }
+        let mut rows = CaptureRows {
+            source: self.height,
+            destination: height,
+            source_top: 0,
+            destination_top: 0,
+            outline_cleaned: true,
+        };
         let source = if let Some(outline) = self.capture_outline() {
             self.clean_capture_outline_into(outline, clean_scratch);
             &*clean_scratch
         } else {
             self
         };
-        rows.outline_cleaned = true;
-        rows.destination = height;
         // In the retained 553 × 1050 clients the first canvas row is 64–66.
         // Keep a proportional capture intact when its boundary fits that range.
         let unit = height as f64 / 1050.;
@@ -2145,7 +2155,7 @@ impl ButtonTemplate {
     }
 }
 
-fn band_range(b: usize, n_threads: usize, total: usize) -> std::ops::Range<usize> {
+pub(crate) fn band_range(b: usize, n_threads: usize, total: usize) -> std::ops::Range<usize> {
     let start = b * total / n_threads;
     let end = (b + 1) * total / n_threads;
     start..end
@@ -3151,7 +3161,6 @@ struct ButtonWorkspace {
     use_u32_sq: bool,
     combined: Vec<Complex32>,
     gray: Vec<u8>,
-    spec_half: Vec<Complex32>,
     fft_data: Vec<Complex32>,
     int_sum: Vec<u32>,
     int_sum2_u32: Vec<u32>,
@@ -3199,7 +3208,9 @@ impl ButtonWorkspace {
         let grid = Fourier::new(bw, bh);
         let (fw, fh) = (grid.width, grid.height);
         ws.half_fw = fw / 2 + 1;
-        ws.fft_data = vec![Complex32::default(); fw * fh];
+        // The packed rows coexist with the half spectrum only during transpose.
+        let packed_end = ws.half_fw * fh + bh.div_ceil(2) * fw;
+        ws.fft_data = vec![Complex32::default(); (fw * fh).max(packed_end)];
         ws.combined = vec![Complex32::default(); fw * fh];
         let scratch = grid.scratch_len();
         ws.thread_scratch = (0..max_threads)
@@ -3211,9 +3222,10 @@ impl ButtonWorkspace {
         for (i, &fits) in coarse_ok.iter().enumerate() {
             if fits {
                 let c = buttons[i].coarse.as_ref().unwrap();
-                grid.fill_grid(c.nx, c.ny, &mut ws.fft_data, |x, y| c.filter[y * c.nx + x]);
+                let data = &mut ws.fft_data[..fw * fh];
+                grid.fill_grid(c.nx, c.ny, data, |x, y| c.filter[y * c.nx + x]);
                 grid.transform_forward_transposed(
-                    &mut ws.fft_data,
+                    data,
                     &mut spectrum,
                     &mut ws.thread_scratch[0],
                 );
@@ -3228,7 +3240,6 @@ impl ButtonWorkspace {
         }
         drop(spectrum);
         ws.grid = Some(grid);
-        ws.spec_half = vec![Complex32::default(); ws.half_fw * fh];
         ws.thread_tiles = (0..max_threads)
             .map(|_| vec![Complex32::default(); 4 * fw])
             .collect();
@@ -3311,7 +3322,7 @@ impl ButtonWorkspace {
             let mut rem_gray = self.gray.as_mut_slice();
             // Packed rows are consumed by phase 2. Phase 3 overwrites the
             // same storage only after the pool finishes reading them.
-            let mut rem_packed = &mut self.fft_data[..n_pairs * fw];
+            let mut rem_packed = &mut self.fft_data[half_fw * fh..];
             let mut rem_sum = &mut self.int_sum[ist..];
             let mut rem_sum2_u32 = if self.use_u32_sq {
                 &mut self.int_sum2_u32[ist..]
@@ -3520,7 +3531,7 @@ impl ButtonWorkspace {
                 scratch: &'a mut [Complex32],
             }
             let mut bands = Vec::with_capacity(n_threads);
-            let mut rem_spec = self.spec_half.as_mut_slice();
+            let (mut rem_spec, row_packed) = self.fft_data.split_at_mut(half_fw * fh);
             let mut rem_scratch = self.thread_scratch.as_mut_slice();
             for b in 0..n_threads {
                 let cr = band_range(b, n_threads, half_fw);
@@ -3535,7 +3546,6 @@ impl ButtonWorkspace {
                     scratch: &mut scratch_slot[0],
                 });
             }
-            let row_packed = &self.fft_data;
             let col_fft = &grid.columns[0];
             let phase2 = |_, band: &mut Band2<'_>| {
                 for r0 in (0..n_pairs).step_by(16) {
@@ -3577,49 +3587,46 @@ impl ButtonWorkspace {
         // Phase 3: Conjugate-mirrored multiply against M0* + i*M1* and inverse column FFT.
         {
             struct Band3<'a> {
-                c0: usize,
-                c1: usize,
-                corr: &'a mut [Complex32],
+                first: usize,
+                low: &'a mut [Complex32],
+                high: &'a mut [Complex32],
                 scratch: &'a mut [Complex32],
             }
             let mut bands = Vec::with_capacity(n_threads);
-            let mut rem_corr = self.fft_data.as_mut_slice();
-            let mut rem_scratch = self.thread_scratch.as_mut_slice();
-            for b in 0..n_threads {
-                let cr = band_range(b, n_threads, fw);
-                let (corr, rest_c) = rem_corr.split_at_mut(cr.len() * fh);
-                rem_corr = rest_c;
-                let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
-                rem_scratch = rest_sc;
+            // Each worker owns k and its mirror fw-k. DC and Nyquist are unpaired.
+            let (mut left, mut right) = self.fft_data[..fw * fh].split_at_mut(half_fw * fh);
+            for (b, scratch) in self.thread_scratch[..n_threads].iter_mut().enumerate() {
+                let cr = band_range(b, n_threads, half_fw);
+                let (low, rest) = left.split_at_mut(cr.len() * fh);
+                left = rest;
+                let split = (fw + 1 - cr.end).saturating_sub(half_fw) * fh;
+                let (rest, high) = right.split_at_mut(split);
+                right = rest;
                 bands.push(Band3 {
-                    c0: cr.start,
-                    c1: cr.end,
-                    corr,
-                    scratch: &mut scratch_slot[0],
+                    first: cr.start,
+                    low,
+                    high,
+                    scratch,
                 });
             }
-            let spec_half = &self.spec_half;
             let combined = &self.combined;
             let col_fft_inv = &grid.columns[1];
             let phase3 = |_, band: &mut Band3<'_>| {
-                for k in band.c0..band.c1 {
-                    let dst = &mut band.corr[(k - band.c0) * fh..(k - band.c0 + 1) * fh];
-                    let comb = &combined[k * fh..(k + 1) * fh];
-                    if k < half_fw {
-                        let src = &spec_half[k * fh..(k + 1) * fh];
-                        for ((d, &s), &c) in dst.iter_mut().zip(src).zip(comb) {
-                            *d = s * c;
-                        }
-                    } else {
-                        let mk = fw - k;
-                        let src = &spec_half[mk * fh..(mk + 1) * fh];
-                        dst[0] = src[0].conj() * comb[0];
-                        for ky in 1..fh {
-                            dst[ky] = src[fh - ky].conj() * comb[ky];
-                        }
+                for (k, dst) in (band.first.max(1)..).zip(band.high.rchunks_exact_mut(fh)) {
+                    let src = &band.low[(k - band.first) * fh..][..fh];
+                    let filter = &combined[(fw - k) * fh..(fw - k + 1) * fh];
+                    dst[0] = src[0].conj() * filter[0];
+                    for ky in 1..fh {
+                        dst[ky] = src[fh - ky].conj() * filter[ky];
                     }
                 }
-                col_fft_inv.process_with_scratch(band.corr, band.scratch);
+                for (d, &c) in band.low.iter_mut().zip(&combined[band.first * fh..]) {
+                    *d = *d * c;
+                }
+                col_fft_inv.process_with_scratch(band.low, band.scratch);
+                if !band.high.is_empty() {
+                    col_fft_inv.process_with_scratch(band.high, band.scratch);
+                }
             };
             if n_threads > 1 {
                 if let Some(p) = pool {

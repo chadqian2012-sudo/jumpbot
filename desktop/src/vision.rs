@@ -826,7 +826,14 @@ fn face_center_on_mask_ext(
 
     // C3 missing-edge diamond dual-slope extrapolation & shadowless right-contour fallback.
     if let Some(face) = extrapolate_missing_edge_diamond(&row_spans, w, by, bw, bh, slope, piece_pos) {
-        return Some(face);
+        // On a joined silhouette the long edge may belong to the starting platform.
+        let origin = piece_pos.is_some_and(|(px, py)| {
+            (by as f64..(by + bh) as f64).contains(&py)
+                && first.is_some_and(|x| (face.x - px).abs() < (face.x - x).abs())
+        });
+        if !origin {
+            return Some(face);
+        }
     }
 
     let Some(first) = first else {
@@ -2309,7 +2316,7 @@ struct TargetCandidate {
     strict: bool,
     small: bool,
     degenerate: bool,
-    halo_stripped: bool,
+    tip_isolated: bool,
     along: f64,
     cross_ratio: f64,
     model: &'static str,
@@ -2834,21 +2841,23 @@ fn find_target(
             }
         }
 
-        // A halo over the pawn can hide a separate tip in the same component.
+        // The pawn's platform or halo can rise above a nearby tip in the same component.
         let mut mask = &mut *guard.mask;
         let original_area = area;
-        if by < piece.bbox[1] && foot_bottom_y < f64::from(by + bh)
+        if f64::from(by) < piece.y && foot_bottom_y < f64::from(by + bh)
             && (bx as f64..(bx + bw) as f64).contains(&piece.x)
         {
             let near = |x: usize| (x as f64 - piece.x).abs() < min_dist;
             let mut removed = 0;
-            'rows: for i in 0..gap.min((piece.bbox[1] - by) as usize).min(bh as usize) {
+            'rows: for i in 0..gap.min(bh as usize) {
                 let y = by as usize + i;
                 let mut tip = None;
+                let mut halo = i == 0 && by < piece.bbox[1];
                 for (l, r) in segments(&mask[i * parts.width..][..parts.width]) {
-                    // The outermost sample may be mixed with the background.
-                    let inset = usize::from(r - l >= 2);
-                    if near(l) && near(r) && (l + inset..=r - inset).all(|x| brighter(x, y)) {
+                    if near(l) && near(r) {
+                        // At equal height only a bright halo can be peeled off safely.
+                        let inset = usize::from(r - l >= 2);
+                        halo = halo && (l + inset..=r - inset).all(|x| brighter(x, y));
                         removed += (r - l + 1) as i32;
                     } else if !near(l) && !near(r) && tip.is_none() && !brighter((l + r) / 2, y) {
                         tip = Some((l, r));
@@ -2857,7 +2866,7 @@ fn find_target(
                     }
                 }
                 if let Some((l, r)) = tip {
-                    if removed > 0 {
+                    if removed > 0 && (i > 0 || halo) {
                         mask = &mut mask[i * parts.width..];
                         mask[..l].fill(0);
                         mask[r + 1..parts.width].fill(0);
@@ -2923,9 +2932,9 @@ fn find_target(
             }
         }
         let (_, along, cross) = axis_components(x - piece.x, y - piece.y, slope);
-        // A tip exposed beneath a joined halo still needs an independent marker.
-        let halo_stripped = area < original_area;
-        let degenerate = halo_stripped
+        // An isolated tip on a joined platform still needs an independent marker.
+        let tip_isolated = area < original_area;
+        let degenerate = tip_isolated
             || top_width < (cfg.f("block_degenerate_top_ratio") * eff_width).max(12.0);
         // Measure only the component span beneath the visible apex. It never enters target ranking.
         let marker_chord = if degenerate && top.get(x.round() as usize) == Some(&1) {
@@ -2965,7 +2974,7 @@ fn find_target(
             strict: strict && !bottle_shadow,
             small,
             degenerate,
-            halo_stripped,
+            tip_isolated,
             marker_chord,
             along,
             cross_ratio: cross / along.abs().max(1.0),
@@ -3628,7 +3637,18 @@ fn find_target(
                 &mut diag.dot_candidates,
             ) {
                 chosen.y = dot.1;
-                if selected.halo_stripped {
+                if !separate && (selected.tip_isolated || dx > flank) {
+                    // A surviving mark on a joined face cannot establish the lower half.
+                    let end = (2. * dot.1 - chosen.top_y).round() as usize;
+                    let x = dot.0.round() as usize;
+                    if end >= by + bh
+                        || (dot.1.round() as usize..end)
+                            .any(|y| (y..=y + 1).all(|r| background(roof_pixel(x, r), r)))
+                    {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                }
+                if selected.tip_isolated {
                     // A residual arc can pull the centroid away from a gap.
                     // Check the strip between the face midpoint and the mark.
                     let mid = marker_y.unwrap_or(dot.1);
@@ -3725,7 +3745,7 @@ fn find_target(
     if needs_marker && chosen.dot.is_none() {
         // A clipped rim can leave a tip too narrow to overhang the near flank.
         // Only test the rings if that flank falls short of the projected center.
-        let clipped_rim = selected.degenerate && !selected.halo_stripped
+        let clipped_rim = selected.degenerate && !selected.tip_isolated
             && flank_y + (gap as f64) < axis_y;
         if (one_sided || clipped_rim) && bh > bw && !missing_tip {
             let roi = [apex as i32 - bw as i32, by as i32 - gap as i32, 2 * bw as i32, bh as i32];
@@ -5402,6 +5422,25 @@ mod tests {
         vision.reset_prior();
         let competing = vision.detect(&narrow_frame).unwrap().target.unwrap();
         assert_eq!(competing.dot, narrow_tgt.dot);
+
+        // The taller starting block and the marked target share a silhouette.
+        // The second apex is visible on either side, but a cut under the ink is not safe.
+        for (x, origin) in [(190., 288.), (362., 264.), (190., 276.)] {
+            let bg = [220, 227, 209];
+            let mut joined = make_synthetic_frame(553, 1050, bg);
+            draw_diamond_for_test(&mut joined, x, 540., 32., slope, [109, 148, 111], [80; 3]);
+            draw_dot_ellipse(&mut joined, x, 539., 9., 5., [245; 3]);
+            draw_diamond_for_test(&mut joined, origin, 597., 136., slope, [175; 3], [153; 3]);
+            draw_pawn_for_test(&mut joined, 276, 601);
+            vision.reset_prior();
+            let aim = vision.detect(&joined).unwrap().target.expect("second apex");
+            assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, 539.), 1.));
+            for row in joined.bgr.chunks_exact_mut(553 * 3).skip(546).take(5) {
+                row.as_chunks_mut::<3>().0[x as usize - 8..=x as usize + 8].fill(bg);
+            }
+            vision.reset_prior();
+            assert!(vision.detect(&joined).unwrap().target.is_none());
+        }
 
         // 2. Full-width diamond (top_width >= bw): unlocked by ratio <= 1.0 + 2*scale_x.
         let mut full_frame = make_synthetic_frame(553, 1050, [195, 200, 210]);
