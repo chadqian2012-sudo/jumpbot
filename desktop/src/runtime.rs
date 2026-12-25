@@ -58,6 +58,14 @@ pub fn run() -> Result<()> {
         Config::default()
     };
     o.apply(&mut cfg)?;
+    if o.harvest_score {
+        return crate::harvest::run(
+            &o.score_dir
+                .clone()
+                .unwrap_or_else(|| root.join("debug/score")),
+            &root.join("templates"),
+        );
+    }
     // Single-threaded OpenCV needs no parallel plugin search on the DLL path.
     // Keep explicit plugin selections and multi-threaded configurations intact.
     if cfg.i("cv2_threads") <= 1 && !std::env::vars_os().any(|(key, _)| {
@@ -75,14 +83,6 @@ pub fn run() -> Result<()> {
             // OpenCV reads the Windows C runtime environment. Set it before starting workers.
             unsafe { _putenv_s(key.as_ptr(), c"0".as_ptr()) };
         }
-    }
-    if o.harvest_score {
-        return crate::harvest::run(
-            &o.score_dir
-                .clone()
-                .unwrap_or_else(|| root.join("debug/score")),
-            &root.join("templates"),
-        );
     }
     if o.bench_sim {
         let report = run_offline_sim_benchmark(&cfg, cfg.s("masks_backend"))?;

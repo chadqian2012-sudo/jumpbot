@@ -522,19 +522,12 @@ fn render_reveal_band(
     saved.clear();
     let band_pad = feather_half.max(ring_half) + 2.0;
     let r_min = (prev_r.min(r) - band_pad).max(0.0);
-    let r_max = (prev_r.max(r) + band_pad).max(0.0);
-    if r_max <= 0.0 {
-        return;
-    }
-    let r_max_i = r_max.ceil() as i32;
-    let y0 = (cy - r_max_i).max(0);
-    let y1 = (cy + r_max_i + 1).min(h);
     let r_min_sq = r_min * r_min;
-    let r_max_sq = r_max * r_max;
     let inner_edge = r - feather_half;
     let outer_edge = r + feather_half;
     let clear_r = inner_edge.min(r - ring_half).max(0.0);
     let keep_r = outer_edge.max(r + ring_half).max(0.0);
+    let extent = keep_r.ceil() as i32;
     let clear_sq = clear_r * clear_r;
     let keep_sq = keep_r * keep_r;
     let clear_sq_i = clear_sq.floor() as i64;
@@ -542,19 +535,19 @@ fn render_reveal_band(
     let inv_ring = 1.0 / ring_half.max(1.0);
     let has_rim = rim_glow > 1e-4;
 
-    for y in y0..y1 {
+    for y in (cy - extent).max(0)..(cy + extent + 1).min(h) {
         let dy_i = (y - cy) as i64;
         let dy2_i = dy_i * dy_i;
         let dy2 = dy2_i as f32;
-        if dy2 > r_max_sq {
+        if dy2 >= keep_sq {
             continue;
         }
-        let dx_outer = (r_max_sq - dy2).sqrt().ceil() as i32;
+        let dx_outer = (keep_sq - dy2).sqrt().ceil() as i32;
         let lx0 = (cx - dx_outer).max(0);
         let rx1 = (cx + dx_outer + 1).min(w);
         let row_off = (y as usize) * (w as usize);
 
-        let spans: [(i32, i32); 2] = if r_min > 0.0 && dy2 < r_min_sq {
+        let spans: [(i32, i32); 2] = if dy2 < r_min_sq {
             let dx_inner = (r_min_sq - dy2).sqrt().floor() as i32;
             let lx1 = (cx - dx_inner).clamp(lx0, rx1);
             let rx0 = (cx + dx_inner).clamp(lx0, rx1);
@@ -563,20 +556,13 @@ fn render_reveal_band(
             [(lx0, rx1), (0, 0)]
         };
 
-        // Precompute fully-cleared inner [clear_l, clear_r_x) and fully-opaque outer thresholds.
-        let clear_span = if clear_r > 0.0 && dy2 < clear_sq {
+        let clear_span = if dy2 < clear_sq {
             let dx_c = (clear_sq - dy2).sqrt().floor() as i32;
             Some(((cx - dx_c).max(0), (cx + dx_c + 1).min(w)))
         } else {
             None
         };
-        if dy2 >= keep_sq {
-            continue;
-        }
-        let dx_k = (keep_sq - dy2).sqrt().ceil() as i32;
-        for (sx0, sx1) in spans {
-            let mid0 = (cx - dx_k).max(sx0);
-            let mid1 = (cx + dx_k + 1).min(sx1);
+        for (mid0, mid1) in spans {
             if mid0 >= mid1 {
                 continue;
             }
