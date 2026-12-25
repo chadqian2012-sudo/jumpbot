@@ -88,12 +88,6 @@ struct Game<'a> {
     observed_window: Option<(u64, Window)>,
     status: Value,
 }
-fn copy_frame_into(src: &Frame, dst: &mut Frame) {
-    dst.width = src.width;
-    dst.height = src.height;
-    dst.bgr.clear();
-    dst.bgr.extend_from_slice(&src.bgr);
-}
 impl Game<'_> {
     fn report(&mut self, phase: &str, fields: Value) {
         merge(&mut self.status, fields);
@@ -121,7 +115,12 @@ impl Game<'_> {
             );
         }
     }
-    fn gate(&mut self, initial: bool, timeout: Option<Duration>) -> Result<Option<(Window, u64)>> {
+    fn gate(
+        &mut self,
+        active_until: Duration,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Window, u64)>> {
+        let initial = self.round_start.is_none();
         self.vision.reset_prior();
         let mut wait = self.ctl.wait_clock();
         let mut countdown = None;
@@ -142,6 +141,10 @@ impl Game<'_> {
                 self.ctl.sleep(g, sec(1.));
                 countdown = None;
                 continue;
+            }
+            // Losing focus does not pause the run. The missing-window timer is independent.
+            if self.ctl.clock() >= active_until {
+                return Ok(None);
             }
             let now = self.ctl.wait_clock();
             let choice = Window::find(self.c, self.o.background)?;
@@ -416,7 +419,8 @@ impl Game<'_> {
                 .frame
                 .take()
                 .unwrap_or_else(|| std::mem::take(&mut self.settle_scratch));
-            outcome.detect = None;
+            // Invalidate the old observation before any capture failure or motion gap.
+            let prior = outcome.detect.take();
             let rows = match self.recognition_frame_into(w, &mut frame) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
@@ -459,9 +463,9 @@ impl Game<'_> {
             std::mem::swap(&mut prev_sample, &mut curr_sample);
             has_prev = true;
             if departed && diff < self.c.f("settle_diff_threshold") {
-                let d = self
-                    .vision
-                    .detect_piece_only_with_outline_cleaned(frame, rows.outline_cleaned())?;
+                let mut d = prior.unwrap_or_default();
+                self.vision
+                    .detect_frame_into(frame, false, rows.outline_cleaned(), &mut d)?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
                 let tol = self.c.f("settle_anchor_tol_px");
                 let close = p.zip(anchor).is_some_and(|(a, b)| points_close(a, b, tol));
@@ -1176,18 +1180,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         json!({"pid":std::process::id(),"started":chrono::Local::now().timestamp(),"pause_hotkey":cfg.s("pause_hotkey"),"max_jumps":cfg.0["max_jumps"],"daemon":o.daemon,"config":config_path,"k":cfg.f("k"),"background_kernel":"rust"}),
     );
     game.report("starting", json!({}));
-    let mut window = game.gate(true, (wait > 0.).then(|| sec(wait)))?;
+    let mut window = game.gate(Duration::MAX, (wait > 0.).then(|| sec(wait)))?;
     let active_start = game.ctl.clock();
     if window.is_some() {
         game.round_start = Some(active_start)
     }
     let runtime_limit = cfg.f("max_runtime_s");
-    let remaining_runtime = |clock: Duration| {
-        if runtime_limit > 0. {
-            sec(runtime_limit).saturating_sub(clock.saturating_sub(active_start))
-        } else {
-            Duration::MAX
-        }
+    let active_until = if runtime_limit > 0. {
+        active_start.saturating_add(sec(runtime_limit))
+    } else {
+        Duration::MAX
     };
     let mut k = cfg.f("k");
     let base = k;
@@ -1259,9 +1261,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             } else {
                 Some(sec(cfg.f("window_wait_s")))
             };
-            window = game.gate(false, timeout)?;
+            window = game.gate(active_until, timeout)?;
             if window.is_none() && !game.ctl.state().stopped {
-                break End::WindowGone;
+                break if game.ctl.clock() >= active_until {
+                    End::Finished("达到最长运行时间")
+                } else {
+                    End::WindowGone
+                };
             }
             acquisition = Instant::now();
             last_progress = game.ctl.clock();
@@ -1271,7 +1277,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Taking the snapshot invalidates the plan unless this iteration explicitly keeps it.
         let (w, g) = window.take().unwrap();
         let clock = game.ctl.clock();
-        if remaining_runtime(clock).is_zero() {
+        if clock >= active_until {
             break End::Finished("达到最长运行时间");
         }
         if !warned && clock.saturating_sub(last_progress) >= sec(90.) {
@@ -1336,7 +1342,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     return Err("开始/重玩按钮持续未消失".into());
                 }
             } else {
-                if remaining_runtime(game.ctl.clock()).is_zero() {
+                if game.ctl.clock() >= active_until {
                     break End::Finished("达到最长运行时间");
                 }
                 match game
@@ -1519,51 +1525,36 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 window = Some((w, g));
                 continue;
             }
-            ConfirmDecision::NeedSecondFrame => {
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                ripple_wait_start = None;
-                game.ctl
-                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
-            ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable => {
-                attempts += 1;
-                if attempts >= retry_limit {
-                    return Err("连续识别到的位置不稳定，已停止".into());
-                }
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                ripple_wait_start = None;
-                game.ctl
-                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
-            ConfirmDecision::WaitRipple(_, poll) => {
-                ripple_wait_start.get_or_insert(now);
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                game.ctl.sleep(g, poll.max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
             ConfirmDecision::Confirmed(ripple_score) => {
                 ripple_wait_start = None;
                 ripple_score
+            }
+            pending => {
+                let poll = if let ConfirmDecision::WaitRipple(_, poll) = pending {
+                    ripple_wait_start.get_or_insert(now);
+                    poll
+                } else {
+                    if matches!(
+                        pending,
+                        ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable
+                    ) {
+                        attempts += 1;
+                        if attempts >= retry_limit {
+                            return Err("连续识别到的位置不稳定，已停止".into());
+                        }
+                    }
+                    ripple_wait_start = None;
+                    ms(cfg.f("acquire_poll_ms"))
+                };
+                previous_confirm = Some(ConfirmRecord {
+                    aim,
+                    score: curr_score,
+                    captured_at: now,
+                });
+                std::mem::swap(&mut f, &mut game.confirm_frame_scratch);
+                game.ctl.sleep(g, poll.max(game.frame_period));
+                window = Some((w, g));
+                continue;
             }
         };
         let (d_eff, along_dist, cross_vec) =
@@ -1638,7 +1629,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         }
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
-        if remaining_runtime(game.ctl.clock()).is_zero() {
+        if game.ctl.clock() >= active_until {
             break End::Finished("达到最长运行时间");
         }
         let actual_hold_ms = match game.jump(&w, g, hold)? {
@@ -1696,7 +1687,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 || game.mode != CaptureMode::Screen
                 || game.ctl.guard(g, true).is_err()
                 || !w.is_foreground()
-                || remaining_runtime(game.ctl.clock()).is_zero()
+                || game.ctl.clock() >= active_until
                 || w.overlap(w.client_rect).is_none()
             {
                 break;
@@ -1764,7 +1755,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             &mut landed.settled,
             &mut landed.score,
             pre_score,
-            ms(2800.).min(remaining_runtime(game.ctl.clock())),
+            ms(2800.).min(active_until.saturating_sub(game.ctl.clock())),
             ms(150.),
             |step| {
                 if game.ctl.guard(g, true).is_err() {
@@ -1965,7 +1956,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if game.ctl.state().stopped {
             break End::Stopped;
         }
-        if remaining_runtime(game.ctl.clock()).is_zero() && !game.ctl.state().pause {
+        if game.ctl.clock() >= active_until && !game.ctl.state().pause {
             break End::Finished("达到最长运行时间");
         }
         if let Some(reason) = hidden {
