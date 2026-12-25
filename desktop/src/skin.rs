@@ -1,7 +1,7 @@
 use crate::Frame;
-use opencv::{core::{Point, Rect}, Result as CvResult};
+use opencv::core::{Point, Rect};
 #[cfg(test)]
-use opencv::{core::{Mat, Vec3b}, imgproc};
+use opencv::{core::{Mat, Vec3b}, imgproc, Result as CvResult};
 
 mod contours;
 mod material;
@@ -243,14 +243,13 @@ fn convert_lab(bgr: &[u8], lab: &mut [u8], l: &mut [u8], a: &mut [u8], b: &mut [
     // D65-normalised XYZ columns in BGR order. Each row sums to 4096,
     // so a weighted average still indexes 0..=LINEAR.
     static XYZ: LazyLock<[[[u32; 3]; 256]; 3]> = LazyLock::new(|| {
-        [[778, 296, 3575], [1541, 2929, 448], [1777, 871, 73]].map(|weights| {
-            std::array::from_fn(|i| {
-                let c = i as f64 / 255.0;
-                let v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-                let linear = (v * LINEAR as f64).round_ties_even() as u32;
-                weights.map(|w| w * linear)
-            })
-        })
+        let linear: [u32; 256] = std::array::from_fn(|i| {
+            let c = i as f64 / 255.0;
+            let v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            (v * LINEAR as f64).round_ties_even() as u32
+        });
+        [[778, 296, 3575], [1541, 2929, 448], [1777, 871, 73]]
+            .map(|weights| linear.map(|v| weights.map(|w| w * v)))
     });
     static CURVE: LazyLock<[u16; LINEAR + 1]> = LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -873,7 +872,7 @@ pub(crate) fn detect_skin_with(
         min_foot_ratio,
         ..Selection::default()
     };
-    visit(frame, support, allow_backdrop, &mut selection, scratch).ok()?;
+    visit(frame, support, allow_backdrop, &mut selection, scratch);
     if selection.matches.len() != 1 {
         return None;
     }
@@ -1383,12 +1382,12 @@ fn visit(
     allow_backdrop: bool,
     selection: &mut Selection,
     scratch: &mut SkinScratch,
-) -> CvResult<()> {
+) {
     let (width, height) = (frame.width as i32, frame.height as i32);
     if let Some(m) = support {
         let active = count_nonzero_bytes(m);
         if active == 0 || active as f64 / m.len() as f64 > 0.90 {
-            return Ok(());
+            return;
         }
     }
     let top = (f64::from(height) * 0.35) as i32;
@@ -2072,7 +2071,6 @@ fn visit(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2401,7 +2399,7 @@ mod tests {
                 min_foot_ratio: 0.5,
                 ..Selection::default()
             };
-            visit(frame, None, true, &mut selection, &mut scratch).unwrap();
+            visit(frame, None, true, &mut selection, &mut scratch);
             assert!(scratch.lab_buf == seq_lab.data_bytes().unwrap());
             for (i, plane) in scratch.ch_bufs.iter().enumerate() {
                 assert!(plane == seq_channels.get(i).unwrap().data_bytes().unwrap());
