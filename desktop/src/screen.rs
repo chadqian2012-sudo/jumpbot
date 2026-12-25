@@ -5287,13 +5287,7 @@ mod tests {
                 f.bgr[i..i + row.len()].copy_from_slice(row);
             }
         }
-        let d = crate::vision::Detection {
-            piece: None,
-            target: None,
-            ambiguous_target: false,
-            piece_mask: vec![],
-            block_mask: vec![],
-        };
+        let d = crate::vision::Detection::default();
         let unknown = screen.state(&f, &cfg).unwrap();
         assert_eq!(unknown, ScreenState::UnknownDark);
         assert!(!unknown.playable(&f, &cfg, &screen, &d));

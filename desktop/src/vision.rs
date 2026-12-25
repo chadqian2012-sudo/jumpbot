@@ -32,6 +32,7 @@ pub struct Detection {
     pub ambiguous_target: bool,
     pub piece_mask: Vec<u8>,
     pub block_mask: Vec<u8>,
+    pub(crate) row_bg: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4239,7 +4240,13 @@ impl Vision {
             }
             None => (frame, [0, 0]),
         };
-        self.masks.compute_into_tb(source, border, &mut out.piece_mask, &mut out.block_mask)?;
+        self.masks.compute_into_tb(
+            source,
+            border,
+            &mut out.piece_mask,
+            &mut out.block_mask,
+            &mut out.row_bg,
+        )?;
         let expected = frame.width * frame.height;
         if out.piece_mask.len() != expected || out.block_mask.len() != expected {
             return Err("Mask dimensions differ from the BGR frame".into());
@@ -4269,11 +4276,7 @@ impl Vision {
         self.last_target_diag = None;
         let prior_lid = self.unmarked_bottle.take();
         if let Some(p) = &d.piece {
-            let row_bg = if self.masks.background_row_bgr().len() == frame.height * 3 {
-                self.masks.background_row_bgr()
-            } else {
-                &[]
-            };
+            let row_bg = &d.row_bg;
             let mut diag = TargetDiagnostics::default();
             let mut scratch = TargetScratch {
                 region: &mut self.region_scratch,
@@ -4644,6 +4647,9 @@ mod dark_board_tests {
             let mut d = vision.detect(&f).unwrap();
             vision.reset_prior();
             let mut sampled = vision.detect_piece_only(&f).unwrap();
+            // A score reread may process another frame before target completion.
+            let reread = vision.detect(&source).unwrap();
+            assert_ne!(sampled.row_bg, reread.row_bg);
             vision.complete_target(&f, &mut sampled).unwrap();
             assert_eq!(sampled.piece_mask, d.piece_mask);
             assert_eq!(sampled.block_mask, d.block_mask);

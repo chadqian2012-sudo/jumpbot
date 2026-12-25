@@ -1078,16 +1078,8 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             let (u_hat, _, _) = axis_components(t0.x - p0.x, t0.y - p0.y, slope);
             let c1_x = if dir == JumpDir::Right { 170.0 } else { 383.0 };
             let c1_y = 635.0;
-            let bg_sample = if vision.masks.background_row_bgr().len() >= 3 {
-                let row = (t0.y.round() as usize).min(f.height - 1);
-                [
-                    vision.masks.background_row_bgr()[row * 3],
-                    vision.masks.background_row_bgr()[row * 3 + 1],
-                    vision.masks.background_row_bgr()[row * 3 + 2],
-                ]
-            } else {
-                [185, 195, 205]
-            };
+            let row = (t0.y.round() as usize).min(f.height - 1);
+            let bg_sample = det.row_bg.as_chunks::<3>().0[row];
             let after_f = build_sim_frame(
                 553,
                 1050,
@@ -1111,8 +1103,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             vision.reset_prior();
             let d1 = vision.detect_with_outline_cleaned(&after_f, false)?;
             if let Some(p1) = &d1.piece {
-                let cl_bg = vision.masks.background_row_bgr();
-                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cl_bg, cfg);
+                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg);
                 if landed_ok {
                     let outcome =
                         residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat);
@@ -1388,7 +1379,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                     &ripple_frame,
                     pr,
                     Some(tr),
-                    vision.masks.background_row_bgr(),
+                    &dr.row_bg,
                     slope,
                 );
                 if r_score <= 0.18 {
@@ -1431,7 +1422,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 &before_frame,
                 p0,
                 Some(t0),
-                vision.masks.background_row_bgr(),
+                &det.row_bg,
                 slope,
             );
             if r_clean > 0.18 {
@@ -1441,7 +1432,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
         }
         if matches!(sc.shape, SimShape::WhiteBlock { .. }) {
-            let wb = classify_white_block(&before_frame, t0, vision.masks.background_row_bgr(), cfg);
+            let wb = classify_white_block(&before_frame, t0, &det.row_bg, cfg);
             if !wb.is_white_block || t0.dot.is_some() {
                 return Err(format!(
                     "sim white_block_denial scenario {idx} failed denial: wb={wb:?} dot={:?}",
@@ -1546,7 +1537,6 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 t0,
                 p1,
                 &d1,
-                vision.masks.background_row_bgr(),
                 cfg,
             );
             if landed_ok {
@@ -1740,9 +1730,7 @@ mod tests {
                 top_width: 20.,
                 dot: None,
             }),
-            ambiguous_target: false,
-            piece_mask: vec![],
-            block_mask: vec![],
+            ..Detection::default()
         };
         let target = d.target.as_ref().unwrap();
         let timing = JumpTiming::initial(&cfg, &o);

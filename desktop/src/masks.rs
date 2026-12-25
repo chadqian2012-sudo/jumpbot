@@ -428,7 +428,6 @@ pub struct Masks {
     last: &'static str,
     left: Vec<f32>,
     right: Vec<f32>,
-    bg: Vec<u8>,
     pool: Option<Arc<crate::screen::WorkPool>>,
     #[cfg(any(feature = "cuda", feature = "opencl"))]
     gpu: GpuSelection,
@@ -489,7 +488,6 @@ impl Masks {
             last: "pending",
             left: Vec::new(),
             right: Vec::new(),
-            bg: Vec::new(),
             pool: None,
             #[cfg(any(feature = "cuda", feature = "opencl"))]
             gpu: GpuSelection {
@@ -512,11 +510,6 @@ impl Masks {
 
     pub fn backend(&self) -> &str {
         self.last
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn background_row_bgr(&self) -> &[u8] {
-        &self.bg
     }
 
     pub(crate) fn shared_pool(&mut self) -> Option<Arc<crate::screen::WorkPool>> {
@@ -553,7 +546,7 @@ impl Masks {
     }
 
     #[cfg(any(feature = "cuda", feature = "opencl"))]
-    fn select(&mut self, f: &Frame, rows: [usize; 2]) -> Option<Pair> {
+    fn select(&mut self, f: &Frame, rows: [usize; 2], bg: &mut Vec<u8>) -> Option<Pair> {
         if self.gpu.devices.is_none() {
             let mut devices = Vec::new();
             if self.gpu.cuda && matches!(self.mode, Mode::Auto | Mode::Cuda) {
@@ -573,8 +566,8 @@ impl Masks {
         if devices.is_empty() {
             return None;
         }
-        background_into(f, &mut self.left, &mut self.right, &mut self.bg);
-        let expected = cpu(f, &self.bg, &self.table, rows, false);
+        background_into(f, &mut self.left, &mut self.right, bg);
+        let expected = cpu(f, bg, &self.table, rows, false);
         let mut limit_ms = f64::INFINITY;
         if self.mode == Mode::Auto {
             let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
@@ -610,7 +603,7 @@ impl Masks {
         let compare = self.mode == Mode::Auto || devices.len() > 1;
         let mut validated = None;
         devices.retain_mut(|device| {
-            let result = device.compute(f, &self.bg, rows).and_then(|got| {
+            let result = device.compute(f, bg, rows).and_then(|got| {
                 if got != expected {
                     return Err("mask mismatch against CPU".into());
                 }
@@ -646,11 +639,10 @@ impl Masks {
         None
     }
 
-    pub fn compute(&mut self, f: &Frame) -> Result<Pair, String> {
-        let mut piece = Vec::new();
-        let mut block = Vec::new();
-        self.compute_into_tb(f, [0, 0], &mut piece, &mut block)?;
-        Ok((piece, block))
+    pub fn compute(&mut self, f: &Frame) -> Result<(Pair, Vec<u8>), String> {
+        let (mut piece, mut block, mut bg) = (Vec::new(), Vec::new(), Vec::new());
+        self.compute_into_tb(f, [0, 0], &mut piece, &mut block, &mut bg)?;
+        Ok(((piece, block), bg))
     }
 
     pub(crate) fn compute_into_tb(
@@ -659,6 +651,7 @@ impl Masks {
         tb_outline: [usize; 2],
         piece_out: &mut Vec<u8>,
         block_out: &mut Vec<u8>,
+        bg: &mut Vec<u8>,
     ) -> Result<(), String> {
         if !f.valid() || f.width * f.height > (i32::MAX as usize) / 3 {
             return Err("Invalid packed BGR frame dimensions".into());
@@ -676,7 +669,7 @@ impl Masks {
             let selecting = self.selects_gpu_this_frame();
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
             if selecting {
-                if let Some(pair) = self.select(f, rows) {
+                if let Some(pair) = self.select(f, rows, bg) {
                     (*piece_out, *block_out) = pair;
                     return Ok(());
                 }
@@ -685,12 +678,12 @@ impl Masks {
                 .chosen
                 .map(|i| (i, (self.mode == Mode::Auto).then(Instant::now)))
         };
-        background_into_tb(f, tb_outline, &mut self.left, &mut self.right, &mut self.bg);
+        background_into_tb(f, tb_outline, &mut self.left, &mut self.right, bg);
         #[cfg(any(feature = "cuda", feature = "opencl"))]
         if let Some((i, start)) = selected {
             let devices = self.gpu.devices.as_mut().unwrap();
             let d = &mut devices[i];
-            match d.compute(f, &self.bg, rows) {
+            match d.compute(f, bg, rows) {
                 Ok(pair) => {
                     self.last = d.kind();
                     if let Some(start) = start {
@@ -746,7 +739,7 @@ impl Masks {
         cpu_with_pool_into(
             f,
             tb_outline,
-            &self.bg,
+            bg,
             &self.table,
             rows,
             self.simd,
@@ -825,7 +818,6 @@ mod tests {
                         assert_eq!(masks.backend(), "cuda");
                         let expected = scalar.compute(&frame).unwrap();
                         assert!(actual == expected, "{width}x{height}");
-                        assert_eq!(masks.background_row_bgr(), scalar.background_row_bgr());
                         assert_detached();
                     }
                     drop(masks);
@@ -882,7 +874,7 @@ mod tests {
         ];
         let cfg = Config::default();
         for backend in ["cpu", "simd"] {
-            let (p, b) = Masks::new(&cfg, backend).compute(&frame).unwrap();
+            let ((p, b), _) = Masks::new(&cfg, backend).compute(&frame).unwrap();
             for (mask, expected) in [(p, piece), (b, block)] {
                 assert_eq!(&mask[3..20], &expected);
                 assert_eq!(&mask[..3], &[0; 3]);
@@ -917,7 +909,7 @@ mod tests {
             let tbl = tables(&cfg);
             let single = cpu_with_pool(&frame, &bg, &tbl, rows, false, None);
             let parallel = cpu_with_pool(&frame, &bg, &tbl, rows, masks.simd, Some(&pool));
-            let via_masks = masks.compute(&frame).unwrap();
+            let (via_masks, _) = masks.compute(&frame).unwrap();
             assert_eq!(parallel, single, "{w}x{h} pool vs scalar");
             assert!(!via_masks.0.is_empty());
         }
@@ -960,8 +952,9 @@ mod tests {
                 bgr,
             };
             let mut cpu_m = Masks::new(&cfg, "cpu");
-            let (cpu_p, cpu_b) = cpu_m.compute(&frame).unwrap();
-            assert_eq!(cpu_m.background_row_bgr(), &bg_px, "{name}");
+            let cpu = cpu_m.compute(&frame).unwrap();
+            let ((_, cpu_b), bg) = &cpu;
+            assert_eq!(bg, &bg_px, "{name}");
 
             for (x, &got) in cpu_b.iter().enumerate() {
                 let expected = if cols.contains(&x) { expected_val } else { 0 };
@@ -970,19 +963,19 @@ mod tests {
 
             let mut simd_m = Masks::new(&cfg, "simd");
             let simd_res = simd_m.compute(&frame).unwrap();
-            assert_eq!((cpu_p.clone(), cpu_b.clone()), simd_res, "{name} simd");
+            assert_eq!(cpu, simd_res, "{name} simd");
 
             #[cfg(feature = "cuda")]
             {
                 let mut cuda_m = Masks::new(&cfg, "cuda");
                 let cuda_res = cuda_m.compute(&frame).unwrap();
-                assert_eq!((cpu_p.clone(), cpu_b.clone()), cuda_res, "{name} cuda");
+                assert_eq!(cpu, cuda_res, "{name} cuda");
             }
             #[cfg(feature = "opencl")]
             {
                 let mut cl_m = Masks::new(&cfg, "opencl");
                 let cl_res = cl_m.compute(&frame).unwrap();
-                assert_eq!((cpu_p, cpu_b), cl_res, "{name} opencl");
+                assert_eq!(cpu, cl_res, "{name} opencl");
             }
         }
     }
@@ -1028,8 +1021,9 @@ mod tests {
                 bgr,
             };
             let mut cpu_m = Masks::new(&cfg, "cpu");
-            let (cpu_p, cpu_b) = cpu_m.compute(&frame).unwrap();
-            assert_eq!(cpu_m.background_row_bgr(), &bg_px, "{name}");
+            let cpu = cpu_m.compute(&frame).unwrap();
+            let ((_, cpu_b), bg) = &cpu;
+            assert_eq!(bg, &bg_px, "{name}");
 
             for (x, &got) in cpu_b.iter().enumerate() {
                 let expected = if matches!(x, 17 | 31) { 255 } else { 0 };
@@ -1038,19 +1032,19 @@ mod tests {
 
             let mut simd_m = Masks::new(&cfg, "simd");
             let simd_res = simd_m.compute(&frame).unwrap();
-            assert_eq!((cpu_p.clone(), cpu_b.clone()), simd_res, "{name} simd");
+            assert_eq!(cpu, simd_res, "{name} simd");
 
             #[cfg(feature = "cuda")]
             {
                 let mut cuda_m = Masks::new(&cfg, "cuda");
                 let cuda_res = cuda_m.compute(&frame).unwrap();
-                assert_eq!((cpu_p.clone(), cpu_b.clone()), cuda_res, "{name} cuda");
+                assert_eq!(cpu, cuda_res, "{name} cuda");
             }
             #[cfg(feature = "opencl")]
             {
                 let mut cl_m = Masks::new(&cfg, "opencl");
                 let cl_res = cl_m.compute(&frame).unwrap();
-                assert_eq!((cpu_p, cpu_b), cl_res, "{name} opencl");
+                assert_eq!(cpu, cl_res, "{name} opencl");
             }
         }
     }

@@ -223,7 +223,7 @@ mod tests {
         cuda.buffer = 0;
         frame.bgr.reverse();
         let expected = Masks::new(&cfg, "cpu").compute(&frame).unwrap();
-        assert_ne!(previous, expected);
+        assert_ne!(previous.0, expected.0);
         assert_eq!(masks.compute(&frame).unwrap(), expected);
         assert!(matches!(masks.backend(), "simd" | "cpu"));
         assert_eq!(masks.compute(&frame).unwrap(), expected);

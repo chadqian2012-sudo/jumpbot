@@ -1495,7 +1495,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             &f,
             piece,
             t,
-            game.vision.masks.background_row_bgr(),
+            &d.row_bg,
             cfg.f("axis_slope"),
             ripple_wait_start,
         ) {
@@ -1717,7 +1717,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         t,
                         p1,
                         d1,
-                        game.vision.masks.background_row_bgr(),
                         cfg,
                     ))
                 })
@@ -2861,9 +2860,7 @@ mod tests {
                 top_width: 44.0,
                 dot: None,
             }),
-            ambiguous_target: false,
-            piece_mask: vec![],
-            block_mask: vec![],
+            ..Detection::default()
         };
         let cl = ClosedLoopResult {
             d_target: 73.8,

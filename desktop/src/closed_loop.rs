@@ -501,7 +501,6 @@ fn decompose_error(
 }
 
 /// E1: Camera-shift-compensated closed-loop displacement measurement.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_closed_loop(
     before: &Frame,
     after: &Frame,
@@ -509,7 +508,6 @@ pub(crate) fn measure_closed_loop(
     t0: &Block,
     p1: &Piece,
     d1: &Detection,
-    bg1: &[u8],
     cfg: &Config,
 ) -> ClosedLoopResult {
     let slope = cfg.f("axis_slope");
@@ -542,7 +540,7 @@ pub(crate) fn measure_closed_loop(
 
     // Track the old target on uniform backgrounds.
     if let Some(res) = try_target_track(
-        before, after, t0, p1, d1, bg1, d_target, u_hat, v_hat, cfg,
+        before, after, t0, p1, d1, d_target, u_hat, v_hat, cfg,
     ) {
         return res;
     }
@@ -1064,7 +1062,6 @@ fn try_target_track(
     t0: &Block,
     p1: &Piece,
     d1: &Detection,
-    bg1: &[u8],
     d_target: f64,
     u_hat: (f64, f64),
     v_hat: (f64, f64),
@@ -1118,8 +1115,6 @@ fn try_target_track(
 
     let pixels = before.bgr.as_chunks::<3>().0;
 
-    // Optional background contrast guard when bg1 is supplied (3 * after.height).
-    let has_bg1 = bg1.len() == after.height * 3;
     let mut tpl_pts: Vec<(isize, isize, f64)> = Vec::new();
     for oy in -ry..=ry {
         let yy = (ty0 + oy) as usize;
@@ -1224,25 +1219,23 @@ fn try_target_track(
         [eval_masked_zncc(x, y)]
     })?;
     let c1 = (x, y);
-    if has_bg1 {
-        let cy = (c1.1.round() as isize).clamp(0, h as isize - 1) as usize;
-        let bg = &bg1[cy * 3..cy * 3 + 3];
-        let mut max_diff = 0u8;
-        for &(ox, oy, _) in tpl_pts.iter().step_by(4) {
-            let xx = c1.0.round() as isize + ox;
-            let yy = c1.1.round() as isize + oy;
-            if (0..w as isize).contains(&xx) && (0..h as isize).contains(&yy) {
-                let p = landed[yy as usize * w + xx as usize];
-                max_diff = max_diff.max(
-                    p[0].abs_diff(bg[0])
-                        .max(p[1].abs_diff(bg[1]))
-                        .max(p[2].abs_diff(bg[2])),
-                );
-            }
+    let cy = (c1.1.round() as isize).clamp(0, h as isize - 1) as usize;
+    let bg = d1.row_bg.as_chunks::<3>().0.get(cy)?;
+    let mut max_diff = 0u8;
+    for &(ox, oy, _) in tpl_pts.iter().step_by(4) {
+        let xx = c1.0.round() as isize + ox;
+        let yy = c1.1.round() as isize + oy;
+        if (0..w as isize).contains(&xx) && (0..h as isize).contains(&yy) {
+            let p = landed[yy as usize * w + xx as usize];
+            max_diff = max_diff.max(
+                p[0].abs_diff(bg[0])
+                    .max(p[1].abs_diff(bg[1]))
+                    .max(p[2].abs_diff(bg[2])),
+            );
         }
-        if max_diff < 10 {
-            return None;
-        }
+    }
+    if max_diff < 10 {
+        return None;
     }
     let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
     Some(ClosedLoopResult {
@@ -1403,13 +1396,12 @@ mod tests {
         };
         let d1 = Detection {
             piece: Some(p1.clone()),
-            target: None,
-            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: mask1,
+            row_bg: vec![200u8; h * 3],
+            ..Detection::default()
         };
-        let bg1 = vec![200u8; h * 3];
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &bg1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
         assert!(res.reg_trusted);
         assert_eq!(res.method, "dot_truth");
         assert!((res.along_err - 10.0).abs() < 1.0, "along_err={}", res.along_err);
@@ -1417,12 +1409,12 @@ mod tests {
         assert!((res.d_actual - (res.d_target + 10.0)).abs() < 1.0);
 
         let offset = Piece { y: p0.y + 60.0, ..p0 };
-        let measured = measure_closed_loop(&before, &after, &offset, &t0, &p1, &d1, &bg1, &cfg);
+        let measured = measure_closed_loop(&before, &after, &offset, &t0, &p1, &d1, &cfg);
         let dx = p1.x - measured.cam_shift.0 - offset.x;
         let dy = p1.y - measured.cam_shift.1 - offset.y;
         assert!((measured.d_actual - (dx * u_hat.0 + dy * u_hat.1)).abs() < 1e-9);
         let resized = blank_frame(w - 1, h, [0; 3]);
-        assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &bg1, &cfg).reg_trusted);
+        assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &cfg).reg_trusted);
     }
 
     #[test]
@@ -1499,13 +1491,12 @@ mod tests {
         };
         let d1 = Detection {
             piece: Some(p1.clone()),
-            target: None,
-            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: vec![0; w * h],
+            row_bg: vec![200u8; h * 3],
+            ..Detection::default()
         };
-        let bg1 = vec![200u8; h * 3];
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &bg1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
         assert!(res.reg_trusted, "expected bg_ncc trusted, got {:?}", res);
         assert_eq!(res.method, "bg_ncc");
         assert!((res.cam_shift.0 - true_cam.0).abs() < 0.75);
@@ -1564,13 +1555,12 @@ mod tests {
         };
         let d1 = Detection {
             piece: Some(p1.clone()),
-            target: None,
-            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: mask1,
+            row_bg: vec![200u8; h * 3],
+            ..Detection::default()
         };
-        let bg1 = vec![200u8; h * 3];
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &bg1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
         assert!(res.reg_trusted);
         assert_eq!(res.method, "target_track");
         assert!((res.along_err - (-6.0)).abs() < 2.0, "along_err={}", res.along_err);
@@ -1618,13 +1608,12 @@ mod tests {
         };
         let d1 = Detection {
             piece: Some(p1.clone()),
-            target: None,
-            ambiguous_target: false,
             piece_mask: vec![0; w * h],
             block_mask: vec![0; w * h],
+            row_bg: vec![180u8; h * 3],
+            ..Detection::default()
         };
-        let bg1 = vec![180u8; h * 3];
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &bg1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
         assert!(!res.reg_trusted);
         assert_eq!(res.method, "untrusted");
 
