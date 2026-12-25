@@ -921,8 +921,8 @@ unsafe fn end_drag(hwnd: HWND) {
     let settled = SCENE.with_borrow_mut(|s| {
         let s = s.as_mut()?;
         let (d, _) = s.drag.take()?;
-        let was_fast = std::mem::replace(&mut s.fast_resize, false);
         let need_font_snap = (s.font_scale - s.layout.scale).abs() > 1e-4;
+        let was_fast = std::mem::replace(&mut s.fast_resize, need_font_snap);
         Some((
             s.layout.pixels(s.layout.band(d)),
             (was_fast && d != Divider::RightRow).then(|| s.layout.diagram_pixels()),
