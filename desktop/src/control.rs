@@ -110,6 +110,11 @@ impl Control {
         self.state.lock().unwrap().request(request, Instant::now());
         self.changed.notify_all();
     }
+    fn wait(&self, generation: Option<u64>, t: Duration) {
+        let state = self.state.lock().unwrap();
+        let pending = |s: &mut State| !s.stopped && generation.is_none_or(|g| s.generation == g);
+        drop(self.changed.wait_timeout_while(state, t, pending).unwrap());
+    }
 }
 impl Controls {
     pub(crate) fn start(hotkey: &str, pipe: bool) -> Result<Self> {
@@ -169,7 +174,7 @@ impl Controls {
                         _ => {}
                     }
                 }
-                thread::sleep(Duration::from_millis(15));
+                ctrl.wait(None, Duration::from_millis(15));
             }
         });
         rx.recv().map_err(|e| e.to_string())?;
@@ -264,13 +269,7 @@ impl Controls {
         json!({"state":phase,"alive":phase!="stopped","paused":s.pause,"landing_pause_reason":s.landing_pause_reason,"pause_count":s.pause_count,"control_generation":s.generation,"hotkey_registered":s.registered,"hotkey_error":s.error,"pause_total_s":paused.as_secs_f64(),"elapsed_running":round_start.is_some() && phase!="stopped" && s.acknowledged.is_none() && !s.stopped,"active_elapsed_s":elapsed.as_secs_f64()})
     }
     pub(crate) fn sleep(&self, g: u64, t: Duration) {
-        let s = self.state();
-        drop(
-            self.shared
-                .changed
-                .wait_timeout_while(s, t, |s| s.generation == g && !s.stopped)
-                .unwrap(),
-        );
+        self.shared.wait(Some(g), t);
     }
 }
 impl Drop for Controls {
