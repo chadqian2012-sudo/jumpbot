@@ -281,31 +281,24 @@ impl OnlineCalibrator {
         dir: JumpDir,
         sample: CalibSample,
     ) -> Option<(f64, bool)> {
+        if !sample_admitted(&sample) {
+            return None;
+        }
         // Use the takeoff history before the oldest jump leaves the rolling window.
         let previous = *self.params(dir);
         let expected = self.predict(dir, sample.d_actual);
-        if !self.push(dir, sample) {
-            return None;
-        }
-        if *self.params(dir) == previous {
-            return Some((expected, false));
-        }
-        // Rebase the first residual of a new fit without training on its own landing.
-        let (_, history) = self.samples(dir).split_last()?;
-        Some((self.estimate(dir, sample.d_actual, history), true))
-    }
-
-    pub(crate) fn push(&mut self, dir: JumpDir, sample: CalibSample) -> bool {
-        if !sample_admitted(&sample) {
-            return false;
-        }
         let buf = &mut self.directions[dir as usize].samples;
         if buf.len() == MAX_CALIB_SAMPLES {
             buf.remove(0);
         }
         buf.push(sample);
         self.try_promote(dir);
-        true
+        if *self.params(dir) == previous {
+            return Some((expected, false));
+        }
+        // Rebase the first residual of a new fit without training on its own landing.
+        let (_, history) = self.samples(dir).split_last()?;
+        Some((self.estimate(dir, sample.d_actual, history), true))
     }
 
     fn try_promote(&mut self, dir: JumpDir) -> bool {
@@ -1682,7 +1675,7 @@ mod tests {
         // must still be labelled from the history available at takeoff.
         let mut turns = OnlineCalibrator::new(2.5, 0., 0.5);
         let offset = CalibSample { start_cross: 8., ..sample(400.) };
-        turns.push(JumpDir::Left, offset);
+        turns.admit_closed_loop(JumpDir::Left, offset);
         assert_eq!(turns.admit_closed_loop(JumpDir::Right, offset), Some((400., false)));
         assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 405.);
         assert_eq!(turns.predict_jump(JumpDir::Right, 160., 8.), 395.);
@@ -1695,21 +1688,23 @@ mod tests {
         assert_eq!(turns.predict_jump(JumpDir::Left, 160., 8.), 400.);
 
         // A lone large miss has limited reach. Later conflicting evidence cancels it.
-        cal.push(JumpDir::Left, sample(420.));
+        cal.admit_closed_loop(JumpDir::Left, sample(420.));
         assert_eq!(cal.predict(JumpDir::Left, 180.), 454.);
         assert_eq!(cal.predict(JumpDir::Left, 200.), 500.);
         for ms in [420., 380., 380.] {
-            cal.push(JumpDir::Left, sample(ms));
+            cal.admit_closed_loop(JumpDir::Left, sample(ms));
         }
         assert_eq!(cal.predict(JumpDir::Left, 160.), 400.);
         for ms in [420., 420., 420., 420.] {
-            cal.push(JumpDir::Right, sample(ms));
+            cal.admit_closed_loop(JumpDir::Right, sample(ms));
         }
         let adjusted = cal.predict(JumpDir::Right, 160.);
         assert!(400. < adjusted && adjusted < 416.);
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
         // Unequal evidence: 12 ms in the older part and 16/3 ms in the recent part.
-        cal.push(JumpDir::Right, sample(400.));
+        cal.admit_closed_loop(JumpDir::Right, sample(400.));
+        let invalid = CalibSample { d_actual: f64::NAN, ..sample(400.) };
+        assert!(cal.admit_closed_loop(JumpDir::Right, invalid).is_none());
         assert_eq!(cal.predict(JumpDir::Right, 160.), 408.);
         cal.local_timing = false;
         assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
@@ -1732,7 +1727,7 @@ mod tests {
         // worse than the existing local prediction. Validate actual timings.
         let mut prior = OnlineCalibrator::new(2., 0., 0.5774);
         for d in [100., 172., 100., 172., 100., 172., 100., 172., 208., 136., 208., 172., 208.] {
-            prior.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
+            prior.admit_closed_loop(JumpDir::Right, CalibSample { d_actual: d, ..sample(2. * d + 24.) });
         }
         assert!(!prior.params(JumpDir::Right).promoted);
         prior.local_timing = false;
@@ -1748,14 +1743,14 @@ mod tests {
             let mut boundary = OnlineCalibrator::new(2.61, 18., 0.5774);
             let train = [120., 240.].into_iter().cycle().take(8).map(|d| (d, bias));
             for (d, b) in train.chain(holdout) {
-                boundary.push(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + b) });
+                boundary.admit_closed_loop(JumpDir::Right, CalibSample { d_actual: d, ..sample(2.61 * d + b) });
             }
             assert!(!boundary.params(JumpDir::Right).promoted);
         }
 
         let mut sparse = OnlineCalibrator::new(2.5, 0., 0.5774);
         for d in [100., 340.] {
-            sparse.push(JumpDir::Left, CalibSample { d_actual: d, ..sample(2.5 * d + 16.) });
+            sparse.admit_closed_loop(JumpDir::Left, CalibSample { d_actual: d, ..sample(2.5 * d + 16.) });
         }
         for d in [90., 100., 340., 350.] {
             assert_eq!(sparse.predict(JumpDir::Left, d), 2.5 * d);
@@ -1763,11 +1758,11 @@ mod tests {
 
         // The first of the 256 observations supports this press, then expires.
         let mut full = OnlineCalibrator::new(2.61, 18., 0.5774);
-        full.push(JumpDir::Right, sample(446.04));
+        full.admit_closed_loop(JumpDir::Right, sample(446.04));
         for _ in 2..MAX_CALIB_SAMPLES {
-            full.push(JumpDir::Right, CalibSample { d_actual: 200., ..sample(540.) });
+            full.admit_closed_loop(JumpDir::Right, CalibSample { d_actual: 200., ..sample(540.) });
         }
-        full.push(JumpDir::Right, sample(446.04));
+        full.admit_closed_loop(JumpDir::Right, sample(446.04));
         let cl = ClosedLoopResult {
             d_target: 160., d_actual: 160., along_err: 0., cross_err: 0.,
             cam_shift: (0., 0.), reg_trusted: true, method: "bg_ncc", confidence: 1.,
@@ -1786,7 +1781,7 @@ mod tests {
         // Train Right to k=2.85, b=20.0; keep Left unpromoted.
         for i in 0..15 {
             let d = 140.0 + (i % 8) as f64 * 14.0;
-            assert!(cal.push(
+            assert!(cal.admit_closed_loop(
                 JumpDir::Right,
                 CalibSample {
                     start_cross: 0.,
@@ -1795,7 +1790,7 @@ mod tests {
                     cross_err: 1.0,
                     reg_trusted: true,
                 },
-            ));
+            ).is_some());
         }
         assert!(cal.params(JumpDir::Right).promoted);
         assert!(!cal.params(JumpDir::Left).promoted);
@@ -1834,7 +1829,7 @@ mod tests {
         for i in 0..15 {
             let d = 150.0 + i as f64 * 12.0;
             let jitter = if i % 2 == 0 { 0.4 } else { -0.4 };
-            cal.push(
+            cal.admit_closed_loop(
                 JumpDir::Left,
                 CalibSample {
                     start_cross: 0.,
@@ -1851,7 +1846,7 @@ mod tests {
         let mut cal2 = OnlineCalibrator::new(2.61, 0.0, 0.5774);
         for i in 0..15 {
             let d = 150.0 + (i % 8) as f64 * 12.0;
-            cal2.push(
+            cal2.admit_closed_loop(
                 JumpDir::Right,
                 CalibSample {
                     start_cross: 0.,
@@ -1890,7 +1885,7 @@ mod tests {
         let mut cal3 = OnlineCalibrator::new(2.61, 0.0, 0.5774);
         for i in 0..15 {
             let d = 150.0 + (i % 8) as f64 * 12.0;
-            cal3.push(
+            cal3.admit_closed_loop(
                 JumpDir::Right,
                 CalibSample {
                     start_cross: 0.,
