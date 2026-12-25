@@ -1226,6 +1226,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut warned = false;
     let limit = cfg.0["max_jumps"].as_u64().unwrap();
     let mut f = Frame::default();
+    let mut d = Detection::default();
     let end = loop {
         if game.ctl.state().stopped {
             break End::Stopped;
@@ -1373,26 +1374,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             window = Some((w, g));
             continue;
         }
-        let detection = match state {
-            ScreenState::Board | ScreenState::UnknownDark => {
-                game.vision.set_streak(records.streak);
-                Some(
-                    game.vision
-                        .detect_with_outline_cleaned(&f, rows.outline_cleaned())?,
-                )
-            }
-            _ => None,
-        };
         let mut dark_score = None;
-        let detection = detection.filter(|d| match state {
-            ScreenState::Board => true,
-            ScreenState::UnknownDark => {
-                dark_score = game.screen.dark_board_score(&f, cfg, d);
-                dark_score.is_some()
+        if matches!(state, ScreenState::Board | ScreenState::UnknownDark) {
+            game.vision.set_streak(records.streak);
+            game.vision
+                .detect_into_with_outline_cleaned(&f, rows.outline_cleaned(), &mut d)?;
+            if state == ScreenState::UnknownDark {
+                dark_score = game.screen.dark_board_score(&f, cfg, &d);
             }
-            _ => false,
-        });
-        let Some(d) = detection else {
+        }
+        if state != ScreenState::Board && dark_score.is_none() {
             missing_under_overlay = None;
             let (phase, reason) = match state {
                 ScreenState::ResultPending => ("result_pending", "正在结算，等待重玩按钮出现。"),
@@ -1414,7 +1405,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             game.ctl.sleep(g, ms(300.));
             window = Some((w, g));
             continue;
-        };
+        }
         let pair = d.aim().zip(d.target.as_ref());
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen

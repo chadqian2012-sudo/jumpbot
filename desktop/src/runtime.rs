@@ -82,6 +82,8 @@ pub fn run() -> Result<()> {
     }
     if !o.image.is_empty() {
         let timing = JumpTiming::initial(&cfg, &o);
+        let mut d = Detection::default();
+        let mut normalized = Frame::default();
         for pattern in &o.image {
             let files: Vec<PathBuf> = if Path::new(pattern).is_file() {
                 vec![PathBuf::from(pattern)]
@@ -96,19 +98,20 @@ pub fn run() -> Result<()> {
             }
             for path in files {
                 let capture = Frame::read(&path)?;
-                let (normalized, rows) = capture.resized_for_recognition(&cfg)?;
-                let f = normalized.as_ref().unwrap_or(&capture);
+                let (resized, rows) = capture.resized_for_recognition_into(
+                    &cfg, &mut Frame::default(), &mut normalized,
+                )?;
+                let f = if resized { &normalized } else { &capture };
                 let cleaned = rows.outline_cleaned();
-                let mut d = crate::vision::Detection::default();
-                let ((), times) = measure_image(o.bench_repeat, || {
+                let times = measure_image(o.bench_repeat, || {
                     vision.reset_prior();
                     let t = Instant::now();
                     vision.detect_into_with_outline_cleaned(f, cleaned, &mut d)?;
-                    Ok(((), t.elapsed().as_secs_f64() * 1e6))
+                    Ok(t.elapsed().as_secs_f64() * 1e6)
                 })?;
                 let mut row = timing.detection(&d, None);
                 row["calibrated_dist_px"] = row["dist_px"].clone();
-                if normalized.is_some() {
+                if resized {
                     map_detection_to_capture(&mut d, capture.width as f64 / f.width as f64, rows);
                     row["piece"] = json!(d.piece);
                     row["target"] = json!(d.target);
@@ -140,21 +143,15 @@ pub fn run() -> Result<()> {
 }
 
 // An ordinary image keeps its first sample. An explicit benchmark discards it as warm-up.
-fn measure_image<T>(
+fn measure_image(
     repeat: Option<NonZeroUsize>,
-    mut detect: impl FnMut() -> Result<(T, f64)>,
-) -> Result<(T, Vec<f64>)> {
-    let (mut detection, first_us) = detect()?;
-    let Some(repeat) = repeat else {
-        return Ok((detection, vec![first_us]));
-    };
-    let mut times = Vec::new();
-    for _ in 0..repeat.get() {
-        let (next, us) = detect()?;
-        detection = next;
-        times.push(us);
+    mut detect: impl FnMut() -> Result<f64>,
+) -> Result<Vec<f64>> {
+    let first = detect()?;
+    match repeat {
+        None => Ok(vec![first]),
+        Some(n) => (0..n.get()).map(|_| detect()).collect(),
     }
-    Ok((detection, times))
 }
 
 // The public image result and its annotation use the caller's pixel coordinates.
@@ -1693,14 +1690,13 @@ mod tests {
         ] {
             let repeat = Options::parse_from(args).bench_repeat;
             let mut calls = 0;
-            let (last, times) = measure_image(repeat, || {
+            let times = measure_image(repeat, || {
                 calls += 1;
-                Ok((calls, f64::from(calls)))
+                Ok(f64::from(calls))
             })
             .unwrap();
             assert_eq!(times, samples);
             assert_eq!(f64::from(calls), *samples.last().unwrap());
-            assert_eq!(last, calls);
         }
         assert!(Options::try_parse_from(["jumpbot", "--bench-repeat", "0"]).is_err());
     }
