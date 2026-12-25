@@ -88,12 +88,6 @@ struct Game<'a> {
     observed_window: Option<(u64, Window)>,
     status: Value,
 }
-fn copy_frame_into(src: &Frame, dst: &mut Frame) {
-    dst.width = src.width;
-    dst.height = src.height;
-    dst.bgr.clear();
-    dst.bgr.extend_from_slice(&src.bgr);
-}
 impl Game<'_> {
     fn report(&mut self, phase: &str, fields: Value) {
         merge(&mut self.status, fields);
@@ -416,7 +410,8 @@ impl Game<'_> {
                 .frame
                 .take()
                 .unwrap_or_else(|| std::mem::take(&mut self.settle_scratch));
-            outcome.detect = None;
+            // Invalidate the old observation before any capture failure or motion gap.
+            let prior = outcome.detect.take();
             let rows = match self.recognition_frame_into(w, &mut frame) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
@@ -459,9 +454,9 @@ impl Game<'_> {
             std::mem::swap(&mut prev_sample, &mut curr_sample);
             has_prev = true;
             if departed && diff < self.c.f("settle_diff_threshold") {
-                let d = self
-                    .vision
-                    .detect_piece_only_with_outline_cleaned(frame, rows.outline_cleaned())?;
+                let mut d = prior.unwrap_or_default();
+                self.vision
+                    .detect_frame_into(frame, false, rows.outline_cleaned(), &mut d)?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
                 let tol = self.c.f("settle_anchor_tol_px");
                 let close = p.zip(anchor).is_some_and(|(a, b)| points_close(a, b, tol));
@@ -1519,51 +1514,36 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 window = Some((w, g));
                 continue;
             }
-            ConfirmDecision::NeedSecondFrame => {
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                ripple_wait_start = None;
-                game.ctl
-                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
-            ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable => {
-                attempts += 1;
-                if attempts >= retry_limit {
-                    return Err("连续识别到的位置不稳定，已停止".into());
-                }
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                ripple_wait_start = None;
-                game.ctl
-                    .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
-            ConfirmDecision::WaitRipple(_, poll) => {
-                ripple_wait_start.get_or_insert(now);
-                previous_confirm = Some(ConfirmRecord {
-                    aim,
-                    score: curr_score,
-                    captured_at: now,
-                });
-                copy_frame_into(&f, &mut game.confirm_frame_scratch);
-                game.ctl.sleep(g, poll.max(game.frame_period));
-                window = Some((w, g));
-                continue;
-            }
             ConfirmDecision::Confirmed(ripple_score) => {
                 ripple_wait_start = None;
                 ripple_score
+            }
+            pending => {
+                let poll = if let ConfirmDecision::WaitRipple(_, poll) = pending {
+                    ripple_wait_start.get_or_insert(now);
+                    poll
+                } else {
+                    if matches!(
+                        pending,
+                        ConfirmDecision::ScoreChanged | ConfirmDecision::VectorUnstable
+                    ) {
+                        attempts += 1;
+                        if attempts >= retry_limit {
+                            return Err("连续识别到的位置不稳定，已停止".into());
+                        }
+                    }
+                    ripple_wait_start = None;
+                    ms(cfg.f("acquire_poll_ms"))
+                };
+                previous_confirm = Some(ConfirmRecord {
+                    aim,
+                    score: curr_score,
+                    captured_at: now,
+                });
+                std::mem::swap(&mut f, &mut game.confirm_frame_scratch);
+                game.ctl.sleep(g, poll.max(game.frame_period));
+                window = Some((w, g));
+                continue;
             }
         };
         let (d_eff, along_dist, cross_vec) =

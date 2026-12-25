@@ -4224,7 +4224,7 @@ impl Vision {
         Ok(out)
     }
 
-    fn detect_frame_into(
+    pub(crate) fn detect_frame_into(
         &mut self,
         frame: &Frame,
         want_target: bool,
