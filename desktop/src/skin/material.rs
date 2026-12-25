@@ -33,9 +33,24 @@ pub(super) struct CachedMaterial {
 
 #[derive(Clone, Copy)]
 pub(super) struct LabView<'a> {
-    pub pixels: &'a [[u8; 3]],
+    pub planes: &'a [Vec<u8>; 3],
     pub cols: usize,
     pub rows: usize,
+}
+
+impl LabView<'_> {
+    pub(super) fn pixel(&self, i: usize) -> [u8; 3] {
+        self.planes.each_ref().map(|ch| ch[i])
+    }
+
+    pub(super) fn pixels(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> impl ExactSizeIterator<Item = [u8; 3]> + Clone + '_ {
+        let [l, a, b] = self.planes.each_ref().map(|ch| &ch[start..][..len]);
+        l.iter().zip(a).zip(b).map(|((&l, &a), &b)| [l, a, b])
+    }
 }
 
 pub(super) struct Material {
@@ -63,8 +78,7 @@ pub(super) fn median_colour_roi_slice(
     for dy in 0..h {
         let lab_start = (oy + dy) * lab_cols + ox;
         let core_start = (core_roi.y as usize + dy) * core_cols + core_roi.x as usize;
-        for (p, &selected) in lab.pixels[lab_start..lab_start + w]
-            .iter()
+        for (p, &selected) in lab.pixels(lab_start, w)
             .zip(&core[core_start..core_start + w])
         {
             if selected == 0 {
@@ -100,8 +114,7 @@ pub(super) fn sample_head(
     for dy in 0..h {
         let lab_start = (oy + dy) * lab_cols + ox;
         let core_start = dy * w;
-        for (p, &selected) in lab.pixels[lab_start..lab_start + w]
-            .iter()
+        for (p, &selected) in lab.pixels(lab_start, w)
             .zip(&core[core_start..core_start + w])
         {
             if selected != 0 {
@@ -164,8 +177,7 @@ fn material_plane_roi_into(lab: LabView<'_>, roi: Rect, sample: &Material, plane
     for dy in 0..h {
         let lab_start = (oy + dy) * lab_cols + ox;
         let dst_start = dy * w;
-        for (&p, dst) in lab.pixels[lab_start..lab_start + w]
-            .iter()
+        for (p, dst) in lab.pixels(lab_start, w)
             .zip(&mut plane[dst_start..dst_start + w])
         {
             if p[1].wrapping_sub(a_min) > a_span
@@ -911,10 +923,7 @@ fn density_region_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn texture_planes(
-    lab_cols: usize,
-    lab_l: &[u8],
-    lab_a: &[u8],
-    lab_b: &[u8],
+    lab: LabView<'_>,
     head: Rect,
     roi: Rect,
     sample: &Material,
@@ -925,6 +934,8 @@ fn texture_planes(
     planes: &mut Vec<Mask>,
 ) {
     let (rw, rh) = (roi.width as usize, roi.height as usize);
+    let lab_cols = lab.cols;
+    let [lab_l, lab_a, lab_b] = lab.planes;
     detail_1ch_roi_into(
         lab_l,
         lab_cols,
@@ -1088,9 +1099,9 @@ fn remove_backdrop(
     mat_scratch.border_colors.clear();
     mat_scratch.border_colors.reserve(h * 4);
     for dy in 0..h {
-        let row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
+        let start = (oy + dy) * lab_cols + ox;
         for x in [0, 1, w - 2, w - 1] {
-            let p = row[x];
+            let p = lab.pixel(start + x);
             mat_scratch
                 .border_colors
                 .push(u32::from_le_bytes([p[0], p[1], p[2], 0]));
@@ -1117,10 +1128,10 @@ fn remove_backdrop(
     if !mat_scratch.bg_colors.is_empty() {
         let bg_colors = mat_scratch.bg_colors.as_slice();
         for dy in 0..h {
-            let lab_row = &lab.pixels[(oy + dy) * lab_cols + ox..][..w];
+            let lab_row = lab.pixels((oy + dy) * lab_cols + ox, w);
             let rem_row = &mut mat_scratch.remaining[dy * w..][..w];
-            for (p, dst) in lab_row.iter().zip(rem_row.iter_mut()) {
-                if *dst != 0 && bg_colors.iter().any(|bg| same_lab(p, bg)) {
+            for (p, dst) in lab_row.zip(rem_row) {
+                if *dst != 0 && bg_colors.iter().any(|bg| same_lab(&p, bg)) {
                     *dst = 0;
                 }
             }
@@ -1153,9 +1164,6 @@ fn without_backdrop_roi(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn visit_bodies(
     lab: LabView<'_>,
-    lab_l: &[u8],
-    lab_a: &[u8],
-    lab_b: &[u8],
     head: Rect,
     sample: &Material,
     cached_mat: &mut Option<CachedMaterial>,
@@ -1259,10 +1267,7 @@ pub(super) fn visit_bodies(
         if can_have_substantial {
             shaded_body = shade.then_some(sub);
             texture_planes(
-                lab.cols,
-                lab_l,
-                lab_a,
-                lab_b,
+                lab,
                 head,
                 roi,
                 sample,
@@ -1345,10 +1350,9 @@ pub(super) fn visit_bodies(
             // local border samples before opening the isolated gold core.
             for (dy, row) in mat_scratch.remaining.chunks_exact_mut(rw).enumerate() {
                 let start = (roi.y as usize + dy) * lab.cols + roi.x as usize;
-                let pixels = &lab.pixels[start..start + rw];
-                let edges = [0, 1, rw - 2, rw - 1];
-                for (dst, p) in row.iter_mut().zip(pixels) {
-                    if *dst != 0 && edges.iter().any(|&x| same_lab(p, &pixels[x])) {
+                let edges = [0, 1, rw - 2, rw - 1].map(|x| lab.pixel(start + x));
+                for (dst, p) in row.iter_mut().zip(lab.pixels(start, rw)) {
+                    if *dst != 0 && edges.iter().any(|edge| same_lab(&p, edge)) {
                         *dst = 0;
                     }
                 }
@@ -1460,10 +1464,11 @@ mod tests {
         reference_substantial(&and_out, width)
     }
 
-    fn lab_view(mat: &Mat) -> CvResult<LabView<'_>> {
-        let bytes = mat.data_bytes()?;
+    fn lab_view<'a>(mat: &Mat, planes: &'a mut [Vec<u8>; 3]) -> CvResult<LabView<'a>> {
+        let pixels = mat.data_bytes()?.as_chunks::<3>().0;
+        *planes = [0, 1, 2].map(|i| pixels.iter().map(|p| p[i]).collect());
         Ok(LabView {
-            pixels: bytes.as_chunks::<3>().0,
+            planes,
             cols: mat.cols() as usize,
             rows: mat.rows() as usize,
         })
@@ -1536,7 +1541,13 @@ mod tests {
         let patch = lab.roi(roi)?.try_clone()?;
         let expected = reference_without_backdrop(&patch, &material, 3)?;
         let mut ms = Vec::new();
-        let actual = without_backdrop_roi(lab_view(&lab)?, roi, material.data_bytes()?, 3, &mut ms);
+        let actual = without_backdrop_roi(
+            lab_view(&lab, &mut Default::default())?,
+            roi,
+            material.data_bytes()?,
+            3,
+            &mut ms,
+        );
         assert_eq!(actual.as_slice(), expected.data_bytes()?);
         Ok(())
     }
@@ -1571,7 +1582,7 @@ mod tests {
             colour,
             tolerance,
         };
-        let actual = material_plane_roi_bytes(lab_view(&lab)?, roi, &sample);
+        let actual = material_plane_roi_bytes(lab_view(&lab, &mut Default::default())?, roi, &sample);
         let data = lab.data_typed::<Vec3b>()?;
         let mut expected = Vec::with_capacity((roi.width * roi.height) as usize);
         for dy in 0..roi.height as usize {

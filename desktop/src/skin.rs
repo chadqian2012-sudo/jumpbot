@@ -214,7 +214,6 @@ pub(crate) struct WorkerScratch {
 
 #[derive(Default)]
 pub(crate) struct SkinScratch {
-    lab_buf: Vec<u8>,
     gray_buf: Vec<u8>,
     ch_bufs: [Vec<u8>; 3],
     edge_padded: Vec<i8>,
@@ -233,9 +232,8 @@ impl SkinScratch {
     }
 }
 
-// Convert the material pixels and the three Canny planes together. The 8-bit
-// path only needs sRGB linearisation and the CIE Lab transfer curve.
-fn convert_lab(bgr: &[u8], lab: &mut [u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
+// Material sampling and Canny share the same three 8-bit Lab planes.
+fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     use std::sync::LazyLock;
 
     const LINEAR: usize = 255 * 8;
@@ -262,9 +260,8 @@ fn convert_lab(bgr: &[u8], lab: &mut [u8], l: &mut [u8], a: &mut [u8], b: &mut [
     let [blue, green, red] = &*XYZ;
     let curve = &*CURVE;
     let src = bgr.as_chunks::<3>().0;
-    let dst = lab.as_chunks_mut::<3>().0;
     let n = src.len();
-    let (dst, l, a, b) = (&mut dst[..n], &mut l[..n], &mut a[..n], &mut b[..n]);
+    let (l, a, b) = (&mut l[..n], &mut a[..n], &mut b[..n]);
     for i in 0..n {
         let [bb, gg, rr] = src[i];
         let cb = &blue[bb as usize];
@@ -278,7 +275,6 @@ fn convert_lab(bgr: &[u8], lab: &mut [u8], l: &mut [u8], a: &mut [u8], b: &mut [
         l[i] = quantize(296 * y - (16 * 255 * UNIT + 50) / 100);
         a[i] = quantize(128 * UNIT + 500 * (x - y));
         b[i] = quantize(128 * UNIT + 200 * (y - z));
-        dst[i] = [l[i], a[i], b[i]];
     }
 }
 
@@ -1017,9 +1013,6 @@ fn same_lab(p: &[u8; 3], q: &[u8; 3]) -> bool {
 
 struct Scene<'a> {
     lab: material::LabView<'a>,
-    lab_l: &'a [u8],
-    lab_a: &'a [u8],
-    lab_b: &'a [u8],
     platforms: Vec<Platform>,
     support: Option<&'a [u8]>,
     width: i32,
@@ -1045,25 +1038,25 @@ impl Scene<'_> {
             let mut empty = 0;
             for row in body.y + body.height / 4..end {
                 let start = row as usize * self.lab.cols;
-                let line = &self.lab.pixels[start..][..self.lab.cols];
-                let strip = &line[left as usize..right as usize];
-                let far = line.len() - 3;
-                let agree = same_lab(&line[2], &line[far]);
+                let pixel = |x| self.lab.pixel(start + x);
+                let strip = self.lab.pixels(start + left as usize, (right - left) as usize);
+                let far = self.lab.cols - 3;
+                let margins = [pixel(2), pixel(far)];
+                let agree = same_lab(&margins[0], &margins[1]);
                 let near_foot = row.abs_diff(body.br().y) <= 3;
                 let mut exposed = false;
-                for edge in [2, far] {
+                for (edge, bg) in [2, far].into_iter().zip(&margins) {
                     // An object may cover one margin. Never pool votes across sides.
                     let index = (row + self.top) as usize * self.lab.cols + edge;
                     if !agree && self.support.is_some_and(|mask| mask[index] != 0) {
                         continue;
                     }
-                    let bg = &line[edge];
-                    exposed |= strip.iter().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
+                    exposed |= strip.clone().filter(|p| same_lab(p, bg)).count() > strip.len() / 2;
                     if (-3..=offsets[0]).contains(&(row - body.br().y)) {
                         // Ignore the blended outline. One source pixel can spread
                         // over adjacent columns but cannot span half the foot strip.
                         let mut contact = (body.x + 1..body.br().x - 1).filter(|&col| {
-                            let p = &line[col as usize];
+                            let p = &pixel(col as usize);
                             if same_lab(p, bg) {
                                 return false;
                             }
@@ -1072,8 +1065,8 @@ impl Scene<'_> {
                                 return true;
                             }
                             let i = start + col as usize;
-                            let above = self.lab_b[i - 3 * self.lab.cols];
-                            let below = self.lab_b[i + 3 * self.lab.cols];
+                            let above = self.lab.planes[2][i - 3 * self.lab.cols];
+                            let below = self.lab.planes[2][i + 3 * self.lab.cols];
                             let loss = above.min(below).saturating_sub(p[2]);
                             (0..3).any(|c| p[c].abs_diff(bg[c]).saturating_add(LAB_NOISE) >= loss)
                         });
@@ -1094,16 +1087,16 @@ impl Scene<'_> {
                         && body.x >= 4
                         && body.br().x + 3 < self.width
                         && (1..=3).all(|d| {
-                            same_lab(&line[(body.x - 1 - d) as usize], bg)
-                                && same_lab(&line[(body.br().x + d) as usize], bg)
+                            same_lab(&pixel((body.x - 1 - d) as usize), bg)
+                                && same_lab(&pixel((body.br().x + d) as usize), bg)
                         })
                     {
                         let mut run = 0;
                         let (mut rise_sum, mut bright_count) = (0u16, 0u16);
-                        for (dx, p) in strip.iter().enumerate() {
+                        for (dx, p) in strip.clone().enumerate() {
                             let i = start + left as usize + dx;
-                            let above = self.lab.pixels[i - 3 * self.lab.cols];
-                            let below = self.lab.pixels[i + 3 * self.lab.cols];
+                            let above = self.lab.pixel(i - 3 * self.lab.cols);
+                            let below = self.lab.pixel(i + 3 * self.lab.cols);
                             // A direct gold-to-platform blend has no lightness
                             // extremum towards the background as the yellow fades.
                             let rise = p[0].saturating_sub(above[0].max(below[0]));
@@ -1116,7 +1109,7 @@ impl Scene<'_> {
                                 && bg[2].saturating_sub(p[2]) <= LAB_NOISE
                                 && (brighter
                                     || darker
-                                    || (same_lab(p, bg) && !same_lab(&below, bg)))
+                                    || (same_lab(&p, bg) && !same_lab(&below, bg)))
                             {
                                 run += 1;
                                 // Resampling redistributes a bright crest across columns.
@@ -1137,7 +1130,7 @@ impl Scene<'_> {
                             }
                         }
                     }
-                    if line[2] == line[far] {
+                    if margins[0] == margins[1] {
                         break;
                     }
                 }
@@ -1276,7 +1269,7 @@ impl Scene<'_> {
             let right = (cx + rows + 1).min(b.br().x) as usize;
             let band = |y: i32| {
                 let offset = y as usize * self.lab.cols;
-                &self.lab_b[offset + left..offset + right]
+                &self.lab.planes[2][offset + left..offset + right]
             };
             let body = colour[2] - f64::from(LAB_NOISE);
             let heel = (b.y + b.height / 2..b.br().y).rev().find(|&y| {
@@ -1297,16 +1290,16 @@ impl Scene<'_> {
             if widths[b.height as usize - 1] < rows && heel == Some(b.br().y - 1) {
                 let last = (b.br().y - 1) as usize * self.lab.cols;
                 let continues = (left..right).filter(|&x| {
-                    let p = &self.lab.pixels[last + x];
-                    (1..=2).all(|dy| same_lab(p, &self.lab.pixels[last + x + dy * self.lab.cols]))
+                    let p = self.lab.pixel(last + x);
+                    (1..=2).all(|dy| same_lab(&p, &self.lab.pixel(last + x + dy * self.lab.cols)))
                 });
                 // A flat platform can share the foot colour. Only a continuing
                 // body has shading across the same strip below the contour.
                 if continues.count() > (right - left) / 2
                     && (1..=2).any(|dy| {
                         let start = last + dy * self.lab.cols;
-                        let row = &self.lab.pixels[start + left..start + right];
-                        row.iter().any(|p| !same_lab(p, &row[row.len() / 2]))
+                        let middle = self.lab.pixel(start + (left + right) / 2);
+                        self.lab.pixels(start + left, right - left).any(|p| !same_lab(&p, &middle))
                     })
                 {
                     return false;
@@ -1394,7 +1387,6 @@ fn visit(
     let crop_rows_u = (height - top) as usize;
     let crop_cols_u = frame.width;
     let crop_len = crop_rows_u * crop_cols_u;
-    scratch.lab_buf.resize(crop_len * 3, 0);
     scratch.gray_buf.resize(crop_len, 0);
     for ch in &mut scratch.ch_bufs {
         ch.resize(crop_len, 0);
@@ -1430,7 +1422,6 @@ fn visit(
     {
         struct ColorBand<'a> {
             bgr: &'a [u8],
-            lab: &'a mut [u8],
             gray: &'a mut [u8],
             ch0: &'a mut [u8],
             ch1: &'a mut [u8],
@@ -1440,7 +1431,6 @@ fn visit(
         let [c0, c1, c2] = &mut scratch.ch_bufs;
         let mut bands = Vec::with_capacity(n_bands);
         let mut rem_bgr = bgr_crop;
-        let mut rem_lab = scratch.lab_buf.as_mut_slice();
         let mut rem_gray = scratch.gray_buf.as_mut_slice();
         let mut rem_c0 = c0.as_mut_slice();
         let mut rem_c1 = c1.as_mut_slice();
@@ -1452,8 +1442,6 @@ fn visit(
             let px = rows * crop_cols_u;
             let (bgr, rb) = rem_bgr.split_at(px * 3);
             rem_bgr = rb;
-            let (lab, rl) = rem_lab.split_at_mut(px * 3);
-            rem_lab = rl;
             let (gray, rg) = rem_gray.split_at_mut(px);
             rem_gray = rg;
             let (ch0, rc0) = rem_c0.split_at_mut(px);
@@ -1462,10 +1450,10 @@ fn visit(
             rem_c1 = rc1;
             let (ch2, rc2) = rem_c2.split_at_mut(px);
             rem_c2 = rc2;
-            bands.push(ColorBand { bgr, lab, gray, ch0, ch1, ch2 });
+            bands.push(ColorBand { bgr, gray, ch0, ch1, ch2 });
         }
         let run_color = |_i: usize, band: &mut ColorBand<'_>| {
-            convert_lab(band.bgr, band.lab, band.ch0, band.ch1, band.ch2);
+            convert_lab(band.bgr, band.ch0, band.ch1, band.ch2);
             crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
         };
         if n_bands > 1 {
@@ -1669,7 +1657,7 @@ fn visit(
         }
     }
     let lab_view = material::LabView {
-        pixels: scratch.lab_buf.as_chunks::<3>().0,
+        planes: &scratch.ch_bufs,
         cols: crop_cols_u,
         rows: crop_rows_u,
     };
@@ -1794,7 +1782,7 @@ fn visit(
                     // no tolerance in gold_material can accept the colour.
                     // Each arc still has to yield a complete, separate head.
                     for arc in pts.split(|p| {
-                        let lab = lab_view.pixels[p.y as usize * crop_cols_u + p.x as usize];
+                        let lab = lab_view.pixel(p.y as usize * crop_cols_u + p.x as usize);
                         lab[2].saturating_sub(128) <= lab[1].abs_diff(128)
                     }) {
                         if arc.len() < 3 {
@@ -1894,17 +1882,9 @@ fn visit(
             }
         }
     }
-    let SkinScratch {
-        ch_bufs,
-        pool,
-        workers,
-        ..
-    } = scratch;
+    let SkinScratch { pool, workers, .. } = scratch;
     let scene = Scene {
         lab: lab_view,
-        lab_l: &ch_bufs[0],
-        lab_a: &ch_bufs[1],
-        lab_b: &ch_bufs[2],
         platforms,
         support,
         width,
@@ -2006,9 +1986,6 @@ fn visit(
             let head_global = item.head.bounds + origin;
             material::visit_bodies(
                 scene.lab,
-                scene.lab_l,
-                scene.lab_a,
-                scene.lab_b,
                 item.head.bounds,
                 sample,
                 &mut item.cached_mat,
@@ -2400,7 +2377,14 @@ mod tests {
                 ..Selection::default()
             };
             visit(frame, None, true, &mut selection, &mut scratch);
-            assert!(scratch.lab_buf == seq_lab.data_bytes().unwrap());
+            let lab = material::LabView {
+                planes: &scratch.ch_bufs,
+                cols: width as usize,
+                rows: (height - top) as usize,
+            };
+            assert!(lab.pixels(0, lab.cols * lab.rows)
+                .flatten()
+                .eq(seq_lab.data_bytes().unwrap().iter().copied()));
             for (i, plane) in scratch.ch_bufs.iter().enumerate() {
                 assert!(plane == seq_channels.get(i).unwrap().data_bytes().unwrap());
             }
