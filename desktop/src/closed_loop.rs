@@ -1692,8 +1692,6 @@ mod tests {
         assert_eq!(cal.predict(JumpDir::Right, 200.), 500.);
         // Unequal evidence: 12 ms in the older part and 16/3 ms in the recent part.
         cal.admit_closed_loop(JumpDir::Right, sample(400.));
-        let invalid = CalibSample { d_actual: f64::NAN, ..sample(400.) };
-        assert!(cal.admit_closed_loop(JumpDir::Right, invalid).is_none());
         assert_eq!(cal.predict(JumpDir::Right, 160.), 408.);
         cal.local_timing = false;
         assert_eq!(cal.predict(JumpDir::Right, 160.), 400.);
@@ -1721,6 +1719,8 @@ mod tests {
         assert!(!prior.params(JumpDir::Right).promoted);
         prior.local_timing = false;
         assert!(prior.try_promote(JumpDir::Right));
+        let invalid = CalibSample { d_actual: f64::NAN, ..sample(400.) };
+        assert!(prior.admit_closed_loop(JumpDir::Right, invalid).is_none());
 
         // Reject a lost local correction at either endpoint, and the reverse:
         // better endpoints hiding a larger miss at 180 px.
