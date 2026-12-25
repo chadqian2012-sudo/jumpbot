@@ -1716,6 +1716,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         p1,
                         d1,
                         cfg,
+                        game.vision.shared_pool().as_deref(),
                     ))
                 })
         } else {

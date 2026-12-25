@@ -2145,7 +2145,7 @@ impl ButtonTemplate {
     }
 }
 
-fn band_range(b: usize, n_threads: usize, total: usize) -> std::ops::Range<usize> {
+pub(crate) fn band_range(b: usize, n_threads: usize, total: usize) -> std::ops::Range<usize> {
     let start = b * total / n_threads;
     let end = (b + 1) * total / n_threads;
     start..end

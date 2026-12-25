@@ -1,6 +1,7 @@
 use crate::{
     landing,
     regions::{Mask, Regions},
+    screen::{band_range, WorkPool},
     vision::{axis_components, face_center, landing_marker, Block, Detection, Piece},
     Config, Frame,
 };
@@ -509,6 +510,7 @@ pub(crate) fn measure_closed_loop(
     p1: &Piece,
     d1: &Detection,
     cfg: &Config,
+    pool: Option<&WorkPool>,
 ) -> ClosedLoopResult {
     let slope = cfg.f("axis_slope");
     let (u_hat, d_target, _) = axis_components(t0.x - p0.x, t0.y - p0.y, slope);
@@ -530,7 +532,9 @@ pub(crate) fn measure_closed_loop(
 
     // Register the scene before considering anything bright near the pawn.
     // The landing ripple often covers the marker and creates bright crescents.
-    if let Some(res) = try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg) {
+    if let Some(res) =
+        try_background_zncc(before, after, p0, t0, p1, d_target, u_hat, v_hat, cfg, pool)
+    {
         return res;
     }
 
@@ -607,12 +611,14 @@ fn locate_peak<const LANES: usize>(
     y: isize,
     radius: isize,
     min_score: f64,
-    score: impl Fn(isize, isize) -> [f64; LANES],
+    pool: Option<&WorkPool>,
+    score: impl Fn(isize, isize) -> [f64; LANES] + Sync,
 ) -> Option<(f64, f64, f64)> {
-    let search = |cx: isize, cy: isize, r: isize, step: usize| {
+    let search = |cx: isize, cy: isize, r: isize, step: usize, rows: std::ops::Range<usize>| {
         let mut best = (cx, cy, -1.);
         let count = if step == 2 { LANES } else { 1 };
-        for j in (cy - r..=cy + r).step_by(step) {
+        for row in rows {
+            let j = cy - r + (row * step) as isize;
             for i in (cx - r..=cx + r).step_by(step * count) {
                 for (k, z) in score(i, j).into_iter().take(count).enumerate() {
                     let x = i + (k * step) as isize;
@@ -624,11 +630,24 @@ fn locate_peak<const LANES: usize>(
         }
         best
     };
-    let (cx, cy, coarse) = search(x, y, radius, 2);
+    let rows = radius as usize + 1;
+    let (cx, cy, coarse) = if let Some(pool) = pool {
+        let mut peaks = [(x, y, -1.); 4];
+        let n = pool.max_threads().min(peaks.len());
+        pool.for_each_mut(&mut peaks[..n], |i, best| {
+            *best = search(x, y, radius, 2, band_range(i, n, rows));
+        });
+        // Merge in row order so ties still select the first matching location.
+        peaks[1..n]
+            .iter()
+            .fold(peaks[0], |a, &b| if b.2 > a.2 { b } else { a })
+    } else {
+        search(x, y, radius, 2, 0..rows)
+    };
     if coarse < 0.50 {
         return None;
     }
-    let (x, y, peak) = search(cx, cy, 2, 1);
+    let (x, y, peak) = search(cx, cy, 2, 1, 0..5);
     if peak < min_score {
         return None;
     }
@@ -666,6 +685,7 @@ fn try_background_zncc(
     u_hat: (f64, f64),
     v_hat: (f64, f64),
     cfg: &Config,
+    pool: Option<&WorkPool>,
 ) -> Option<ClosedLoopResult> {
     const HALF: usize = 8; // 17x17 patch
     const SIDE: usize = 2 * HALF + 1;
@@ -971,7 +991,7 @@ fn try_background_zncc(
             })
         };
         if let Some((dx, dy, z)) =
-            locate_peak(expected_cam_x, expected_cam_y, SEARCH_RAD, 0.75, score)
+            locate_peak(expected_cam_x, expected_cam_y, SEARCH_RAD, 0.75, pool, score)
         {
             matches.push((i, dx, dy, z));
         }
@@ -1220,7 +1240,7 @@ fn try_target_track(
         cov / (va2 * vb2).sqrt()
     };
 
-    let (x, y, best_fine_z) = locate_peak(base_cx, base_cy, search_rad, 0.72, |x, y| {
+    let (x, y, best_fine_z) = locate_peak(base_cx, base_cy, search_rad, 0.72, None, |x, y| {
         [eval_masked_zncc(x, y)]
     })?;
     let c1 = (x, y);
@@ -1406,7 +1426,7 @@ mod tests {
             row_bg: vec![200u8; h * 3],
             ..Detection::default()
         };
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg, None);
         assert!(res.reg_trusted);
         assert_eq!(res.method, "dot_truth");
         assert!((res.along_err - 10.0).abs() < 1.0, "along_err={}", res.along_err);
@@ -1414,12 +1434,12 @@ mod tests {
         assert!((res.d_actual - (res.d_target + 10.0)).abs() < 1.0);
 
         let offset = Piece { y: p0.y + 60.0, ..p0 };
-        let measured = measure_closed_loop(&before, &after, &offset, &t0, &p1, &d1, &cfg);
+        let measured = measure_closed_loop(&before, &after, &offset, &t0, &p1, &d1, &cfg, None);
         let dx = p1.x - measured.cam_shift.0 - offset.x;
         let dy = p1.y - measured.cam_shift.1 - offset.y;
         assert!((measured.d_actual - (dx * u_hat.0 + dy * u_hat.1)).abs() < 1e-9);
         let resized = blank_frame(w - 1, h, [0; 3]);
-        assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &cfg).reg_trusted);
+        assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &cfg, None).reg_trusted);
     }
 
     #[test]
@@ -1501,9 +1521,13 @@ mod tests {
             row_bg: vec![200u8; h * 3],
             ..Detection::default()
         };
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg, None);
         assert!(res.reg_trusted, "expected bg_ncc trusted, got {:?}", res);
         assert_eq!(res.method, "bg_ncc");
+        let pool = WorkPool::new(3);
+        let parallel = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg, Some(&pool));
+        assert_eq!(parallel.cam_shift, res.cam_shift);
+        assert_eq!(parallel.confidence, res.confidence);
         assert!((res.cam_shift.0 - true_cam.0).abs() < 0.75);
         assert!((res.cam_shift.1 - true_cam.1).abs() < 0.75);
         assert!((res.along_err - 7.0).abs() < 0.75);
@@ -1565,7 +1589,7 @@ mod tests {
             row_bg: vec![200u8; h * 3],
             ..Detection::default()
         };
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg, None);
         assert!(res.reg_trusted);
         assert_eq!(res.method, "target_track");
         assert!((res.along_err - (-6.0)).abs() < 2.0, "along_err={}", res.along_err);
@@ -1618,7 +1642,7 @@ mod tests {
             row_bg: vec![180u8; h * 3],
             ..Detection::default()
         };
-        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg);
+        let res = measure_closed_loop(&before, &after, &p0, &t0, &p1, &d1, &cfg, None);
         assert!(!res.reg_trusted);
         assert_eq!(res.method, "untrusted");
 

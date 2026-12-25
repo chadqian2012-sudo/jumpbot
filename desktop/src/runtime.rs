@@ -919,6 +919,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
         backend
     };
     let mut vision = Vision::new(cfg, req_backend)?;
+    let pool = vision.shared_pool();
     let slope = cfg.f("axis_slope");
     let norm = (1.0 + slope * slope).sqrt();
     let min_ms = cfg.f("press_duration_min_ms");
@@ -1121,7 +1122,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             vision.reset_prior();
             let d1 = vision.detect_with_outline_cleaned(&after_f, false)?;
             if let Some(p1) = &d1.piece {
-                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg);
+                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg, pool.as_deref());
                 if landed_ok {
                     let outcome =
                         residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat);
@@ -1556,6 +1557,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 p1,
                 &d1,
                 cfg,
+                pool.as_deref(),
             );
             if landed_ok {
                 let outcome =
