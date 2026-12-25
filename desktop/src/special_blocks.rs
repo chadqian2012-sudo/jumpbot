@@ -6,7 +6,7 @@ pub use catalog::SpecialKind;
 
 type Surface = (f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComponentStats {
     pub id: u32,
     pub bbox: [usize; 4], // [x, y, bw, bh]
@@ -65,16 +65,10 @@ pub struct SpecialRefinement {
 }
 
 fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32]>) -> Vec<ComponentStats> {
-    let mut stats = Vec::new();
-    crate::regions::Mask::from_pixels(mask, w, h).visit_components(|id, y, x, end| {
+    let mask = crate::regions::Mask::from_pixels(mask, w, h);
+    let mut stats = mask.collect_components(|stats, id, y, x, end| {
         if id > stats.len() {
-            stats.push(ComponentStats {
-                id: id as u32,
-                bbox: [x, y, 0, 0],
-                area: 0,
-                sum_x: 0,
-                sum_y: 0,
-            });
+            stats.push(ComponentStats { id: id as u32, bbox: [x, y, 0, 0], ..Default::default() });
         }
         let st = &mut stats[id - 1];
         st.bbox[0] = st.bbox[0].min(x);
