@@ -57,27 +57,31 @@ pub struct SpecialRefinement {
 // Reuse the same eight-connected runs as ordinary platforms. Only recognizers
 // that inspect a component pixel by pixel need a dense label image.
 fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32]>) -> Vec<ComponentStats> {
-    let mut scratch = crate::regions::RegionScratch::default();
-    let parts = crate::regions::Mask::from_pixels(mask, w, h).spans_with(&mut scratch);
-    let mut stats = Vec::with_capacity(parts.stats.len() - 1);
-    for (id, &bounds) in parts.stats.iter().enumerate().skip(1) {
-        let [x, y, bw, bh, area] = bounds.map(|n| n as usize);
-        let (mut sum_x, mut sum_y) = (0, 0);
-        for (row, start, end) in parts.component_rows(id) {
-            let n = (end - start) as u64;
-            sum_x += (start + end - 1) as u64 * n / 2;
-            sum_y += row as u64 * n;
-            if let Some(image) = &mut labels {
-                image[row * w + start..row * w + end].fill(id as u32);
-            }
+    let mut stats = Vec::new();
+    crate::regions::Mask::from_pixels(mask, w, h).visit_components(|id, y, x, end| {
+        if id > stats.len() {
+            stats.push(ComponentStats {
+                id: id as u32,
+                bbox: [x, y, 0, 0],
+                area: 0,
+                sum_x: 0,
+                sum_y: 0,
+            });
         }
-        stats.push(ComponentStats {
-            id: id as u32,
-            bbox: [x, y, bw, bh],
-            area,
-            sum_x,
-            sum_y,
-        });
+        let st = &mut stats[id - 1];
+        st.bbox[0] = st.bbox[0].min(x);
+        st.bbox[2] = st.bbox[2].max(end);
+        st.bbox[3] = y + 1 - st.bbox[1];
+        let n = end - x;
+        st.area += n;
+        st.sum_x += (x + end - 1) as u64 * n as u64 / 2;
+        st.sum_y += y as u64 * n as u64;
+        if let Some(image) = &mut labels {
+            image[y * w + x..y * w + end].fill(st.id);
+        }
+    });
+    for st in &mut stats {
+        st.bbox[2] -= st.bbox[0];
     }
     stats
 }

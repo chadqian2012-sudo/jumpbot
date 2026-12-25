@@ -643,7 +643,7 @@ impl Mask {
         // An exterior contour includes enclosed holes. The eight-connected
         // foreground has a four-connected background, including at diagonals.
         self.invert();
-        self.spans_into(false, &mut scratch.spans, &mut scratch.parents);
+        self.label_runs::<true>(false, &mut scratch.spans, &mut scratch.parents);
         scratch.exterior.clear();
         scratch.exterior.resize(scratch.parents.len(), false);
         for span in &scratch.spans {
@@ -693,12 +693,59 @@ impl Mask {
         self.spans_with(scratch)
     }
 
-    fn spans_into(&self, diagonal: bool, spans: &mut Vec<Span>, parents: &mut Vec<usize>) {
-        spans.clear();
+    fn label_runs<const KEEP: bool>(
+        &self,
+        diagonal: bool,
+        spans: &mut Vec<Span>,
+        parents: &mut Vec<usize>,
+    ) {
         parents.clear();
-        let min_cap = self.height.saturating_mul(2);
-        if spans.capacity() < min_cap {
-            spans.reserve(min_cap - spans.len());
+        self.scan_runs::<KEEP>(diagonal, spans, |_, _, _, mut neighbors| {
+            if let Some(first) = neighbors.next() {
+                // A continuing run inherits its label. Only bridges need a union.
+                let mut label = root(parents, first.id);
+                for old in neighbors {
+                    let other = root(parents, old.id);
+                    parents[label.max(other)] = label.min(other);
+                    label = label.min(other);
+                }
+                label
+            } else {
+                let label = parents.len();
+                parents.push(label);
+                label
+            }
+        });
+    }
+
+    // Special platforms need totals, not reusable contours. Keep just two rows
+    // while resolving bridges, then replay the same runs in first-pixel order.
+    pub(crate) fn visit_components(&self, mut visit: impl FnMut(usize, usize, usize, usize)) {
+        let mut rows = Vec::new();
+        let mut parents = Vec::new();
+        self.label_runs::<false>(true, &mut rows, &mut parents);
+        Self::compact(&mut parents);
+        let mut ids = parents.into_iter();
+        self.scan_runs::<false>(true, &mut rows, |y, start, end, mut neighbors| {
+            // A new label was created exactly when there were no neighbours.
+            let id = match neighbors.next() {
+                Some(span) => span.id,
+                None => ids.next().unwrap(),
+            };
+            visit(id, y, start, end);
+            id
+        });
+    }
+
+    fn scan_runs<const KEEP: bool>(
+        &self,
+        diagonal: bool,
+        spans: &mut Vec<Span>,
+        mut assign: impl FnMut(usize, usize, usize, std::slice::Iter<'_, Span>) -> usize,
+    ) {
+        spans.clear();
+        if KEEP {
+            spans.reserve(self.height.saturating_mul(2));
         }
         let mut previous = 0..0;
         for (y, row) in self.bits.chunks_exact(self.stride).enumerate() {
@@ -725,23 +772,11 @@ impl Mask {
                 while next < previous.end && spans[next].end + margin <= start {
                     next += 1;
                 }
-                let mut neighbors = spans[next..previous.end]
-                    .iter()
-                    .take_while(|old| old.x < x + margin);
-                let id = if let Some(first) = neighbors.next() {
-                    // A continuing run inherits its label. Only bridges need a union.
-                    let mut label = root(parents, first.id);
-                    for old in neighbors {
-                        let other = root(parents, old.id);
-                        parents[label.max(other)] = label.min(other);
-                        label = label.min(other);
-                    }
-                    label
-                } else {
-                    let label = parents.len();
-                    parents.push(label);
-                    label
-                };
+                let mut limit = next;
+                while limit < previous.end && spans[limit].x < x + margin {
+                    limit += 1;
+                }
+                let id = assign(y, start, x, spans[next..limit].iter());
                 spans.push(Span {
                     x: start,
                     end: x,
@@ -749,23 +784,31 @@ impl Mask {
                     id,
                 });
             }
-            previous = begin..spans.len();
+            if !KEEP {
+                spans.drain(..begin);
+            }
+            previous = if KEEP { begin } else { 0 }..spans.len();
         }
     }
 
-    fn component_stats(&self, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
-        self.spans_into(true, &mut scratch.spans, &mut scratch.parents);
+    fn compact(parents: &mut [usize]) -> usize {
         // Unions point to smaller indices. Compact in first-pixel order in place.
         let mut count = 0;
-        for i in 0..scratch.parents.len() {
-            let parent = scratch.parents[i];
-            scratch.parents[i] = if i == parent {
+        for i in 0..parents.len() {
+            let parent = parents[i];
+            parents[i] = if i == parent {
                 count += 1;
                 count
             } else {
-                scratch.parents[parent]
+                parents[parent]
             };
         }
+        count
+    }
+
+    fn component_stats(&self, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
+        self.label_runs::<true>(true, &mut scratch.spans, &mut scratch.parents);
+        let count = Self::compact(&mut scratch.parents);
         let mut stats = Vec::with_capacity(count + 1);
         stats.push([0; 5]);
         for span in &mut scratch.spans {
@@ -851,7 +894,7 @@ pub(crate) struct BlockRegionsRef<'a> {
 }
 
 impl BlockRegionsRef<'_> {
-    pub(crate) fn component_rows(&self, id: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    fn component_rows(&self, id: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         let mut cur = self.span_heads[id];
         std::iter::from_fn(move || {
             if cur == u32::MAX {

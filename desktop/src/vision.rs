@@ -1039,18 +1039,13 @@ pub(crate) fn classify_white_block(
     let mut white_count = 0;
     let mut distances = [0; 256];
     let sample = |p: [u8; 3], bg: [u8; 3], bins: &mut [i32; 256]| {
-        let distance = p[0]
-            .abs_diff(bg[0])
-            .max(p[1].abs_diff(bg[1]))
-            .max(p[2].abs_diff(bg[2]));
-        bins[usize::from(distance)] += 1;
+        let distance = bg_dist(p, bg);
+        bins[distance as usize] += 1;
         let v = p[0].max(p[1]).max(p[2]);
         if v < val_min || distance < 12 {
             return 0;
         }
-        let mn = p[0].min(p[1]).min(p[2]);
-        let sat = if v == 0 { 0 } else { 255 * i32::from(v - mn) / i32::from(v) };
-        i32::from(sat <= sat_max)
+        i32::from(hsv_sat_255(p) <= sat_max)
     };
 
     if tw >= 20.0 * scale_x {
@@ -2029,7 +2024,7 @@ pub(crate) fn refine_dot_soft_argmax(
             }
             let idx = gy * gw + gx;
             for &(rx, ref chords, inside, ring) in &kernels {
-                if inside == 0 || ring == 0 {
+                if ring == 0 {
                     continue;
                 }
                 let (mut in_sum, mut out_sum) = (0u64, 0u64);
