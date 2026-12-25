@@ -611,20 +611,23 @@ fn gray(p: &[u8; 3]) -> f32 {
 
 // The camera search uses offsets and target tracking uses absolute coordinates.
 // Keep the same row-major tie breaking and refine only the winning peak.
-fn locate_peak(
+fn locate_peak<const LANES: usize>(
     x: isize,
     y: isize,
     radius: isize,
     min_score: f64,
-    score: impl Fn(isize, isize) -> f64,
+    score: impl Fn(isize, isize) -> [f64; LANES],
 ) -> Option<(f64, f64, f64)> {
     let search = |cx: isize, cy: isize, r: isize, step: usize| {
         let mut best = (cx, cy, -1.);
+        let count = if step == 2 { LANES } else { 1 };
         for j in (cy - r..=cy + r).step_by(step) {
-            for i in (cx - r..=cx + r).step_by(step) {
-                let z = score(i, j);
-                if z > best.2 {
-                    best = (i, j, z);
+            for i in (cx - r..=cx + r).step_by(step * count) {
+                for (k, z) in score(i, j).into_iter().take(count).enumerate() {
+                    let x = i + (k * step) as isize;
+                    if x <= cx + r && z > best.2 {
+                        best = (x, j, z);
+                    }
                 }
             }
         }
@@ -638,6 +641,7 @@ fn locate_peak(
     if peak < min_score {
         return None;
     }
+    let score = |x, y| score(x, y)[0];
     let refine = |a: f64, b: f64| {
         let curvature = a - 2. * peak + b;
         if a > 0. && b > 0. && curvature < -1e-6 {
@@ -874,7 +878,10 @@ fn try_background_zncc(
     let stride = w + 1;
     let landing = after.bgr.as_chunks::<3>().0;
     let mut sat = vec![[0f64; 2]; stride * WINDOW];
-    let mut gray_rows = vec![0f32; w * WINDOW];
+    const LANES: usize = 8;
+    // Border positions in a batch may extend past a row. Their scores stay invalid.
+    const PAD: usize = 2 * (LANES - 1);
+    let mut gray_rows = vec![0f32; w * WINDOW + PAD * 2];
     let mut ready = 0;
     let mut order: Vec<_> = (0..selected.len()).collect();
     order.sort_unstable_by_key(|&i| selected[i].cy);
@@ -886,7 +893,7 @@ fn try_background_zncc(
         for y in ready..stop {
             let last = y % WINDOW * stride;
             let current = (y + 1) % WINDOW * stride;
-            let row = &mut gray_rows[y % WINDOW * w..][..w];
+            let row = &mut gray_rows[PAD + y % WINDOW * w..][..w];
             let (mut sum, mut squares) = (0., 0.);
             for (x, pixel) in row.iter_mut().enumerate() {
                 *pixel = gray(&landing[y * w + x]);
@@ -915,39 +922,57 @@ fn try_background_zncc(
         for v in &mut patch {
             *v -= mean;
         }
-        let score = |dx, dy| {
-            let x: isize = cand.cx as isize + dx;
-            let y: isize = cand.cy as isize + dy;
-            if x < HALF as isize
-                || y < HALF as isize
-                || x as usize + HALF >= w
-                || y as usize + HALF >= h
-                || hud(x, y)
-                || overlaps(x, y, p1.bbox, 8)
-            {
-                return -1.;
+        // Process offsets together without changing the order of any dot product.
+        let score = |dx: isize, dy: isize| {
+            let y = cand.cy as isize + dy;
+            if y < HALF as isize || y as usize + HALF >= h {
+                return [-1.; LANES];
             }
-            let left = x as usize - HALF;
-            let right = left + SIDE;
             let top = y as usize - HALF;
             let a = top % WINDOW * stride;
             let b = (top + SIDE) % WINDOW * stride;
-            let area = |k: usize| {
-                sat[b + right][k] + sat[a + left][k] - sat[a + right][k] - sat[b + left][k]
-            };
-            let sum = area(0);
-            let variance = area(1) - sum * sum / PATCH_N;
-            if variance <= 1e-3 {
-                return -1.;
-            }
-            let mut dot = 0.;
-            for (j, row) in patch.chunks_exact(SIDE).enumerate() {
-                let values = &gray_rows[(top + j) % WINDOW * w + left..][..SIDE];
-                for (&p, &v) in row.iter().zip(values) {
-                    dot += p * f64::from(v);
+            let start_x = cand.cx as isize + dx;
+            let mut denom = [0.; LANES];
+            for (k, weight) in denom.iter_mut().enumerate() {
+                let x = start_x + (2 * k) as isize;
+                if x < HALF as isize
+                    || x as usize + HALF >= w
+                    || hud(x, y)
+                    || overlaps(x, y, p1.bbox, 8)
+                {
+                    continue;
+                }
+                let l = x as usize - HALF;
+                let r = l + SIDE;
+                let area = |j: usize| sat[b + r][j] + sat[a + l][j] - sat[a + r][j] - sat[b + l][j];
+                let sum = area(0);
+                let variance = area(1) - sum * sum / PATCH_N;
+                if variance > 1e-3 {
+                    *weight = variance.sqrt();
                 }
             }
-            dot * norm / variance.sqrt()
+            if denom == [0.; LANES] {
+                return [-1.; LANES];
+            }
+            // At least one patch fits, so the batch can overhang by at most PAD.
+            let first = (start_x - HALF as isize + PAD as isize) as usize;
+            let mut dot = [0.; LANES];
+            for (j, row) in patch.chunks_exact(SIDE).enumerate() {
+                let start = (top + j) % WINDOW * w + first;
+                let values = &gray_rows[start..][..SIDE + PAD];
+                for (i, &p) in row.iter().enumerate() {
+                    for k in 0..LANES {
+                        dot[k] += p * f64::from(values[i + 2 * k]);
+                    }
+                }
+            }
+            std::array::from_fn(|k| {
+                if denom[k] > 0. {
+                    dot[k] * norm / denom[k]
+                } else {
+                    -1.
+                }
+            })
         };
         if let Some((dx, dy, z)) =
             locate_peak(expected_cam_x, expected_cam_y, SEARCH_RAD, 0.75, score)
@@ -1202,7 +1227,9 @@ fn try_target_track(
         cov / (va2 * vb2).sqrt()
     };
 
-    let (x, y, best_fine_z) = locate_peak(base_cx, base_cy, search_rad, 0.72, eval_masked_zncc)?;
+    let (x, y, best_fine_z) = locate_peak(base_cx, base_cy, search_rad, 0.72, |x, y| {
+        [eval_masked_zncc(x, y)]
+    })?;
     let c1 = (x, y);
     if has_bg1 {
         let cy = (c1.1.round() as isize).clamp(0, h as isize - 1) as usize;
