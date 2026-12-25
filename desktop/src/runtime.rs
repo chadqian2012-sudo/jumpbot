@@ -58,6 +58,24 @@ pub fn run() -> Result<()> {
         Config::default()
     };
     o.apply(&mut cfg)?;
+    // Single-threaded OpenCV needs no parallel plugin search on the DLL path.
+    // Keep explicit plugin selections and multi-threaded configurations intact.
+    if cfg.i("cv2_threads") <= 1 && !std::env::vars_os().any(|(key, _)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("OPENCV_PARALLEL_") || key.starts_with("OPENCV_CORE_")
+    }) {
+        unsafe extern "C" {
+            fn _putenv_s(name: *const i8, value: *const i8) -> i32;
+        }
+        for key in [
+            c"OPENCV_PARALLEL_PRIORITY_ONETBB",
+            c"OPENCV_PARALLEL_PRIORITY_TBB",
+            c"OPENCV_PARALLEL_PRIORITY_OPENMP",
+        ] {
+            // OpenCV reads the Windows C runtime environment. Set it before starting workers.
+            unsafe { _putenv_s(key.as_ptr(), c"0".as_ptr()) };
+        }
+    }
     if o.harvest_score {
         return crate::harvest::run(
             &o.score_dir
