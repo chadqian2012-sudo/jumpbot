@@ -6,7 +6,7 @@ pub use catalog::SpecialKind;
 
 type Surface = (f64, f64, f64, f64, [i32; 4], f64, Vec<(f64, f64)>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComponentStats {
     pub id: u32,
     pub bbox: [usize; 4], // [x, y, bw, bh]
@@ -22,13 +22,23 @@ impl ComponentStats {
     }
 }
 
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct CclResult {
-    pub width: usize,
-    pub height: usize,
-    pub labels: Vec<u32>,
-    pub stats: Vec<ComponentStats>,
+// All foreground pixels in a 2×2 cell are eight-connected, even diagonally.
+// The source mask distinguishes background pixels sharing that cell.
+#[derive(Default)]
+struct CclResult<'a> {
+    width: usize,
+    mask: &'a [u8],
+    labels: Vec<u32>,
+    stats: Vec<ComponentStats>,
+}
+
+impl CclResult<'_> {
+    fn label_at(&self, x: usize, y: usize) -> u32 {
+        if self.mask[y * self.width + x] == 0 {
+            return 0;
+        }
+        self.labels[y / 2 * self.width.div_ceil(2) + x / 2]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,19 +64,11 @@ pub struct SpecialRefinement {
     pub contour: Vec<(f64, f64)>,
 }
 
-// Reuse the same eight-connected runs as ordinary platforms. Only recognizers
-// that inspect a component pixel by pixel need a dense label image.
 fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32]>) -> Vec<ComponentStats> {
-    let mut stats = Vec::new();
-    crate::regions::Mask::from_pixels(mask, w, h).visit_components(|id, y, x, end| {
+    let mask = crate::regions::Mask::from_pixels(mask, w, h);
+    let mut stats = mask.collect_components(|stats, id, y, x, end| {
         if id > stats.len() {
-            stats.push(ComponentStats {
-                id: id as u32,
-                bbox: [x, y, 0, 0],
-                area: 0,
-                sum_x: 0,
-                sum_y: 0,
-            });
+            stats.push(ComponentStats { id: id as u32, bbox: [x, y, 0, 0], ..Default::default() });
         }
         let st = &mut stats[id - 1];
         st.bbox[0] = st.bbox[0].min(x);
@@ -77,7 +79,8 @@ fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32
         st.sum_x += (x + end - 1) as u64 * n as u64 / 2;
         st.sum_y += y as u64 * n as u64;
         if let Some(image) = &mut labels {
-            image[y * w + x..y * w + end].fill(st.id);
+            let row = (y / 2) * w.div_ceil(2);
+            image[row + x / 2..row + end.div_ceil(2)].fill(st.id);
         }
     });
     for st in &mut stats {
@@ -86,13 +89,14 @@ fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32
     stats
 }
 
-pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
+fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult<'_> {
     let Some(len) = w.checked_mul(h).filter(|&n| n != 0 && n <= mask.len()) else {
-        return CclResult { width: w, height: h, labels: Vec::new(), stats: Vec::new() };
+        return CclResult::default();
     };
-    let mut labels = vec![0; len];
-    let stats = component_stats(&mask[..len], w, h, Some(&mut labels));
-    CclResult { width: w, height: h, labels, stats }
+    let mask = &mask[..len];
+    let mut labels = vec![0; w.div_ceil(2) * h.div_ceil(2)];
+    let stats = component_stats(mask, w, h, Some(&mut labels));
+    CclResult { width: w, mask, labels, stats }
 }
 
 fn cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -465,7 +469,7 @@ fn silver_ring_pair(
 
             // Inspect the middle half of the disc. A cut beside the rounded
             // center can miss both center lines, especially after mirroring.
-            let on_disc = |x, y| ccl.labels[y * rw + x] == inner.id;
+            let on_disc = |x, y| ccl.label_at(x, y) == inner.id;
             let pixel = |x, y| bgr_at(frame, rx0 + x, ry0 + y);
             let light = |x, y| pixel(x, y).into_iter().map(i32::from).sum::<i32>();
             let mut gaps = (iy + ibh / 4..iy + ibh - ibh / 4)
@@ -539,7 +543,7 @@ fn silver_ring_pair(
             let mut o_cnt = 0u64;
             for ly in oy..oy + obh {
                 for lx in ox..ox + obw {
-                    if ccl.labels[ly * rw + lx] == outer.id {
+                    if ccl.label_at(lx, ly) == outer.id {
                         let p = bgr_at(frame, rx0 + lx, ry0 + ly);
                         o_v_sum += u64::from(p[0].max(p[1]).max(p[2]));
                         o_cnt += 1;
@@ -569,7 +573,7 @@ fn silver_ring_pair(
                     let gx = (mid_cx + rx_s * ca).round() as isize;
                     let gy = (mid_cy + ry_s * sa).round() as isize;
                     if gx >= 0 && gy >= 0 && (gx as usize) < rw && (gy as usize) < rh {
-                        let g_lbl = ccl.labels[gy as usize * rw + gx as usize];
+                        let g_lbl = ccl.label_at(gx as usize, gy as usize);
                         if g_lbl != outer.id && g_lbl != inner.id {
                             let p = bgr_at(frame, rx0 + gx as usize, ry0 + gy as usize);
                             let gv = f64::from(p[0].max(p[1]).max(p[2]));
@@ -827,7 +831,7 @@ fn detect_rubiks_cube(
         if !(0..rw as isize).contains(&ix) || !(0..rh as isize).contains(&iy) {
             return None;
         }
-        let id = components.labels[iy as usize * rw + ix as usize];
+        let id = components.label_at(ix as usize, iy as usize);
         id.checked_sub(1).map(|i| &components.stats[i as usize])
     };
     let mut best = None;
@@ -1507,7 +1511,7 @@ pub(crate) fn detect_wechat_pay(
             let mut row_left_green = false;
             let mut row_white_pending = 0usize;
             for lx in gx..gx + gw {
-                let lbl = ccl.labels[ly * rw + lx];
+                let lbl = ccl.label_at(lx, ly);
                 if lbl == st.id {
                     if row_left_green && row_white_pending > 0 {
                         white_in_logo += row_white_pending;
@@ -1976,9 +1980,11 @@ mod tests {
         assert_eq!(res.stats[2].area, 2);
         assert_eq!(res.stats[2].bbox, [2, 5, 2, 1]);
         // All pixels in the U-shape must share label 1.
-        assert_eq!(res.labels[0], 1);
-        assert_eq!(res.labels[2], 1);
-        assert_eq!(res.labels[2 * 8 + 1], 1);
+        assert_eq!(res.label_at(0, 0), 1);
+        assert_eq!(res.label_at(2, 0), 1);
+        assert_eq!(res.label_at(1, 2), 1);
+        assert_eq!(res.label_at(1, 0), 0);
+        assert_eq!(res.label_at(7, 3), 2);
     }
 
     #[test]
