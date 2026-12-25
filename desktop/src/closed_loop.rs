@@ -206,10 +206,14 @@ pub(crate) struct OnlineCalibrator {
     base_b: f64,
     cross_ms_per_px: f64,
     pub(crate) local_timing: bool,
-    left: DirParams,
-    right: DirParams,
-    samples_left: Vec<CalibSample>,
-    samples_right: Vec<CalibSample>,
+    directions: [DirectionFit; 2],
+}
+
+struct DirectionFit {
+    params: DirParams,
+    samples: Vec<CalibSample>,
+    train_len: usize,
+    candidate: Option<DirParams>,
 }
 
 const MAX_CALIB_SAMPLES: usize = 256;
@@ -225,10 +229,12 @@ impl OnlineCalibrator {
             base_b,
             cross_ms_per_px: (base_k * slope).clamp(0., 2. * HUBER_DELTA_MS / LATERAL_LIMIT_PX),
             local_timing: true,
-            left: DirParams::unpromoted(base_k, base_b),
-            right: DirParams::unpromoted(base_k, base_b),
-            samples_left: Vec::new(),
-            samples_right: Vec::new(),
+            directions: std::array::from_fn(|_| DirectionFit {
+                params: DirParams::unpromoted(base_k, base_b),
+                samples: Vec::new(),
+                train_len: 0,
+                candidate: None,
+            }),
         }
     }
 
@@ -238,17 +244,11 @@ impl OnlineCalibrator {
     }
 
     pub(crate) fn params(&self, dir: JumpDir) -> &DirParams {
-        match dir {
-            JumpDir::Left => &self.left,
-            JumpDir::Right => &self.right,
-        }
+        &self.directions[dir as usize].params
     }
 
     pub(crate) fn samples(&self, dir: JumpDir) -> &[CalibSample] {
-        match dir {
-            JumpDir::Left => &self.samples_left,
-            JumpDir::Right => &self.samples_right,
-        }
+        &self.directions[dir as usize].samples
     }
 
     pub(crate) fn predict(&self, dir: JumpDir, d: f64) -> f64 {
@@ -265,7 +265,7 @@ impl OnlineCalibrator {
         // Reserve one full offset so a single jump cannot enable lateral correction.
         let reserve = LATERAL_LIMIT_PX.powi(2);
         let (mut before, mut after) = (0., reserve);
-        for sample in self.samples_left.iter().chain(&self.samples_right) {
+        for sample in self.directions.iter().flat_map(|d| &d.samples) {
             before += sample.start_cross.abs().min(LATERAL_LIMIT_PX).powi(2);
             after += sample.cross_err.powi(2);
         }
@@ -301,48 +301,40 @@ impl OnlineCalibrator {
         if !sample_admitted(&sample) {
             return false;
         }
-        let buf = match dir {
-            JumpDir::Left => &mut self.samples_left,
-            JumpDir::Right => &mut self.samples_right,
-        };
-        if buf.len() >= MAX_CALIB_SAMPLES {
-            let excess = buf.len() + 1 - MAX_CALIB_SAMPLES;
-            buf.drain(..excess);
+        let buf = &mut self.directions[dir as usize].samples;
+        if buf.len() == MAX_CALIB_SAMPLES {
+            buf.remove(0);
         }
         buf.push(sample);
         self.try_promote(dir);
         true
     }
 
-    pub(crate) fn try_promote(&mut self, dir: JumpDir) -> bool {
-        let (samples, cur_params) = match dir {
-            JumpDir::Left => (&self.samples_left, &mut self.left),
-            JumpDir::Right => (&self.samples_right, &mut self.right),
-        };
+    fn try_promote(&mut self, dir: JumpDir) -> bool {
+        let state = &mut self.directions[dir as usize];
+        let samples = &state.samples;
         let n = samples.len();
         if n < MIN_PROMOTE_SAMPLES {
             return false;
         }
         let (train, holdout) = samples.split_at(n * 2 / 3);
 
-        let Some((k_cand, b_cand, d_min, d_max)) = fit_robust_line(train) else {
+        // Until the sample window slides, a longer holdout can share the same fit.
+        if n == MAX_CALIB_SAMPLES || state.train_len != train.len() {
+            state.train_len = train.len();
+            state.candidate = fit_robust_line(train);
+        }
+        let Some(candidate) = state.candidate else {
             return false;
         };
-        if !((0.80 * self.base_k..=1.20 * self.base_k).contains(&k_cand)
-            && (-120.0..=120.0).contains(&b_cand))
+        let cur_params = &mut state.params;
+        if candidate == *cur_params
+            || !(0.80 * self.base_k..=1.20 * self.base_k).contains(&candidate.k)
+            || !(-120.0..=120.0).contains(&candidate.b)
         {
             return false;
         }
 
-        let candidate = DirParams {
-            k: k_cand,
-            b: b_cand,
-            d_min,
-            d_max,
-            promoted: true,
-        };
-        // Keep the fitted lines fixed. Replay each prediction with exactly
-        // the observations available before that landing.
         let (mut current, mut proposed) = (0., 0.);
         let (mut outside, mut inside) = (0., 0.);
         for (i, s) in holdout.iter().enumerate() {
@@ -402,7 +394,7 @@ fn median_f64(values: &mut [f64]) -> f64 {
     }
 }
 
-fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
+fn fit_robust_line(samples: &[CalibSample]) -> Option<DirParams> {
     let mut inliers: Vec<_> = samples
         .iter()
         .map(|s| (s.d_actual, s.actual_hold_ms))
@@ -488,7 +480,13 @@ fn fit_robust_line(samples: &[CalibSample]) -> Option<(f64, f64, f64, f64)> {
         }
     }
 
-    Some((k, b, d_min_in, d_max_in))
+    Some(DirParams {
+        k,
+        b,
+        d_min: d_min_in,
+        d_max: d_max_in,
+        promoted: true,
+    })
 }
 
 fn decompose_error(
@@ -1799,7 +1797,7 @@ mod tests {
         samples[3].actual_hold_ms += 250.0;
         samples[9].actual_hold_ms -= 180.0;
 
-        let (k, b, _, _) = fit_robust_line(&samples).expect("fit should succeed");
+        let DirParams { k, b, .. } = fit_robust_line(&samples).expect("fit should succeed");
         assert!((k - 2.75).abs() < 0.01, "k={k}");
         assert!((b - 12.0).abs() < 1.0, "b={b}");
     }
