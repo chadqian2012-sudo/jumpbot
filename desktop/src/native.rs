@@ -3902,7 +3902,11 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 hires.set(false);
-                painting::idle();
+                // Minimization cancels the resize timer. Keep the pending font update,
+                // but release scratch surfaces until the window is visible again.
+                if IsIconic(hwnd) != 0 || !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize)) {
+                    painting::idle();
+                }
                 let got = GetMessageW(&mut msg, null_mut(), 0, 0);
                 if got < 0 {
                     return Err(io::Error::last_os_error().into());

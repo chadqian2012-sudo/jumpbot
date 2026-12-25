@@ -3889,9 +3889,6 @@ pub fn release_buffers() {
 // Retain the displayed image for immediate resize previews. The supersampling
 // and window scratch surfaces have no readers between paints.
 pub fn idle() {
-    if SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize)) {
-        return;
-    }
     BACKBUF.take();
     DIAGRAM_BUF.with_borrow_mut(|buf| {
         buf.ss = Surface::default();
