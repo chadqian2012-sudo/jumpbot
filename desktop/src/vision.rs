@@ -2852,8 +2852,12 @@ fn find_target(
             'rows: for i in 0..gap.min(bh as usize) {
                 let y = by as usize + i;
                 let mut tip = None;
+                let mut halo = i == 0 && by < piece.bbox[1];
                 for (l, r) in segments(&mask[i * parts.width..][..parts.width]) {
                     if near(l) && near(r) {
+                        // At equal height only a bright halo can be peeled off safely.
+                        let inset = usize::from(r - l >= 2);
+                        halo = halo && (l + inset..=r - inset).all(|x| brighter(x, y));
                         removed += (r - l + 1) as i32;
                     } else if !near(l) && !near(r) && tip.is_none() && !brighter((l + r) / 2, y) {
                         tip = Some((l, r));
@@ -2862,7 +2866,7 @@ fn find_target(
                     }
                 }
                 if let Some((l, r)) = tip {
-                    if i > 0 {
+                    if removed > 0 && (i > 0 || halo) {
                         mask = &mut mask[i * parts.width..];
                         mask[..l].fill(0);
                         mask[r + 1..parts.width].fill(0);
