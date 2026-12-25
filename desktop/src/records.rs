@@ -217,7 +217,7 @@ impl Records {
             let gain = now.saturating_sub(start);
             let paid_base = gain.saturating_sub(reward);
             if result == "landed"
-                && intermediate_base_score == Some(now)
+                && intermediate_base_score.is_none_or(|mid| mid == now)
                 && reward > 0
                 && is_base_award(gain, cap)
                 && is_base_award(paid_base, cap)
@@ -289,9 +289,7 @@ impl Records {
                             || KNOWN_BONUSES.contains(&bonus_part),
                             |b| bonus_part == b,
                         );
-                        if (bonus_part == 0 || bonus_matches)
-                            && (base == 1 || base > 1 && follows(base) || inferred(base))
-                        {
+                        if (bonus_part == 0 || bonus_matches) && is_base_award(base, cap.min(200)) {
                             hit = Some(base != 1);
                             applied_bonus = bonus_part;
                         }
@@ -948,6 +946,37 @@ mod tests {
                 r.judge_live("landed", Some(start + gain), Some(start), None, 32, None);
             assert_eq!((next.hit, bonus, r.streak), (Some(gain > 1), 0, expected));
             assert_eq!(r.fields()["best_streak"], prior.max(expected));
+        }
+        for (base, streak) in [(2, 1), (22, 11), (32, 68)] {
+            for reward in [30, 15, 10, 5] {
+                let (mut r, start) = pending(67, 20);
+                let mid = Some(start + base);
+                let end = start + base + reward;
+                r.begin_jump(Some(start), false, 32);
+                let (o, paid) =
+                    r.judge_live("landed", Some(end), Some(start), mid, 32, Some(reward));
+                assert_eq!((o.hit, paid, r.streak), (Some(true), reward, streak));
+                assert!(!r.confirm_takeoff(end + reward).unwrap());
+
+                let (mut r, start) = pending(67, 20);
+                r.begin_jump(Some(start), false, 32);
+                let (o, paid) = r.judge_live("landed", mid, Some(start), mid, 32, Some(reward));
+                assert_eq!((o.hit, paid), (Some(true), 0));
+                assert!(r.confirm_takeoff(end).unwrap());
+                assert_eq!((r.prev, r.streak), (Some(end), streak));
+            }
+        }
+        // A single increase may be a base score in its own right.
+        for (gain, reward) in [(32, 30), (32, 10), (12, 10)] {
+            for repeated in [false, true] {
+                let (mut r, start) = pending(67, 20);
+                let end = start + gain;
+                let mid = repeated.then_some(end);
+                r.begin_jump(Some(start), false, 32);
+                let (o, paid) =
+                    r.judge_live("landed", Some(end), Some(start), mid, 32, Some(reward));
+                assert_eq!((o.hit, paid, r.prev), (Some(true), 0, Some(end)));
+            }
         }
         for (mid, reward) in [(Some(1084), Some(5)), (None, Some(5)), (None, None)] {
             let (mut r, start) = pending(67, 20);
