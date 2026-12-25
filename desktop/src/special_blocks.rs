@@ -667,38 +667,50 @@ fn detect_vinyl_record(
     let rw = x1 - x0;
     let rh = y1 - y0;
 
-    let mut red_mask = vec![0u8; rw * rh];
-    let mut dark_mask = vec![0u8; rw * rh];
-    let mut red_cnt = 0usize;
-    let mut dark_cnt = 0usize;
-
-    for ly in 0..rh {
-        let y = y0 + ly;
-        let bg_y = row_bg_at(frame, bg, y);
-        for lx in 0..rw {
-            let x = x0 + lx;
-            let p = bgr_at(frame, x, y);
-            let (h, s, v, _) = bgr_to_hsv(p);
-            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-            if (h <= 14 || h >= 165) && s >= 90 && r > g + 35 && r > b + 35 {
-                red_mask[ly * rw + lx] = 255;
+    // Only a red label can identify a record. Most faces need neither mask.
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let row = |y: usize| &pixels[y * frame.width + x0..][..rw];
+    let mut red_mask = Vec::new();
+    let mut red_cnt = 0;
+    for y in y0..y1 {
+        for (x, &p) in row(y).iter().enumerate() {
+            let [b, g, r] = p;
+            if r.saturating_sub(g.max(b)) <= 35 {
+                continue;
+            }
+            let (h, s, _, _) = bgr_to_hsv(p);
+            if (h <= 14 || h >= 165) && s >= 90 {
+                if red_mask.is_empty() {
+                    red_mask.resize(rw * rh, 0);
+                }
+                red_mask[(y - y0) * rw + x] = 255;
                 red_cnt += 1;
             }
-            // The record can be charcoal or lit grey. Compare the neutral disc
-            // with the local backdrop; the enclosed red label identifies it.
-            let bg_value = i32::from(*bg_y.iter().max().unwrap());
+        }
+    }
+    let min_red_area = (10.0 * s_area).round().max(6.0) as usize;
+    if red_cnt < min_red_area {
+        return None;
+    }
+
+    // Check both areas before labelling fragmented colour patches.
+    let mut dark_mask = vec![0u8; rw * rh];
+    let mut dark_cnt = 0;
+    for (y, dst) in (y0..y1).zip(dark_mask.chunks_exact_mut(rw)) {
+        let bg_y = row_bg_at(frame, bg, y);
+        let bg_value = i32::from(*bg_y.iter().max().unwrap());
+        for (&p, out) in row(y).iter().zip(dst) {
+            let (_, s, v, _) = bgr_to_hsv(p);
             if (v <= 75 && (bg_dist(p, bg_y) >= 12 || v <= 60))
-                || (s <= 18 && bg_value - v >= 50)
+                || (bg_value - v >= 50 && s <= 18)
             {
-                dark_mask[ly * rw + lx] = 255;
+                *out = 255;
                 dark_cnt += 1;
             }
         }
     }
-
-    let min_red_area = (10.0 * s_area).round().max(6.0) as usize;
     let min_disc_area = (60.0 * s_area).round().max(30.0) as usize;
-    if red_cnt < min_red_area || dark_cnt < min_disc_area {
+    if dark_cnt < min_disc_area {
         return None;
     }
 
