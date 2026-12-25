@@ -194,8 +194,9 @@ struct CannyRowScratch {
 #[derive(Default)]
 struct CannyScratch {
     map: Vec<u8>,
-    band_seeds: Vec<Vec<usize>>,
-    stack: Vec<usize>,
+    // The padded crop fits in u32: input dimensions are at least 32 and
+    // the full frame is bounded by i32::MAX pixels in detect_skin_with.
+    band_seeds: Vec<Vec<u32>>,
 }
 
 #[derive(Default)]
@@ -381,7 +382,7 @@ unsafe fn canny_nms_row_avx2(
     high: i16,
     map_row: &mut [u8],
     global_row_off: usize,
-    seeds: &mut Vec<usize>,
+    seeds: &mut Vec<u32>,
 ) -> usize {
     use std::arch::x86_64::*;
     let v_low = _mm256_set1_epi16(low);
@@ -465,7 +466,7 @@ unsafe fn canny_nms_row_avx2(
         while strong_mask != 0 {
             let lane = strong_mask.trailing_zeros() as usize;
             strong_mask &= strong_mask - 1;
-            seeds.push(global_row_off + x + lane + 1);
+            seeds.push((global_row_off + x + lane + 1) as u32);
         }
         x += 16;
     }
@@ -515,7 +516,7 @@ fn canny_sobel_nms_band(
     low: i32,
     high: i32,
     map_band: &mut [u8],
-    seeds: &mut Vec<usize>,
+    seeds: &mut Vec<u32>,
     row_sc: &mut CannyRowScratch,
     avx2: bool,
 ) {
@@ -681,7 +682,7 @@ fn canny_sobel_nms_band(
                 if keep {
                     if m > high {
                         map_row[x + 1] = 2;
-                        seeds.push(global_row_off + x + 1);
+                        seeds.push((global_row_off + x + 1) as u32);
                     } else {
                         map_row[x + 1] = 0;
                     }
@@ -707,26 +708,20 @@ fn canny_sobel_nms_band(
 
 fn canny_hysteresis(w: usize, sc: &mut CannyScratch) {
     let mapstep = w + 2;
-    sc.stack.clear();
-    for band in &mut sc.band_seeds {
-        sc.stack.append(band);
-    }
-    let map = sc.map.as_mut_slice();
-    while let Some(pos) = sc.stack.pop() {
-        let offsets = [
-            pos - mapstep - 1,
-            pos - mapstep,
-            pos - mapstep + 1,
-            pos - 1,
-            pos + 1,
-            pos + mapstep - 1,
-            pos + mapstep,
-            pos + mapstep + 1,
-        ];
-        for nb in offsets {
-            if map[nb] == 0 {
-                map[nb] = 2;
-                sc.stack.push(nb);
+    let map = &mut sc.map;
+    // Pop the original bands in stack order after all workers have joined.
+    for seeds in sc.band_seeds.iter_mut().rev() {
+        while let Some(pos) = seeds.pop() {
+            let pos = pos as usize;
+            for nb in [
+                pos - mapstep - 1, pos - mapstep, pos - mapstep + 1,
+                pos - 1, pos + 1,
+                pos + mapstep - 1, pos + mapstep, pos + mapstep + 1,
+            ] {
+                if map[nb] == 0 {
+                    map[nb] = 2;
+                    seeds.push(nb as u32);
+                }
             }
         }
     }
@@ -1554,7 +1549,7 @@ fn visit(
                 low: i32,
                 high: i32,
                 map_band: &'a mut [u8],
-                seeds: &'a mut Vec<usize>,
+                seeds: &'a mut Vec<u32>,
             }
             let [cs0, cs1, cs2, cs3] = &mut scratch.canny_scratch;
             let ordered = [

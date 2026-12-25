@@ -246,6 +246,21 @@ pub(crate) fn segments_bridged(row: &[u8], max_gap: usize, out: &mut Vec<(usize,
     }
 }
 
+pub(crate) fn median_bin(bins: &[i32; 256], count: i32) -> f64 {
+    let mut cumulative = 0;
+    let mut lower = None;
+    for (v, n) in bins.iter().enumerate() {
+        cumulative += n;
+        if cumulative > (count - 1) / 2 {
+            lower.get_or_insert(v);
+        }
+        if cumulative > count / 2 {
+            return (lower.unwrap() + v) as f64 * 0.5;
+        }
+    }
+    unreachable!("histogram count mismatch")
+}
+
 fn median_f64(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -1021,33 +1036,21 @@ pub(crate) fn classify_white_block(
     }
 
     let pixels = frame.bgr.as_chunks::<3>().0;
-    let mut white_count = 0usize;
-    let mut valid_samples = 0usize;
-    let mut bg_dists = Vec::with_capacity(256);
-
-    let sample_px = |x: usize,
-                     y: usize,
-                     white_count: &mut usize,
-                     valid_samples: &mut usize,
-                     bg_dists: &mut Vec<f64>| {
-        let p = pixels[y * frame.width + x];
-        let bg = row_bg_bgr_at(frame, row_bg, y);
-        let v = p[0].max(p[1]).max(p[2]);
-        let mn = p[0].min(p[1]).min(p[2]);
-        let s_255 = if v == 0 {
-            0
-        } else {
-            (255 * i32::from(v - mn)) / i32::from(v)
-        };
-        let white_dist = p[0]
+    let mut white_count = 0;
+    let mut distances = [0; 256];
+    let sample = |p: [u8; 3], bg: [u8; 3], bins: &mut [i32; 256]| {
+        let distance = p[0]
             .abs_diff(bg[0])
             .max(p[1].abs_diff(bg[1]))
             .max(p[2].abs_diff(bg[2]));
-        *valid_samples += 1;
-        bg_dists.push(f64::from(white_dist));
-        if v >= val_min && s_255 <= sat_max && white_dist >= 12 {
-            *white_count += 1;
+        bins[usize::from(distance)] += 1;
+        let v = p[0].max(p[1]).max(p[2]);
+        if v < val_min || distance < 12 {
+            return 0;
         }
+        let mn = p[0].min(p[1]).min(p[2]);
+        let sat = if v == 0 { 0 } else { 255 * i32::from(v - mn) / i32::from(v) };
+        i32::from(sat <= sat_max)
     };
 
     if tw >= 20.0 * scale_x {
@@ -1058,29 +1061,24 @@ pub(crate) fn classify_white_block(
         let sy0 = ((est_ty - ry).floor() as isize).max(by as isize) as usize;
         let sy1 = ((est_ty + ry).ceil() as isize + 1).min(y_end as isize) as usize;
         for y in sy0..sy1 {
+            let bg = row_bg_bgr_at(frame, row_bg, y);
             let dy_out = (y as f64 - est_ty) / ry;
             let dy_in = (y as f64 - est_ty) / (0.35 * ry);
             for x in sx0..sx1 {
                 let dx_out = (x as f64 - chosen.x) / rx;
                 let dx_in = (x as f64 - chosen.x) / (0.35 * rx);
                 if dx_out.hypot(dy_out) <= 1.0 && dx_in.hypot(dy_in) >= 1.0 {
-                    sample_px(
-                        x,
-                        y,
-                        &mut white_count,
-                        &mut valid_samples,
-                        &mut bg_dists,
-                    );
+                    white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
                 }
             }
         }
     }
 
     // Degenerate top_width fallback (< 20*scale_x or < 16 valid samples).
-    if tw < 20.0 * scale_x || valid_samples < 16 {
+    let mut valid_samples: i32 = distances.iter().sum();
+    if valid_samples < 16 {
         white_count = 0;
-        valid_samples = 0;
-        bg_dists.clear();
+        distances.fill(0);
         let band_h = (0.35 * width).round().max(12.0) as usize;
         let sy0 = by;
         let sy1 = (by + band_h).min(y_end);
@@ -1088,25 +1086,21 @@ pub(crate) fn classify_white_block(
         let sx1 = (bx + (0.85 * width) as usize).min(x_end);
         let excl_r = 10.0 * scale_x;
         for y in sy0..sy1 {
+            let bg = row_bg_bgr_at(frame, row_bg, y);
             for x in sx0..sx1 {
                 if (x as f64 - chosen.x).hypot(y as f64 - est_ty) > excl_r {
-                    sample_px(
-                        x,
-                        y,
-                        &mut white_count,
-                        &mut valid_samples,
-                        &mut bg_dists,
-                    );
+                    white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
                 }
             }
         }
+        valid_samples = distances.iter().sum();
     }
 
     if valid_samples == 0 {
         return WhiteBlockCheck::default();
     }
     let white_ratio = white_count as f64 / valid_samples as f64;
-    let median_bg_dist = median_f64(&mut bg_dists).unwrap_or(0.0);
+    let median_bg_dist = median_bin(&distances, valid_samples);
     let is_white_block = valid_samples >= 16 && white_ratio >= 0.55 && median_bg_dist >= 12.0;
     WhiteBlockCheck {
         is_white_block,
@@ -1986,7 +1980,41 @@ pub(crate) fn refine_dot_soft_argmax(
     let gw = (2 * gx_half + 1) as usize;
     let gh = (2 * gy_half + 1) as usize;
     let mut resp = vec![f64::NEG_INFINITY; gw * gh];
-    let mut best_rx_grid = vec![rx_list[0]; gw * gh];
+    // Each grid position uses the same three ellipses. Compute their exact
+    // inclusive/exclusive chords once, and sum each chord from row prefixes.
+    let stride = (px_max - px_min + 2) as usize;
+    let mut prefix = Vec::with_capacity(stride * (py_max - py_min + 1) as usize);
+    for y in py_min..=py_max {
+        let start = y as usize * frame.width + px_min as usize;
+        let mut sum = 0u64;
+        prefix.push(sum);
+        for &[b, g, r] in &pixels[start..start + stride - 1] {
+            sum += u64::from(b.max(g).max(r));
+            prefix.push(sum);
+        }
+    }
+    let kernels = rx_list.map(|rx| {
+        let dy_lim = (2.0 * rx * slope).ceil() as isize;
+        let mut chords = Vec::with_capacity((2 * dy_lim + 1) as usize);
+        let (mut inside, mut ring) = (0, 0);
+        for oy in -dy_lim..=dy_lim {
+            let row = (cy_i - gy_half + oy - py_min) as usize * stride + max_outer as usize;
+            let dy = oy as f64 / slope;
+            let (mut inner, mut skip, mut outer) = (0, 0, 0);
+            for dx in 0..=(2.0 * rx).ceil() as usize {
+                let r = (dx as f64).hypot(dy);
+                inner += usize::from(r <= rx);
+                skip += usize::from(r < 1.3 * rx);
+                outer += usize::from(r <= 2.0 * rx);
+            }
+            let width = |n: usize| (2 * n).saturating_sub(1);
+            inside += width(inner);
+            ring += width(outer) - width(skip);
+            chords.push((row, inner, skip, outer));
+        }
+        (rx, chords, inside, ring)
+    });
+    let (mut p1_idx, mut p1_val, mut rx_best) = (None, f64::NEG_INFINITY, rx_list[0]);
 
     for gy in 0..gh {
         let py = cy_i - gy_half + gy as isize;
@@ -1999,51 +2027,26 @@ pub(crate) fn refine_dot_soft_argmax(
             if s > 20 || (v - mn) > 14 {
                 continue;
             }
-            let mut max_r = f64::NEG_INFINITY;
-            let mut best_rx = rx_list[0];
-            for &rx in &rx_list {
-                let r_in = rx;
-                let r_out_lo = 1.3 * rx;
-                let r_out_hi = 2.0 * rx;
-                let dx_lim = r_out_hi.ceil() as isize;
-                let dy_lim = (r_out_hi * slope).ceil() as isize;
-                let (mut in_sum, mut in_cnt) = (0.0, 0usize);
-                let (mut out_sum, mut out_cnt) = (0.0, 0usize);
-                for oy in -dy_lim..=dy_lim {
-                    let yy = (py + oy) as usize;
-                    let dy_s = oy as f64 / slope;
-                    for ox in -dx_lim..=dx_lim {
-                        let r = (ox as f64).hypot(dy_s);
-                        if r <= r_in {
-                            let pv = pixels[yy * frame.width + (px + ox) as usize];
-                            in_sum += f64::from(pv[0].max(pv[1]).max(pv[2]));
-                            in_cnt += 1;
-                        } else if r >= r_out_lo && r <= r_out_hi {
-                            let pv = pixels[yy * frame.width + (px + ox) as usize];
-                            out_sum += f64::from(pv[0].max(pv[1]).max(pv[2]));
-                            out_cnt += 1;
-                        }
-                    }
+            let idx = gy * gw + gx;
+            for &(rx, ref chords, inside, ring) in &kernels {
+                if inside == 0 || ring == 0 {
+                    continue;
                 }
-                if in_cnt > 0 && out_cnt > 0 {
-                    let r_s = in_sum / in_cnt as f64 - out_sum / out_cnt as f64;
-                    if r_s > max_r {
-                        max_r = r_s;
-                        best_rx = rx;
-                    }
+                let (mut in_sum, mut out_sum) = (0u64, 0u64);
+                for &(row, inner, skip, outer) in chords {
+                    let c = row + gy * stride + gx;
+                    let sum = |n: usize| if n == 0 { 0 } else { prefix[c + n] - prefix[c + 1 - n] };
+                    in_sum += sum(inner);
+                    out_sum += sum(outer) - sum(skip);
+                }
+                let score = in_sum as f64 / inside as f64 - out_sum as f64 / ring as f64;
+                resp[idx] = resp[idx].max(score);
+                if score > p1_val {
+                    p1_idx = Some(idx);
+                    p1_val = score;
+                    rx_best = rx;
                 }
             }
-            resp[gy * gw + gx] = max_r;
-            best_rx_grid[gy * gw + gx] = best_rx;
-        }
-    }
-
-    let mut p1_idx = None;
-    let mut p1_val = f64::NEG_INFINITY;
-    for (i, &r) in resp.iter().enumerate() {
-        if r > p1_val {
-            p1_val = r;
-            p1_idx = Some(i);
         }
     }
     let Some(i1) = p1_idx else {
@@ -2054,7 +2057,6 @@ pub(crate) fn refine_dot_soft_argmax(
     }
     let gx1 = (i1 % gw) as isize - gx_half;
     let gy1 = (i1 / gw) as isize - gy_half;
-    let rx_best = best_rx_grid[i1];
 
     // Secondary peak outside 1.5 * rx_best.
     let mut p2_val = None::<f64>;
