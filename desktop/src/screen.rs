@@ -456,6 +456,19 @@ pub(crate) struct CaptureRows {
 }
 
 impl CaptureRows {
+    pub(crate) fn native(cfg: &Config, width: usize, height: usize) -> Option<Self> {
+        let tolerance = cfg.i("window_size_tol_px") as usize;
+        (width.abs_diff(cfg.i("window_ref_width") as usize) <= tolerance
+            && height.abs_diff(cfg.i("window_ref_height") as usize) <= tolerance)
+            .then_some(Self {
+                source: height,
+                destination: height,
+                source_top: 0,
+                destination_top: 0,
+                outline_cleaned: false,
+            })
+    }
+
     pub(crate) fn outline_cleaned(self) -> bool {
         self.outline_cleaned
     }
@@ -601,25 +614,22 @@ impl Frame {
         if !self.valid() || width == 0 || height == 0 {
             return Err("截图像素无效".into());
         }
-        let tolerance = cfg.i("window_size_tol_px") as usize;
-        let mut rows = CaptureRows {
-            source: self.height,
-            destination: self.height,
-            source_top: 0,
-            destination_top: 0,
-            outline_cleaned: false,
-        };
-        if self.width.abs_diff(width) <= tolerance && self.height.abs_diff(height) <= tolerance {
+        if let Some(rows) = CaptureRows::native(cfg, self.width, self.height) {
             return Ok((false, rows));
         }
+        let mut rows = CaptureRows {
+            source: self.height,
+            destination: height,
+            source_top: 0,
+            destination_top: 0,
+            outline_cleaned: true,
+        };
         let source = if let Some(outline) = self.capture_outline() {
             self.clean_capture_outline_into(outline, clean_scratch);
             &*clean_scratch
         } else {
             self
         };
-        rows.outline_cleaned = true;
-        rows.destination = height;
         // In the retained 553 × 1050 clients the first canvas row is 64–66.
         // Keep a proportional capture intact when its boundary fits that range.
         let unit = height as f64 / 1050.;
