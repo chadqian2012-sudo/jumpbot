@@ -3281,11 +3281,7 @@ impl ButtonWorkspace {
         let ist = w + 1;
         let pool_threads = pool.map_or(1, WorkPool::max_threads);
         let n_threads = if w * h >= 65_536 {
-            pool_threads
-                .min(n_pairs)
-                .min(half_fw)
-                .min(self.valid_by.max(1))
-                .max(1)
+            pool_threads.min(n_pairs).min(half_fw).min(self.valid_by)
         } else {
             1
         };

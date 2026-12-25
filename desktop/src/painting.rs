@@ -1596,14 +1596,8 @@ impl Scene {
             let mut stretched = false;
             DIAGRAM_BUF.with(|cell| {
                 if let Ok(buf) = cell.try_borrow() {
-                    let (sw, sh) = buf.last_px;
-                    if !buf.out.dc.is_null()
-                        && sw > 0
-                        && sh > 0
-                        && buf.out.w >= sw
-                        && buf.out.h >= sh
-                        && buf.last_dark == is_dark_theme
-                    {
+                    if !buf.out.dc.is_null() && buf.last_dark == is_dark_theme {
+                        let (sw, sh) = (buf.out.w, buf.out.h);
                         let old_mode = SetStretchBltMode(dc, COLORONCOLOR);
                         let (sx, sy, sw_src, sh_src, dx, dy, dw, dh) =
                             if sw > 6 && sh > 6 && px_w >= 6 && px_h >= 6 {
@@ -1702,7 +1696,7 @@ impl Scene {
                             pose,
                             now,
                         );
-                        buf.downsample_2x(px_w, px_h);
+                        buf.downsample_2x();
                         self.draw_stage_frame(out_dc, rect(0, 0, px_w, px_h));
                         self.draw_stage_overlays(
                             out_dc,
@@ -1713,7 +1707,6 @@ impl Scene {
                             now,
                         );
                         buf.cache = cache_key;
-                        buf.last_px = (px_w, px_h);
                         buf.last_dark = is_dark_theme;
                     }
                     copied = BitBlt(
@@ -3476,7 +3469,6 @@ struct DiagramBuffer {
     ss: Surface,
     out: Surface,
     cache: Option<DiagramCacheKey>,
-    last_px: (i32, i32),
     last_dark: bool,
     backdrop_key: Option<BackdropKey>,
     backdrop_1x: Vec<u32>,
@@ -3516,20 +3508,18 @@ unsafe fn expand_2x_row_avx2(src: &[u32], dst0: &mut [u32], dst1: &mut [u32]) {
     }
 }
 
-#[cfg(test)]
 #[inline]
-fn expand_2x_row(src: &[u32], dst0: &mut [u32], dst1: &mut [u32], avx2: bool) {
+fn expand_2x_row(src: &[u32], dst0: &mut [u32], dst1: &mut [u32]) {
     let need = src.len() * 2;
     assert!(dst0.len() >= need && dst1.len() >= need);
     #[cfg(target_arch = "x86_64")]
-    if avx2 && is_x86_feature_detected!("avx2") {
+    if is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support and slice bounds verified above.
         unsafe {
             expand_2x_row_avx2(src, dst0, dst1);
         }
         return;
     }
-    let _ = avx2;
     expand_2x_row_scalar(src, dst0, dst1);
 }
 
@@ -3601,37 +3591,18 @@ unsafe fn downsample_2x_row_avx2(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn downsample_2x_plane_avx2(
-    ss_bits: *const u32,
-    ss_stride: usize,
-    out_bits: *mut u32,
-    out_stride: usize,
-    w: usize,
-    h: usize,
-) {
-    for y in 0..h {
-        let r0 = std::slice::from_raw_parts(ss_bits.add((2 * y) * ss_stride), w * 2);
-        let r1 = std::slice::from_raw_parts(ss_bits.add((2 * y + 1) * ss_stride), w * 2);
-        let dst = std::slice::from_raw_parts_mut(out_bits.add(y * out_stride), w);
-        downsample_2x_row_avx2(r0, r1, dst);
-    }
-}
-
-#[cfg(test)]
-fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32], avx2: bool) {
+#[inline]
+fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
     let need = dst.len() * 2;
     assert!(r0.len() >= need && r1.len() >= need);
     #[cfg(target_arch = "x86_64")]
-    if avx2 && is_x86_feature_detected!("avx2") {
+    if is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support and slice bounds verified above.
         unsafe {
             downsample_2x_row_avx2(r0, r1, dst);
         }
         return;
     }
-    let _ = avx2;
     downsample_2x_row_scalar(r0, r1, dst);
 }
 
@@ -3847,21 +3818,6 @@ impl DiagramBuffer {
         let bx1 = (bloom_cx + bloom_rx_i + 1).clamp(0, px_w as i64) as usize;
         let apply_bloom = bloom_peak > 0 && bx0 < bx1 && by0 < by1;
 
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
-
-        let expand = |s: &[u32], d0: &mut [u32], d1: &mut [u32]| {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                expand_2x_row_avx2(s, d0, d1);
-                return;
-            }
-            let _ = use_avx2;
-            expand_2x_row_scalar(s, d0, d1);
-        };
-
         for y in 0..h_u {
             let src = &self.backdrop_1x[y * w_u..(y + 1) * w_u];
             let dst0 = std::slice::from_raw_parts_mut(self.ss.bits.add((2 * y) * stride), sw_u);
@@ -3870,7 +3826,7 @@ impl DiagramBuffer {
 
             if apply_bloom && y >= by0 && y < by1 {
                 if bx0 > 0 {
-                    expand(&src[..bx0], &mut dst0[..2 * bx0], &mut dst1[..2 * bx0]);
+                    expand_2x_row(&src[..bx0], &mut dst0[..2 * bx0], &mut dst1[..2 * bx0]);
                 }
                 let dy_b = y as i64 - bloom_cy;
                 let by_term = dy_b * dy_b * bloom_inv_ry2;
@@ -3898,32 +3854,23 @@ impl DiagramBuffer {
                     x += 1;
                 }
                 if bx1 < w_u {
-                    expand(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
+                    expand_2x_row(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
                 }
             } else {
-                expand(src, dst0, dst1);
+                expand_2x_row(src, dst0, dst1);
             }
         }
     }
-    unsafe fn downsample_2x(&mut self, w: i32, h: i32) {
-        if w <= 0 || h <= 0 || self.ss.w < w * 2 || self.ss.h < h * 2 || self.out.w < w || self.out.h < h {
-            return;
-        }
+    unsafe fn downsample_2x(&mut self) {
+        let (w, h) = (self.out.w as usize, self.out.h as usize);
         let ss_stride = self.ss.w as usize;
-        let out_stride = self.out.w as usize;
-        let w = w as usize;
-        let h = h as usize;
+        debug_assert_eq!((ss_stride, self.ss.h as usize), (2 * w, 2 * h));
         GdiFlush();
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            downsample_2x_plane_avx2(self.ss.bits, ss_stride, self.out.bits, out_stride, w, h);
-            return;
-        }
-        for y in 0..h {
-            let r0 = std::slice::from_raw_parts(self.ss.bits.add((2 * y) * ss_stride), w * 2);
-            let r1 = std::slice::from_raw_parts(self.ss.bits.add((2 * y + 1) * ss_stride), w * 2);
-            let dst = std::slice::from_raw_parts_mut(self.out.bits.add(y * out_stride), w);
-            downsample_2x_row_scalar(r0, r1, dst);
+        let src = std::slice::from_raw_parts(self.ss.bits, 4 * w * h);
+        let dst = std::slice::from_raw_parts_mut(self.out.bits, w * h);
+        for (pair, row) in src.chunks_exact(4 * w).zip(dst.chunks_exact_mut(w)) {
+            let (r0, r1) = pair.split_at(ss_stride);
+            downsample_2x_row(r0, r1, row);
         }
     }
 }
@@ -5963,21 +5910,13 @@ mod tests {
             let mut expected = vec![0u32; w];
             let mut actual = vec![0u32; w];
             downsample_2x_row_scalar(&r0, &r1, &mut expected);
-            #[cfg(target_arch = "x86_64")]
-            let avx2 = is_x86_feature_detected!("avx2");
-            #[cfg(not(target_arch = "x86_64"))]
-            let avx2 = false;
-            downsample_2x_row(&r0, &r1, &mut actual, avx2);
+            downsample_2x_row(&r0, &r1, &mut actual);
             assert_eq!(actual, expected, "width={w}");
         }
     }
 
     #[test]
     fn expand_2x_avx2_matches_scalar_bit_exact_and_round_trips() {
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let avx2 = false;
 
         for w in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 67] {
             let src: Vec<u32> = (0..w)
@@ -5993,13 +5932,13 @@ mod tests {
             let mut act0 = vec![0u32; w * 2];
             let mut act1 = vec![0u32; w * 2];
             expand_2x_row_scalar(&src, &mut exp0, &mut exp1);
-            expand_2x_row(&src, &mut act0, &mut act1, avx2);
+            expand_2x_row(&src, &mut act0, &mut act1);
             assert_eq!(act0, exp0, "row0 width={w}");
             assert_eq!(act1, exp1, "row1 width={w}");
 
             // 2x2 downsample of an expanded 1x row recovers the exact 1x pixels bit-for-bit.
             let mut round = vec![0u32; w];
-            downsample_2x_row(&act0, &act1, &mut round, avx2);
+            downsample_2x_row(&act0, &act1, &mut round);
             assert_eq!(round, src, "round-trip width={w}");
         }
     }

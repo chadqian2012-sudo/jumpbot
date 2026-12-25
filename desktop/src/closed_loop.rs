@@ -212,7 +212,6 @@ pub(crate) struct OnlineCalibrator {
 struct DirectionFit {
     params: DirParams,
     samples: Vec<CalibSample>,
-    train_len: usize,
     candidate: Option<DirParams>,
 }
 
@@ -232,7 +231,6 @@ impl OnlineCalibrator {
             directions: std::array::from_fn(|_| DirectionFit {
                 params: DirParams::unpromoted(base_k, base_b),
                 samples: Vec::new(),
-                train_len: 0,
                 candidate: None,
             }),
         }
@@ -320,8 +318,7 @@ impl OnlineCalibrator {
         let (train, holdout) = samples.split_at(n * 2 / 3);
 
         // Until the sample window slides, a longer holdout can share the same fit.
-        if n == MAX_CALIB_SAMPLES || state.train_len != train.len() {
-            state.train_len = train.len();
+        if n == MAX_CALIB_SAMPLES || train.len() != (n - 1) * 2 / 3 {
             state.candidate = fit_robust_line(train);
         }
         let Some(candidate) = state.candidate else {
