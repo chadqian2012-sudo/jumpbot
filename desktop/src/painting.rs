@@ -1679,48 +1679,46 @@ impl Scene {
             let mut copied = false;
             DIAGRAM_BUF.with(|cell| {
                 if let Ok(mut buf) = cell.try_borrow_mut() {
-                    if let Some((ss_dc, out_dc)) = buf.ensure(dc, px_w, px_h) {
-                        let hit = cache_key.is_some() && buf.cache == cache_key;
-                        if !hit {
-                            if !buf.shade_backdrop(
-                                px_w,
-                                px_h,
-                                self.colors,
-                                spot_fx,
-                                spot_fy,
-                                bloom_strength,
-                                self.stage_alert,
-                            ) {
-                                fill(ss_dc, rect(0, 0, px_w * 2, px_h * 2), self.colors.panel);
-                            }
-                            let local =
-                                rect(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top);
-                            self.diagram_scaled(
-                                ss_dc,
-                                local,
-                                self.layout.scale * 2.0,
-                                entry,
-                                pose,
-                                now,
-                            );
-                            buf.ss_dirty_gdi = true;
-                            buf.downsample_2x(px_w, px_h);
-                            self.draw_stage_frame(out_dc, rect(0, 0, px_w, px_h));
-                            self.draw_stage_overlays(
-                                out_dc,
-                                local,
-                                self.layout.scale,
-                                entry,
-                                pose,
-                                now,
-                            );
-                            buf.cache = cache_key;
-                            buf.last_px = (px_w, px_h);
-                            buf.last_dark = is_dark_theme;
-                        }
-                        copied =
-                            BitBlt(dc, clip.left, clip.top, px_w, px_h, out_dc, 0, 0, SRCCOPY) != 0;
+                    if cache_key.is_none() || buf.cache != cache_key {
+                        let Some((ss_dc, out_dc)) = buf.ensure(dc, px_w, px_h) else {
+                            return;
+                        };
+                        buf.shade_backdrop(
+                            px_w,
+                            px_h,
+                            self.colors,
+                            spot_fx,
+                            spot_fy,
+                            bloom_strength,
+                            self.stage_alert,
+                        );
+                        let local =
+                            rect(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top);
+                        self.diagram_scaled(
+                            ss_dc,
+                            local,
+                            self.layout.scale * 2.0,
+                            entry,
+                            pose,
+                            now,
+                        );
+                        buf.downsample_2x(px_w, px_h);
+                        self.draw_stage_frame(out_dc, rect(0, 0, px_w, px_h));
+                        self.draw_stage_overlays(
+                            out_dc,
+                            local,
+                            self.layout.scale,
+                            entry,
+                            pose,
+                            now,
+                        );
+                        buf.cache = cache_key;
+                        buf.last_px = (px_w, px_h);
+                        buf.last_dark = is_dark_theme;
                     }
+                    copied = BitBlt(
+                        dc, clip.left, clip.top, px_w, px_h, buf.out.dc, 0, 0, SRCCOPY,
+                    ) != 0;
                 }
             });
             if copied {
@@ -3284,77 +3282,10 @@ unsafe fn label(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &str, align: u
     );
     SelectObject(dc, old);
 }
-struct BackBuffer {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    w: i32,
-    h: i32,
-}
 
-fn grow_capacity(needed: i32, current: i32) -> i32 {
-    if needed <= current {
-        current
-    } else {
-        ((needed + 511) & !511).max(current)
-    }
-}
-
-impl BackBuffer {
-    const fn empty() -> Self {
-        Self {
-            dc: null_mut(),
-            bmp: null_mut(),
-            old: null_mut(),
-            w: 0,
-            h: 0,
-        }
-    }
-    unsafe fn release(&mut self) {
-        if !self.dc.is_null() {
-            if !self.old.is_null() && self.old as isize != -1 {
-                SelectObject(self.dc, self.old);
-            }
-            DeleteDC(self.dc);
-        }
-        if !self.bmp.is_null() {
-            DeleteObject(self.bmp);
-        }
-        *self = Self::empty();
-    }
-    unsafe fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> Option<HDC> {
-        if self.dc.is_null() || w > self.w || h > self.h {
-            let nw = grow_capacity(w, self.w);
-            let nh = grow_capacity(h, self.h);
-            self.release();
-            let dc = CreateCompatibleDC(ref_dc);
-            let bmp = CreateCompatibleBitmap(ref_dc, nw, nh);
-            if dc.is_null() || bmp.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                if !dc.is_null() {
-                    DeleteDC(dc);
-                }
-                return None;
-            }
-            let old = SelectObject(dc, bmp);
-            if old.is_null() || old as isize == -1 {
-                DeleteObject(bmp);
-                DeleteDC(dc);
-                return None;
-            }
-            self.dc = dc;
-            self.bmp = bmp;
-            self.old = old;
-            self.w = nw;
-            self.h = nh;
-        }
-        Some(self.dc)
-    }
-}
-
-struct DibSurface {
+// Own the bitmap and its selection in the memory DC as a single resource.
+#[derive(Default)]
+struct Surface {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -3363,73 +3294,90 @@ struct DibSurface {
     h: i32,
 }
 
-impl DibSurface {
-    const fn empty() -> Self {
-        Self {
-            dc: null_mut(),
-            bmp: null_mut(),
-            old: null_mut(),
-            bits: null_mut(),
-            w: 0,
-            h: 0,
-        }
-    }
-    unsafe fn release(&mut self) {
-        if !self.dc.is_null() {
-            if !self.old.is_null() && self.old as isize != -1 {
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_null() {
                 SelectObject(self.dc, self.old);
             }
-            DeleteDC(self.dc);
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
         }
-        if !self.bmp.is_null() {
-            DeleteObject(self.bmp);
-        }
-        *self = Self::empty();
     }
-    unsafe fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> bool {
-        if self.dc.is_null() || w > self.w || h > self.h {
-            let nw = grow_capacity(w, self.w);
-            let nh = grow_capacity(h, self.h);
-            self.release();
-            let dc = CreateCompatibleDC(ref_dc);
-            if dc.is_null() {
-                return false;
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: nw,
-                    biHeight: -nh,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = null_mut();
-            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bmp.is_null() || bits.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                DeleteDC(dc);
-                return false;
-            }
-            let old = SelectObject(dc, bmp);
-            if old.is_null() || old as isize == -1 {
-                DeleteObject(bmp);
-                DeleteDC(dc);
-                return false;
-            }
-            self.dc = dc;
-            self.bmp = bmp;
-            self.old = old;
-            self.bits = bits.cast();
-            self.w = nw;
-            self.h = nh;
+}
+
+impl Surface {
+    unsafe fn allocate(
+        &mut self,
+        ref_dc: HDC,
+        w: i32,
+        h: i32,
+        bitmap: impl FnOnce(HDC, &mut *mut u32) -> HBITMAP,
+    ) -> bool {
+        *self = Self::default();
+        let mut next = Self {
+            dc: CreateCompatibleDC(ref_dc),
+            w,
+            h,
+            ..Self::default()
+        };
+        if next.dc.is_null() {
+            return false;
         }
+        next.bmp = bitmap(next.dc, &mut next.bits);
+        if next.bmp.is_null() {
+            return false;
+        }
+        let old = SelectObject(next.dc, next.bmp);
+        if old.is_null() || old as isize == -1 {
+            return false;
+        }
+        next.old = old;
+        *self = next;
         true
+    }
+
+    unsafe fn backbuffer(&mut self, dc: HDC, w: i32, h: i32) -> Option<HDC> {
+        if w > self.w || h > self.h {
+            // One scratch surface also serves all the smaller child controls.
+            let w = self.w.max((w + 127) & !127);
+            let h = self.h.max((h + 127) & !127);
+            self.allocate(dc, w, h, |_, _| CreateCompatibleBitmap(dc, w, h));
+        }
+        (!self.dc.is_null()).then_some(self.dc)
+    }
+
+    unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> bool {
+        if (self.w, self.h) == (w, h) {
+            return true;
+        }
+        // Live resizing uses the previous output, so only allocate the settled size.
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.allocate(dc, w, h, |mem, pixels| {
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            *pixels = bits.cast();
+            if bits.is_null() && !bmp.is_null() {
+                DeleteObject(bmp);
+                return null_mut();
+            }
+            bmp
+        })
     }
 }
 
@@ -3523,15 +3471,15 @@ struct BackdropKey {
     stage_alert: bool,
 }
 
+#[derive(Default)]
 struct DiagramBuffer {
-    ss: DibSurface,
-    out: DibSurface,
+    ss: Surface,
+    out: Surface,
     cache: Option<DiagramCacheKey>,
     last_px: (i32, i32),
     last_dark: bool,
     backdrop_key: Option<BackdropKey>,
     backdrop_1x: Vec<u32>,
-    ss_dirty_gdi: bool,
 }
 
 #[inline]
@@ -3688,44 +3636,12 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32], avx2: bool) {
 }
 
 impl DiagramBuffer {
-    const fn empty() -> Self {
-        Self {
-            ss: DibSurface::empty(),
-            out: DibSurface::empty(),
-            cache: None,
-            last_px: (0, 0),
-            last_dark: false,
-            backdrop_key: None,
-            backdrop_1x: Vec::new(),
-            ss_dirty_gdi: false,
-        }
-    }
-    unsafe fn release(&mut self) {
-        self.ss.release();
-        self.out.release();
+    unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
-        self.last_px = (0, 0);
-        self.last_dark = false;
-        self.backdrop_key = None;
-        self.backdrop_1x.clear();
-        self.backdrop_1x.shrink_to_fit();
-        self.ss_dirty_gdi = false;
+        (self.ss.ensure(dc, w * 2, h * 2) && self.out.ensure(dc, w, h))
+            .then_some((self.ss.dc, self.out.dc))
     }
-    unsafe fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
-        let prev_ss = (self.ss.w, self.ss.h);
-        let prev_out = (self.out.w, self.out.h);
-        if self.ss.ensure(ref_dc, w * 2, h * 2) && self.out.ensure(ref_dc, w, h) {
-            if (self.ss.w, self.ss.h) != prev_ss || (self.out.w, self.out.h) != prev_out {
-                self.cache = None;
-                self.ss_dirty_gdi = false;
-            }
-            Some((self.ss.dc, self.out.dc))
-        } else {
-            self.cache = None;
-            self.ss_dirty_gdi = false;
-            None
-        }
-    }
+
     fn build_static_backdrop_1x(&mut self, px_w: i32, px_h: i32, c: Colors, stage_alert: bool) {
         let w_u = px_w as usize;
         let h_u = px_h as usize;
@@ -3880,31 +3796,15 @@ impl DiagramBuffer {
         pawn_fy: f32,
         bloom_strength: f32,
         stage_alert: bool,
-    ) -> bool {
+    ) {
         let sw = px_w * 2;
-        let sh = px_h * 2;
-        if sw <= 0
-            || sh <= 0
-            || self.ss.w < sw
-            || self.ss.h < sh
-            || self.ss.bits.is_null()
-        {
-            return false;
-        }
-        if self.ss_dirty_gdi {
-            GdiFlush();
-            self.ss_dirty_gdi = false;
-        }
-
         let key = BackdropKey {
             w: px_w,
             h: px_h,
             panel: c.panel,
             stage_alert,
         };
-        if self.backdrop_key != Some(key)
-            || self.backdrop_1x.len() != (px_w as usize) * (px_h as usize)
-        {
+        if self.backdrop_key != Some(key) {
             self.build_static_backdrop_1x(px_w, px_h, c, stage_alert);
         }
 
@@ -4004,7 +3904,6 @@ impl DiagramBuffer {
                 expand(src, dst0, dst1);
             }
         }
-        true
     }
     unsafe fn downsample_2x(&mut self, w: i32, h: i32) {
         if w <= 0 || h <= 0 || self.ss.w < w * 2 || self.ss.h < h * 2 || self.out.w < w || self.out.h < h {
@@ -4015,7 +3914,6 @@ impl DiagramBuffer {
         let w = w as usize;
         let h = h as usize;
         GdiFlush();
-        self.ss_dirty_gdi = false;
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             downsample_2x_plane_avx2(self.ss.bits, ss_stride, self.out.bits, out_stride, w, h);
@@ -4031,14 +3929,28 @@ impl DiagramBuffer {
 }
 
 thread_local! {
-    static BACKBUF: RefCell<BackBuffer> = const { RefCell::new(BackBuffer::empty()) };
-    static DIAGRAM_BUF: RefCell<DiagramBuffer> = const { RefCell::new(DiagramBuffer::empty()) };
+    static BACKBUF: RefCell<Surface> = RefCell::default();
+    static DIAGRAM_BUF: RefCell<DiagramBuffer> = RefCell::default();
     static LEDGER_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
-pub unsafe fn release_buffers() {
-    BACKBUF.with_borrow_mut(|buf| buf.release());
-    DIAGRAM_BUF.with_borrow_mut(|buf| buf.release());
+pub fn release_buffers() {
+    BACKBUF.take();
+    DIAGRAM_BUF.take();
+}
+
+// Retain the displayed image for immediate resize previews. The supersampling
+// and window scratch surfaces have no readers between paints.
+pub fn idle() {
+    if SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize)) {
+        return;
+    }
+    BACKBUF.take();
+    DIAGRAM_BUF.with_borrow_mut(|buf| {
+        buf.ss = Surface::default();
+        buf.backdrop_1x = Vec::new();
+        buf.backdrop_key = None;
+    });
 }
 
 unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
@@ -4049,7 +3961,7 @@ unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
     let mut copied = false;
     BACKBUF.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
-            if let Some(mem) = buf.ensure(dc, w, h) {
+            if let Some(mem) = buf.backbuffer(dc, w, h) {
                 let saved = SaveDC(mem);
                 if SetWindowOrgEx(mem, r.left, r.top, null_mut()) != 0 {
                     draw(mem);
@@ -6256,7 +6168,7 @@ mod tests {
         unsafe {
             let screen = GetDC(null_mut());
             assert!(!screen.is_null());
-            let mut dib = DibSurface::empty();
+            let mut dib = Surface::default();
             assert!(dib.ensure(screen, 1040, 720));
             ReleaseDC(null_mut(), screen);
 
@@ -6328,7 +6240,7 @@ mod tests {
                 }
             };
 
-            let avg_luma = |buf: &DibSurface, w: usize, h: usize| -> f64 {
+            let avg_luma = |buf: &Surface, w: usize, h: usize| -> f64 {
                 GdiFlush();
                 let stride = buf.w as usize;
                 let mut sum = 0u64;
@@ -6372,7 +6284,7 @@ mod tests {
                 "light_luma={light_luma:.1} dark_luma={dark_luma:.1}"
             );
 
-            dib.release();
+            drop(dib);
             release_buffers();
         }
     }

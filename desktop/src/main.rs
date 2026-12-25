@@ -70,8 +70,15 @@ fn read_worker(
     notifier: Option<Arc<native::WorkerNotifier>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
-            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if matches!(reader.read_until(b'\n', &mut bytes), Ok(0) | Err(_)) {
+                break;
+            }
+            let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
             let event = if let Some(body) = line.strip_prefix(b"@jumpbot ") {
                 let Ok(status) = serde_json::from_slice(body) else {
                     continue;

@@ -1604,7 +1604,6 @@ struct View {
     last_conn_paint: Instant,
     last_score_val: Option<i64>,
     last_jumps_val: Option<i64>,
-    prefs_saved: bool,
     last_elapsed_sec: Option<Option<u64>>,
     last_caption_colors: Option<(u32, u32, u32)>,
 }
@@ -1657,7 +1656,6 @@ impl View {
             last_conn_paint: now,
             last_score_val: None,
             last_jumps_val: None,
-            prefs_saved: false,
             last_elapsed_sec: None,
             last_caption_colors: None,
         };
@@ -1796,10 +1794,7 @@ impl View {
         v.enabled(LogLarger, v.log_size < 20);
         Ok(v)
     }
-    unsafe fn save_prefs(&mut self) {
-        if self.prefs_saved {
-            return;
-        }
+    unsafe fn save_prefs(&self) {
         let mut wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -1828,7 +1823,6 @@ impl View {
             height,
         }
         .save();
-        self.prefs_saved = true;
     }
     unsafe fn child(&self, id: Id) -> HWND {
         GetDlgItem(self.hwnd, id as i32)
@@ -3684,10 +3678,9 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     true
                 }
                 (true, CLOSE) => {
-                    v.save_prefs();
-                    v.end_fade();
                     host.closing = true;
                     host.stop();
+                    v.end_fade();
                     true
                 }
                 (true, RESIZE) => {
@@ -3906,6 +3899,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 hires.set(false);
+                painting::idle();
                 let got = GetMessageW(&mut msg, null_mut(), 0, 0);
                 if got < 0 {
                     return Err(io::Error::last_os_error().into());
@@ -4278,7 +4272,6 @@ mod tests {
                 ..UiPrefs::default()
             };
             let mut v = View::new(hwnd, &prefs).expect("View::new");
-            v.prefs_saved = true;
             v.motion = true;
 
             let capture_png = |hwnd: HWND, name: &str, composite_fade: bool| {
