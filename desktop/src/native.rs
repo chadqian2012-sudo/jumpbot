@@ -442,7 +442,8 @@ struct FadeSurface {
     bits: *mut u32,
     w: i32,
     h: i32,
-    src_pixels: Vec<u32>,
+    saved: Vec<u32>,
+    bands: Vec<std::ops::Range<usize>>,
 }
 
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -492,7 +493,8 @@ unsafe fn dismiss_fade_surface() {
 #[allow(clippy::too_many_arguments)]
 fn render_reveal_band(
     dst: &mut [u32],
-    src: &[u32],
+    saved: &mut Vec<u32>,
+    bands: &mut Vec<std::ops::Range<usize>>,
     w: i32,
     h: i32,
     cx: i32,
@@ -507,9 +509,17 @@ fn render_reveal_band(
         return;
     }
     let count = (w as usize).saturating_mul(h as usize);
-    if dst.len() < count || src.len() < count {
+    if dst.len() < count {
         return;
     }
+    // The radius only grows. Restore just the previous feathered band.
+    let mut offset = 0;
+    for span in bands.drain(..) {
+        let end = offset + span.len();
+        dst[span].copy_from_slice(&saved[offset..end]);
+        offset = end;
+    }
+    saved.clear();
     let band_pad = feather_half.max(ring_half) + 2.0;
     let r_min = (prev_r.min(r) - band_pad).max(0.0);
     let r_max = (prev_r.max(r) + band_pad).max(0.0);
@@ -560,37 +570,13 @@ fn render_reveal_band(
         } else {
             None
         };
-        let keep_dx = if dy2 < keep_sq {
-            Some((keep_sq - dy2).sqrt().ceil() as i32)
-        } else {
-            None
-        };
-
+        if dy2 >= keep_sq {
+            continue;
+        }
+        let dx_k = (keep_sq - dy2).sqrt().ceil() as i32;
         for (sx0, sx1) in spans {
-            if sx0 >= sx1 {
-                continue;
-            }
-            // Fast path: entire span lies strictly outside keep_r -> copy source directly.
-            let Some(dx_k) = keep_dx else {
-                let s = row_off + sx0 as usize;
-                let e = row_off + sx1 as usize;
-                dst[s..e].copy_from_slice(&src[s..e]);
-                continue;
-            };
-            let keep_l = (cx - dx_k).clamp(sx0, sx1);
-            let keep_r_x = (cx + dx_k + 1).clamp(sx0, sx1);
-            if keep_l > sx0 {
-                let s = row_off + sx0 as usize;
-                let e = row_off + keep_l as usize;
-                dst[s..e].copy_from_slice(&src[s..e]);
-            }
-            if sx1 > keep_r_x {
-                let s = row_off + keep_r_x as usize;
-                let e = row_off + sx1 as usize;
-                dst[s..e].copy_from_slice(&src[s..e]);
-            }
-            let mid0 = keep_l;
-            let mid1 = keep_r_x;
+            let mid0 = (cx - dx_k).max(sx0);
+            let mid1 = (cx + dx_k + 1).min(sx1);
             if mid0 >= mid1 {
                 continue;
             }
@@ -609,6 +595,12 @@ fn render_reveal_band(
             };
 
             for (bx0, bx1) in blend_spans {
+                if bx0 == bx1 {
+                    continue;
+                }
+                let span = row_off + bx0 as usize..row_off + bx1 as usize;
+                saved.extend_from_slice(&dst[span.clone()]);
+                bands.push(span);
                 for x in bx0..bx1 {
                     let dx_i = (x - cx) as i64;
                     let dist_sq_i = dx_i * dx_i + dy2_i;
@@ -618,7 +610,6 @@ fn render_reveal_band(
                         continue;
                     }
                     if dist_sq_i >= keep_sq_i {
-                        dst[idx] = src[idx];
                         continue;
                     }
                     let dist = (dist_sq_i as f32).sqrt();
@@ -639,10 +630,9 @@ fn render_reveal_band(
                         continue;
                     }
                     if old_a >= 0.998 && ring_a <= 0.002 {
-                        dst[idx] = src[idx];
                         continue;
                     }
-                    let spx = src[idx];
+                    let spx = dst[idx];
                     let ob = (spx & 0xff) as f32;
                     let og = ((spx >> 8) & 0xff) as f32;
                     let or = ((spx >> 16) & 0xff) as f32;
@@ -1460,7 +1450,6 @@ struct Fade {
     w: i32,
     h: i32,
     prev_r: f32,
-    last_r: f32,
 }
 
 impl Fade {
@@ -1472,7 +1461,7 @@ impl Fade {
         let start_r = -self.feather_half - self.ring_half;
         let end_r = self.max_r + self.feather_half + self.ring_half + 4.0;
         let r = start_r + radius_frac * (end_r - start_r);
-        if (r - self.last_r).abs() < 0.05 && rim_glow < 1e-4 {
+        if (r - self.prev_r).abs() < 0.05 && rim_glow < 1e-4 {
             return true;
         }
         let updated = FADE_SURFACE.with_borrow_mut(|slot| {
@@ -1486,7 +1475,8 @@ impl Fade {
             let dst = std::slice::from_raw_parts_mut(surf.bits, count);
             render_reveal_band(
                 dst,
-                &surf.src_pixels,
+                &mut surf.saved,
+                &mut surf.bands,
                 surf.w,
                 surf.h,
                 self.center.x,
@@ -1527,7 +1517,6 @@ impl Fade {
             return false;
         }
         self.prev_r = r;
-        self.last_r = r;
         true
     }
 }
@@ -2022,11 +2011,8 @@ impl View {
         let count = (w as usize).saturating_mul(h as usize);
         let bits = bits_raw as *mut u32;
         let dst_slice = std::slice::from_raw_parts_mut(bits, count);
-        let mut src_pixels = Vec::with_capacity(count);
-        for px in dst_slice.iter_mut() {
-            let opaque = *px | 0xFF00_0000;
-            *px = opaque;
-            src_pixels.push(opaque);
+        for px in dst_slice {
+            *px |= 0xFF00_0000;
         }
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -2088,7 +2074,8 @@ impl View {
                 bits,
                 w,
                 h,
-                src_pixels,
+                saved: Vec::new(),
+                bands: Vec::new(),
             });
         });
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
@@ -2116,7 +2103,6 @@ impl View {
             w,
             h,
             prev_r: start_r,
-            last_r: start_r,
         });
     }
     unsafe fn settle(&mut self) {
@@ -4106,7 +4092,9 @@ mod tests {
         let src = vec![src_px; (w * h) as usize];
         let mut dst = src.clone();
 
-        render_reveal_band(&mut dst, &src, w, h, 80, 60, -28.0, 48.0, 16.0, 12.0, 0.85);
+        render_reveal_band(
+            &mut dst, &mut Vec::new(), &mut Vec::new(), w, h, 80, 60, -28.0, 48.0, 16.0, 12.0, 0.85,
+        );
 
         // Center (dist = 0 << 48 - 16) must be completely transparent.
         assert_eq!(dst[(60 * w + 80) as usize], 0);
@@ -4133,15 +4121,20 @@ mod tests {
 
         // Incremental multi-frame expansion must match a single full-frame pass bit-for-bit.
         let mut inc = src.clone();
+        let (mut saved, mut bands) = (Vec::new(), Vec::new());
         let mut prev_r = -28.0_f32;
         for step in 1..=12 {
             let next_r = -28.0 + step as f32 * 14.0;
-            render_reveal_band(&mut inc, &src, w, h, 80, 60, prev_r, next_r, 16.0, 12.0, 0.72);
+            render_reveal_band(
+                &mut inc, &mut saved, &mut bands, w, h, 80, 60, prev_r, next_r, 16.0, 12.0, 0.72,
+            );
+            let mut full = src.clone();
+            render_reveal_band(
+                &mut full, &mut Vec::new(), &mut Vec::new(), w, h, 80, 60, -28.0, next_r, 16.0, 12.0, 0.72,
+            );
+            assert_eq!(inc, full, "incremental annulus reveal must match full pass bit-for-bit");
             prev_r = next_r;
         }
-        let mut full = src.clone();
-        render_reveal_band(&mut full, &src, w, h, 80, 60, -28.0, prev_r, 16.0, 12.0, 0.72);
-        assert_eq!(inc, full, "incremental annulus reveal must match full pass bit-for-bit");
     }
 
     #[test]
