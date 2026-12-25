@@ -1,5 +1,6 @@
 //! Frame-local Lab colour and texture proposals for one validated head.
 use super::*;
+use crate::vision::median_bin;
 use crate::regions::{Mask, RegionScratch};
 use opencv::core::Size;
 
@@ -43,21 +44,6 @@ pub(super) struct Material {
     core_count: usize,
     pub colour: [f64; 3],
     pub tolerance: f64,
-}
-
-fn median_bin(bins: &[i32; 256], count: i32) -> f64 {
-    let mut cumulative = 0;
-    let mut lower = None;
-    for (v, n) in bins.iter().enumerate() {
-        cumulative += n;
-        if cumulative > (count - 1) / 2 {
-            lower.get_or_insert(v);
-        }
-        if cumulative > count / 2 {
-            return (lower.unwrap() + v) as f64 * 0.5;
-        }
-    }
-    unreachable!("histogram count mismatch")
 }
 
 pub(super) fn median_colour_roi_slice(

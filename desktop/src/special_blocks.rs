@@ -54,166 +54,45 @@ pub struct SpecialRefinement {
     pub contour: Vec<(f64, f64)>,
 }
 
-fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
-    let mut root = x;
-    while parent[root as usize] != root {
-        root = parent[root as usize];
+// Reuse the same eight-connected runs as ordinary platforms. Only recognizers
+// that inspect a component pixel by pixel need a dense label image.
+fn component_stats(mask: &[u8], w: usize, h: usize, mut labels: Option<&mut [u32]>) -> Vec<ComponentStats> {
+    let mut stats = Vec::new();
+    crate::regions::Mask::from_pixels(mask, w, h).visit_components(|id, y, x, end| {
+        if id > stats.len() {
+            stats.push(ComponentStats {
+                id: id as u32,
+                bbox: [x, y, 0, 0],
+                area: 0,
+                sum_x: 0,
+                sum_y: 0,
+            });
+        }
+        let st = &mut stats[id - 1];
+        st.bbox[0] = st.bbox[0].min(x);
+        st.bbox[2] = st.bbox[2].max(end);
+        st.bbox[3] = y + 1 - st.bbox[1];
+        let n = end - x;
+        st.area += n;
+        st.sum_x += (x + end - 1) as u64 * n as u64 / 2;
+        st.sum_y += y as u64 * n as u64;
+        if let Some(image) = &mut labels {
+            image[y * w + x..y * w + end].fill(st.id);
+        }
+    });
+    for st in &mut stats {
+        st.bbox[2] -= st.bbox[0];
     }
-    while parent[x as usize] != root {
-        let next = parent[x as usize];
-        parent[x as usize] = root;
-        x = next;
-    }
-    root
+    stats
 }
 
-fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra == rb {
-        return ra;
-    }
-    if ra < rb {
-        parent[rb as usize] = ra;
-        ra
-    } else {
-        parent[ra as usize] = rb;
-        rb
-    }
-}
-
-/// Pure-Rust 8-connected two-pass connected-component labeling with union-find equivalence resolution.
 pub fn two_pass_ccl(mask: &[u8], w: usize, h: usize) -> CclResult {
-    let Some(total) = w.checked_mul(h) else {
-        return CclResult {
-            width: w,
-            height: h,
-            labels: Vec::new(),
-            stats: Vec::new(),
-        };
+    let Some(len) = w.checked_mul(h).filter(|&n| n != 0 && n <= mask.len()) else {
+        return CclResult { width: w, height: h, labels: Vec::new(), stats: Vec::new() };
     };
-    if w == 0 || h == 0 || mask.len() < total {
-        return CclResult {
-            width: w,
-            height: h,
-            labels: Vec::new(),
-            stats: Vec::new(),
-        };
-    }
-
-    let mut labels = vec![0u32; total];
-    let mut parent = Vec::with_capacity(64);
-    parent.push(0u32);
-
-    // Pass 1: provisional labels & equivalence recording.
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let idx = row_off + x;
-            if mask[idx] == 0 {
-                continue;
-            }
-            // With eight-way connectivity, a filled pixel above already connects
-            // all occupied neighbours in the previous row and on the left.
-            if y > 0 && labels[idx - w] != 0 {
-                labels[idx] = labels[idx - w];
-                continue;
-            }
-            let left = if x > 0 { labels[idx - 1] } else { 0 };
-            let left_group = if left == 0 && x > 0 && y > 0 {
-                labels[idx - w - 1]
-            } else {
-                left
-            };
-            let upper_right = if y > 0 && x + 1 < w {
-                labels[idx - w + 1]
-            } else {
-                0
-            };
-            labels[idx] = match (left_group, upper_right) {
-                (0, 0) => {
-                    let id = parent.len() as u32;
-                    parent.push(id);
-                    id
-                }
-                (id, 0) | (0, id) => id,
-                (a, b) => uf_union(&mut parent, a, b),
-            };
-        }
-    }
-
-    // Unions always point at a smaller label. In this order every non-root
-    // can reuse its parent's final component ID.
-    let mut count = 0u32;
-    for i in 1..parent.len() {
-        let ancestor = parent[i] as usize;
-        parent[i] = if ancestor == i {
-            count += 1;
-            count
-        } else {
-            parent[ancestor]
-        };
-    }
-
-    let mut min_x = vec![usize::MAX; count as usize];
-    let mut min_y = vec![usize::MAX; count as usize];
-    let mut max_x = vec![0usize; count as usize];
-    let mut max_y = vec![0usize; count as usize];
-    let mut area = vec![0usize; count as usize];
-    let mut sum_x = vec![0u64; count as usize];
-    let mut sum_y = vec![0u64; count as usize];
-
-    // Pass 2: relabel & accumulate stats.
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let lbl = labels[row_off + x];
-            if lbl == 0 {
-                continue;
-            }
-            let new_id = parent[lbl as usize];
-            labels[row_off + x] = new_id;
-            let k = (new_id - 1) as usize;
-            area[k] += 1;
-            sum_x[k] += x as u64;
-            sum_y[k] += y as u64;
-            if x < min_x[k] {
-                min_x[k] = x;
-            }
-            if x > max_x[k] {
-                max_x[k] = x;
-            }
-            if y < min_y[k] {
-                min_y[k] = y;
-            }
-            if y > max_y[k] {
-                max_y[k] = y;
-            }
-        }
-    }
-
-    let mut stats = Vec::with_capacity(count as usize);
-    for k in 0..count as usize {
-        stats.push(ComponentStats {
-            id: (k + 1) as u32,
-            bbox: [
-                min_x[k],
-                min_y[k],
-                max_x[k] - min_x[k] + 1,
-                max_y[k] - min_y[k] + 1,
-            ],
-            area: area[k],
-            sum_x: sum_x[k],
-            sum_y: sum_y[k],
-        });
-    }
-
-    CclResult {
-        width: w,
-        height: h,
-        labels,
-        stats,
-    }
+    let mut labels = vec![0; len];
+    let stats = component_stats(&mask[..len], w, h, Some(&mut labels));
+    CclResult { width: w, height: h, labels, stats }
 }
 
 fn cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -819,9 +698,8 @@ fn detect_vinyl_record(
         return None;
     }
 
-    let red_ccl = two_pass_ccl(&red_mask, rw, rh);
-    let best_red = red_ccl
-        .stats
+    let red = component_stats(&red_mask, rw, rh, None);
+    let best_red = red
         .iter()
         .filter(|st| {
             let [_, _, rbw, rbh] = st.bbox;
@@ -835,11 +713,10 @@ fn detect_vinyl_record(
         })
         .max_by_key(|st| st.area)?;
 
-    let dark_ccl = two_pass_ccl(&dark_mask, rw, rh);
+    let dark = component_stats(&dark_mask, rw, rh, None);
     let [rlx, rly, rlbw, rlbh] = best_red.bbox;
     let pad = 4usize;
-    let disc = dark_ccl
-        .stats
+    let disc = dark
         .iter()
         .filter(|st| {
             let [dx, dy, dbw, dbh] = st.bbox;
@@ -1112,11 +989,11 @@ fn detect_convenience_store(
         for lx in 0..rw {
             let x = rx0 + lx;
             let p = bgr_at(frame, x, y);
-            if bg_dist(p, bg_y) < 15 {
+            let [b, g, r] = p.map(i32::from);
+            if r <= b + 25 || bg_dist(p, bg_y) < 15 {
                 continue;
             }
             let (h, s, v, _) = bgr_to_hsv(p);
-            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
             if (h <= 14 || h >= 165)
                 && s >= 110
                 && v >= 75
@@ -1126,7 +1003,7 @@ fn detect_convenience_store(
             {
                 red_mask[ly * rw + lx] = 255;
                 red_cnt += 1;
-            } else if (15..=35).contains(&h) && s >= 75 && v >= 95 && r > b + 25 && g > b + 15 {
+            } else if (15..=35).contains(&h) && s >= 75 && v >= 95 && g > b + 15 {
                 yel_mask[ly * rw + lx] = 255;
                 yel_cnt += 1;
             }
@@ -1138,13 +1015,11 @@ fn detect_convenience_store(
         return None;
     }
 
-    let red_ccl = two_pass_ccl(&red_mask, rw, rh);
-    let yel_ccl = two_pass_ccl(&yel_mask, rw, rh);
     let mut frags: Vec<StripeFrag> = Vec::new();
 
     let min_stripe_width = profile.min_stripe_thickness_at_reference * sx;
-    for (ccl, is_red) in [(&red_ccl, true), (&yel_ccl, false)] {
-        for st in &ccl.stats {
+    for (mask, is_red) in [(&red_mask, true), (&yel_mask, false)] {
+        for st in component_stats(mask, rw, rh, None) {
             // Antialiased edges on a single orange face can be red and yellow.
             if st.area >= min_frag_area && st.area as f64 >= min_stripe_width * st.bbox[3] as f64 {
                 let (cx_l, cy_l) = st.centroid();
@@ -1350,10 +1225,9 @@ fn enhance_bottle_cap_in_bbox(
         return None;
     }
 
-    let ccl = two_pass_ccl(&mask, rw, rh);
+    let components = component_stats(&mask, rw, rh, None);
     let in_score = contains_bbox(score_bounds(frame, cfg), bbox);
-    let cap = ccl
-        .stats
+    let cap = components
         .iter()
         .filter(|st| {
             let [_, cy_l, cbw, cbh] = st.bbox;
@@ -1484,12 +1358,11 @@ fn recover_capped_target(
         let src_off = (ry0 + ly) * frame.width + rx0;
         sub_mask[ly * rw..ly * rw + rw].copy_from_slice(&block_mask[src_off..src_off + rw]);
     }
-    let ccl = two_pass_ccl(&sub_mask, rw, rh);
     let min_bw = (16.0 * sx).round().max(8.0) as usize;
     let min_bh = (28.0 * sy).round().max(14.0) as usize;
 
     let mut best = None;
-    for st in &ccl.stats {
+    for st in component_stats(&sub_mask, rw, rh, None) {
         let [lx, ly, bw, bh] = st.bbox;
         if bw < min_bw || bh < min_bh {
             continue;
@@ -1574,9 +1447,12 @@ pub(crate) fn detect_wechat_pay(
         for lx in 0..rw {
             let x = x0 + lx;
             let p = bgr_at(frame, x, y);
+            let [b, g, r] = p.map(i32::from);
+            if g <= r + 35 || g <= b + 25 {
+                continue;
+            }
             let (h, s, _, _) = bgr_to_hsv(p);
-            let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-            if profile.green_hue.contains(&h) && s >= 90 && g > r + 35 && g > b + 25 {
+            if profile.green_hue.contains(&h) && s >= 90 {
                 green_mask[ly * rw + lx] = 255;
                 green_cnt += 1;
             }
