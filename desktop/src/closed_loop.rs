@@ -610,71 +610,52 @@ fn try_dot_truth(
     })
 }
 
-fn bgr_to_gray_f32(frame: &Frame) -> Vec<f32> {
-    let mut out = Vec::with_capacity(frame.width * frame.height);
-    for p in frame.bgr.as_chunks::<3>().0 {
-        out.push(0.114 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.299 * f32::from(p[2]));
-    }
-    out
+fn gray(p: &[u8; 3]) -> f32 {
+    0.114 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.299 * f32::from(p[2])
 }
 
-fn mark_rect(mask: &mut [u8], w: usize, h: usize, x0: isize, y0: isize, x1: isize, y1: isize) {
-    let lx = x0.clamp(0, w as isize) as usize;
-    let rx = x1.clamp(0, w as isize) as usize;
-    let ty = y0.clamp(0, h as isize) as usize;
-    let by = y1.clamp(0, h as isize) as usize;
-    if lx >= rx || ty >= by {
-        return;
-    }
-    for y in ty..by {
-        mask[y * w + lx..y * w + rx].fill(1);
-    }
-}
-
-fn build_sat_u32(mask: &[u8], w: usize, h: usize) -> Vec<u32> {
-    let stride = w + 1;
-    let mut sat = vec![0u32; stride * (h + 1)];
-    for y in 0..h {
-        let mut row_sum = 0u32;
-        let src_row = &mask[y * w..(y + 1) * w];
-        let prev_row = y * stride;
-        let cur_row = (y + 1) * stride;
-        for x in 0..w {
-            row_sum += u32::from(src_row[x]);
-            sat[cur_row + x + 1] = sat[prev_row + x + 1] + row_sum;
+// The camera search uses offsets and target tracking uses absolute coordinates.
+// Keep the same row-major tie breaking and refine only the winning peak.
+fn locate_peak(
+    x: isize,
+    y: isize,
+    radius: isize,
+    min_score: f64,
+    score: impl Fn(isize, isize) -> f64,
+) -> Option<(f64, f64, f64)> {
+    let search = |cx: isize, cy: isize, r: isize, step: usize| {
+        let mut best = (cx, cy, -1.);
+        for j in (cy - r..=cy + r).step_by(step) {
+            for i in (cx - r..=cx + r).step_by(step) {
+                let z = score(i, j);
+                if z > best.2 {
+                    best = (i, j, z);
+                }
+            }
         }
+        best
+    };
+    let (cx, cy, coarse) = search(x, y, radius, 2);
+    if coarse < 0.50 {
+        return None;
     }
-    sat
-}
-
-fn sat_sum_u32(sat: &[u32], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u32 {
-    sat[y1 * stride + x1] + sat[y0 * stride + x0] - sat[y0 * stride + x1] - sat[y1 * stride + x0]
-}
-
-fn build_sat_f64(gray: &[f32], w: usize, h: usize) -> (Vec<f64>, Vec<f64>) {
-    let stride = w + 1;
-    let mut sat = vec![0.0f64; stride * (h + 1)];
-    let mut sat2 = vec![0.0f64; stride * (h + 1)];
-    for y in 0..h {
-        let mut r1 = 0.0f64;
-        let mut r2 = 0.0f64;
-        let src = &gray[y * w..(y + 1) * w];
-        let prev = y * stride;
-        let cur = (y + 1) * stride;
-        for x in 0..w {
-            let v = f64::from(src[x]);
-            r1 += v;
-            r2 += v * v;
-            sat[cur + x + 1] = sat[prev + x + 1] + r1;
-            sat2[cur + x + 1] = sat2[prev + x + 1] + r2;
+    let (x, y, peak) = search(cx, cy, 2, 1);
+    if peak < min_score {
+        return None;
+    }
+    let refine = |a: f64, b: f64| {
+        let curvature = a - 2. * peak + b;
+        if a > 0. && b > 0. && curvature < -1e-6 {
+            (0.5 * (a - b) / curvature).clamp(-0.5, 0.5)
+        } else {
+            0.
         }
-    }
-    (sat, sat2)
-}
-
-#[inline]
-fn sat_sum_f64(sat: &[f64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
-    sat[y1 * stride + x1] + sat[y0 * stride + x0] - sat[y0 * stride + x1] - sat[y1 * stride + x0]
+    };
+    Some((
+        x as f64 + refine(score(x - 1, y), score(x + 1, y)),
+        y as f64 + refine(score(x, y - 1), score(x, y + 1)),
+        peak,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -697,7 +678,8 @@ fn try_background_zncc(
     cfg: &Config,
 ) -> Option<ClosedLoopResult> {
     const HALF: usize = 8; // 17x17 patch
-    const PATCH_N: f64 = 289.0;
+    const SIDE: usize = 2 * HALF + 1;
+    const PATCH_N: f64 = (SIDE * SIDE) as f64;
     const MAX_PATCHES: usize = 24;
     const SEARCH_RAD: isize = 56;
     const MIN_GRAD_ENERGY: f64 = 12.0;
@@ -707,27 +689,34 @@ fn try_background_zncc(
         return None;
     }
 
-    // Build exclusion mask on `before`.
-    let mut excl_before = vec![0u8; w * h];
+    // Only the patch footprint matters. Intersect it with the original
+    // half-open exclusions instead of rasterizing and summing two masks.
     let top_bar = (cfg.f("top_bar_ratio") * h as f64).ceil() as isize;
     let bot_bar = (cfg.f("bottom_bar_ratio") * h as f64).ceil() as isize;
-    mark_rect(&mut excl_before, w, h, 0, 0, w as isize, top_bar);
-    if bot_bar > 0 {
-        mark_rect(
-            &mut excl_before,
-            w,
-            h,
-            0,
-            h as isize - bot_bar,
-            w as isize,
-            h as isize,
-        );
-    }
     let s_l = (cfg.at("score_roi", 0) * w as f64).floor() as isize;
     let s_t = (cfg.at("score_roi", 1) * h as f64).floor() as isize;
     let s_r = (cfg.at("score_roi", 2) * w as f64).ceil() as isize;
     let s_b = (cfg.at("score_roi", 3) * h as f64).ceil() as isize;
-    mark_rect(&mut excl_before, w, h, s_l, s_t, s_r, s_b);
+    let hud = |x: isize, y: isize| {
+        let r = HALF as isize;
+        y - r < top_bar
+            || y + r >= h as isize - bot_bar.max(0)
+            || (s_l < s_r
+                && s_t < s_b
+                && x + r >= s_l
+                && x - r < s_r
+                && y + r >= s_t
+                && y - r < s_b)
+    };
+    let overlaps = |x: isize, y: isize, [l, t, width, height]: [i32; 4], margin: isize| {
+        let r = HALF as isize + margin;
+        width > 0
+            && height > 0
+            && x + r >= l as isize
+            && x - r < l as isize + width as isize
+            && y + r >= t as isize
+            && y - r < t as isize + height as isize
+    };
 
     // A shadow can join two platforms. Keep scenery beyond the landing face
     // available for registration, with the usual margin around the face.
@@ -743,92 +732,66 @@ fn try_background_zncc(
     if bottom > footprint[1] {
         footprint[3] = footprint[3].min(bottom - footprint[1]);
     }
-    for bbox in [p0.bbox, footprint] {
-        if bbox[2] > 0 && bbox[3] > 0 {
-            mark_rect(
-                &mut excl_before,
-                w,
-                h,
-                bbox[0] as isize - 12,
-                bbox[1] as isize - 12,
-                (bbox[0] + bbox[2]) as isize + 12,
-                (bbox[1] + bbox[3]) as isize + 12,
-            );
-        }
-    }
-    let sat_excl = build_sat_u32(&excl_before, w, h);
-    let stride = w + 1;
-
-    let gray_b = bgr_to_gray_f32(before);
-    let gray_a = bgr_to_gray_f32(after);
-
-    // Compute Sobel gradients on `before`.
-    let mut gx = vec![0.0f32; w * h];
-    let mut gy = vec![0.0f32; w * h];
-    for y in 1..h - 1 {
-        let rm = (y - 1) * w;
-        let r0 = y * w;
-        let rp = (y + 1) * w;
-        for x in 1..w - 1 {
-            let sx = -gray_b[rm + x - 1]
-                + gray_b[rm + x + 1]
-                - 2.0 * gray_b[r0 + x - 1]
-                + 2.0 * gray_b[r0 + x + 1]
-                - gray_b[rp + x - 1]
-                + gray_b[rp + x + 1];
-            let sy = -gray_b[rm + x - 1] - 2.0 * gray_b[rm + x] - gray_b[rm + x + 1]
-                + gray_b[rp + x - 1]
-                + 2.0 * gray_b[rp + x]
-                + gray_b[rp + x + 1];
-            gx[r0 + x] = sx;
-            gy[r0 + x] = sy;
-        }
-    }
-
     // Divide static region into a 6x8 spatial grid to distribute up to 24 patches.
     const GRID_X: usize = 6;
     const GRID_Y: usize = 8;
-    let mut cell_lists: Vec<Vec<PatchCandidate>> = vec![Vec::new(); GRID_X * GRID_Y];
+    let mut cell_lists = [const { Vec::<PatchCandidate>::new() }; GRID_X * GRID_Y];
 
     let x_lo = HALF + 1;
     let x_hi = w - HALF - 1;
     let y_lo = (top_bar.max(0) as usize).max(HALF + 1);
-    let y_hi = h
-        .saturating_sub(bot_bar.max(0) as usize)
-        .min(h - HALF - 1);
+    let y_hi = h.saturating_sub(bot_bar.max(0) as usize).min(h - HALF - 1);
     if x_lo >= x_hi || y_lo >= y_hi {
         return None;
     }
 
     let expected_cam_x = (p1.x - t0.x).round() as isize;
     let expected_cam_y = (p1.y - t0.y).round() as isize;
+    // Keep just the Sobel stencil and the rows of one 17x17 patch.
+    let pixels = before.bgr.as_chunks::<3>().0;
+    let mut rows = vec![0f32; w * 3];
+    let mut gradient = vec![[0f32; 3]; w * SIDE];
+    let mut next_row = 0;
     let step = 3usize;
     for cy in (y_lo..y_hi).step_by(step) {
         if !(y_lo as isize..y_hi as isize).contains(&(cy as isize + expected_cam_y)) {
             continue;
         }
-        let gy_cell = ((cy - y_lo) * GRID_Y / (y_hi - y_lo).max(1)).min(GRID_Y - 1);
+        for j in next_row.max(cy - HALF - 1)..=cy + HALF + 1 {
+            let row = &mut rows[(j % 3) * w..][..w];
+            for (v, p) in row.iter_mut().zip(&pixels[j * w..]) {
+                *v = gray(p);
+            }
+            if j <= cy - HALF {
+                continue;
+            }
+            let y = j - 1;
+            let a = &rows[((y - 1) % 3) * w..][..w];
+            let b = &rows[(y % 3) * w..][..w];
+            let c = &rows[((y + 1) % 3) * w..][..w];
+            let row = &mut gradient[(y % SIDE) * w..][..w];
+            for x in 1..w - 1 {
+                let sx = -a[x - 1] + a[x + 1] - 2. * b[x - 1] + 2. * b[x + 1] - c[x - 1] + c[x + 1];
+                let sy = -a[x - 1] - 2. * a[x] - a[x + 1] + c[x - 1] + 2. * c[x] + c[x + 1];
+                row[x] = [sx, sy, b[x]];
+            }
+        }
+        next_row = cy + HALF + 2;
+        let gy_cell = (cy - y_lo) * GRID_Y / (y_hi - y_lo);
         for cx in (x_lo..x_hi).step_by(step) {
             if !(x_lo as isize..x_hi as isize).contains(&(cx as isize + expected_cam_x)) {
                 continue;
             }
-            if sat_sum_u32(
-                &sat_excl,
-                stride,
-                cx - HALF,
-                cy - HALF,
-                cx + HALF + 1,
-                cy + HALF + 1,
-            ) != 0
-            {
+            let (x, y) = (cx as isize, cy as isize);
+            if hud(x, y) || overlaps(x, y, p0.bbox, 12) || overlaps(x, y, footprint, 12) {
                 continue;
             }
             // Fast 3x3 center texture precheck before full 17x17 structure tensor.
             let mut center_g2 = 0.0f32;
             for yy in (cy - 1)..=(cy + 1) {
-                let row = yy * w;
-                for xx in (cx - 1)..=(cx + 1) {
-                    center_g2 += gx[row + xx] * gx[row + xx] + gy[row + xx] * gy[row + xx];
+                let row = &gradient[(yy % SIDE) * w + cx - 1..][..3];
+                for &[gx, gy, _] in row {
+                    center_g2 += gx * gx + gy * gy;
                 }
             }
             if center_g2 < 16.0 {
@@ -838,11 +801,9 @@ fn try_background_zncc(
             let (mut sxx, mut syy, mut sxy, mut sum_i, mut sum_i2) =
                 (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for yy in (cy - HALF)..=(cy + HALF) {
-                let row = yy * w;
-                for xx in (cx - HALF)..=(cx + HALF) {
-                    let gxv = f64::from(gx[row + xx]);
-                    let gyv = f64::from(gy[row + xx]);
-                    let iv = f64::from(gray_b[row + xx]);
+                let row = &gradient[(yy % SIDE) * w + cx - HALF..][..SIDE];
+                for &[gx, gy, value] in row {
+                    let (gxv, gyv, iv) = (f64::from(gx), f64::from(gy), f64::from(value));
                     sxx += gxv * gxv;
                     syy += gyv * gyv;
                     sxy += gxv * gyv;
@@ -861,7 +822,7 @@ fn try_background_zncc(
             if min_eig < 3.0 || min_eig < 0.04 * grad_energy {
                 continue;
             }
-            let gx_cell = ((cx - x_lo) * GRID_X / (x_hi - x_lo).max(1)).min(GRID_X - 1);
+            let gx_cell = (cx - x_lo) * GRID_X / (x_hi - x_lo);
             cell_lists[gy_cell * GRID_X + gx_cell].push(PatchCandidate {
                 cx,
                 cy,
@@ -870,276 +831,172 @@ fn try_background_zncc(
         }
     }
 
+    drop(gradient);
     for list in &mut cell_lists {
         list.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
     }
 
-    // Round-robin pick best non-overlapping patches across grid cells.
-    let mut selected: Vec<PatchCandidate> = Vec::with_capacity(MAX_PATCHES);
-    let mut cell_idx = vec![0usize; cell_lists.len()];
+    // Take one candidate per cell per pass. Candidates from the same pass
+    // can conflict with each other, so check again in descending score order.
+    let available = |c: &PatchCandidate, chosen: &[PatchCandidate]| {
+        chosen
+            .iter()
+            .all(|s| s.cx.abs_diff(c.cx) >= SIDE || s.cy.abs_diff(c.cy) >= SIDE)
+    };
+    let mut selected = Vec::with_capacity(MAX_PATCHES);
+    let mut cells = cell_lists.each_ref().map(|list| list.iter());
+    let mut candidates = Vec::with_capacity(cells.len());
     while selected.len() < MAX_PATCHES {
-        let mut progressed = false;
-        let mut round_candidates: Vec<(usize, PatchCandidate)> = Vec::new();
-        for (ci, list) in cell_lists.iter().enumerate() {
-            while cell_idx[ci] < list.len() {
-                let cand = list[cell_idx[ci]];
-                cell_idx[ci] += 1;
-                let overlaps = selected.iter().any(|s| {
-                    s.cx.abs_diff(cand.cx) < 17 && s.cy.abs_diff(cand.cy) < 17
-                });
-                if !overlaps {
-                    round_candidates.push((ci, cand));
-                    break;
-                }
+        for cell in &mut cells {
+            if let Some(&candidate) = cell.find(|c| available(c, &selected)) {
+                candidates.push(candidate);
             }
         }
-        if round_candidates.is_empty() {
+        if candidates.is_empty() {
             break;
         }
-        round_candidates.sort_unstable_by(|a, b| b.1.score.total_cmp(&a.1.score));
-        for (_, cand) in round_candidates {
-            if selected.len() >= MAX_PATCHES {
+        candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        for cand in candidates.drain(..) {
+            if selected.len() == MAX_PATCHES {
                 break;
             }
-            let overlaps = selected.iter().any(|s| {
-                s.cx.abs_diff(cand.cx) < 17 && s.cy.abs_diff(cand.cy) < 17
-            });
-            if !overlaps {
+            if available(&cand, &selected) {
                 selected.push(cand);
-                progressed = true;
             }
         }
-        if !progressed {
-            break;
-        }
     }
+    drop(cell_lists);
 
     if selected.len() < 4 {
         return None;
     }
 
-    // Build exclusion mask on `after` for p1.bbox (+8 px), score_roi, and bars.
-    let mut excl_after = vec![0u8; w * h];
-    mark_rect(&mut excl_after, w, h, 0, 0, w as isize, top_bar);
-    if bot_bar > 0 {
-        mark_rect(
-            &mut excl_after,
-            w,
-            h,
-            0,
-            h as isize - bot_bar,
-            w as isize,
-            h as isize,
-        );
-    }
-    mark_rect(&mut excl_after, w, h, s_l, s_t, s_r, s_b);
-    if p1.bbox[2] > 0 && p1.bbox[3] > 0 {
-        mark_rect(
-            &mut excl_after,
-            w,
-            h,
-            p1.bbox[0] as isize - 8,
-            p1.bbox[1] as isize - 8,
-            (p1.bbox[0] + p1.bbox[2]) as isize + 8,
-            (p1.bbox[1] + p1.bbox[3]) as isize + 8,
-        );
-    }
-    let sat_excl_a = build_sat_u32(&excl_after, w, h);
-    let (sat_a, sat_a2) = build_sat_f64(&gray_a, w, h);
-
-    let mut patch_norm = [0.0f64; 289];
-    struct Match {
-        dx: f64,
-        dy: f64,
-        zncc: f64,
-    }
+    // Scan the landing image just once. The integral rows cover the full
+    // search, its two-pixel refinement and the one-pixel peak neighbours.
+    // Always integrate from row zero to preserve floating-point summation.
+    const REACH: usize = SEARCH_RAD as usize + 2 + 1 + HALF;
+    const WINDOW: usize = 2 * REACH + 2;
+    let stride = w + 1;
+    let landing = after.bgr.as_chunks::<3>().0;
+    let mut sat = vec![[0f64; 2]; stride * WINDOW];
+    let mut gray_rows = vec![0f32; w * WINDOW];
+    let mut ready = 0;
+    let mut order: Vec<_> = (0..selected.len()).collect();
+    order.sort_unstable_by_key(|&i| selected[i].cy);
     let mut matches = Vec::with_capacity(selected.len());
-
-    let eval_zncc = |patch_norm: &[f64; 289], norm_a_inv: f64, ax: usize, ay: usize| -> f64 {
-        if ax < HALF || ay < HALF || ax + HALF >= w || ay + HALF >= h {
-            return -1.0;
-        }
-        let x0 = ax - HALF;
-        let y0 = ay - HALF;
-        let x1 = ax + HALF + 1;
-        let y1 = ay + HALF + 1;
-        if sat_sum_u32(&sat_excl_a, stride, x0, y0, x1, y1) != 0 {
-            return -1.0;
-        }
-        let sum_b = sat_sum_f64(&sat_a, stride, x0, y0, x1, y1);
-        let sum_b2 = sat_sum_f64(&sat_a2, stride, x0, y0, x1, y1);
-        let var_b_sum = sum_b2 - (sum_b * sum_b) / PATCH_N;
-        if var_b_sum <= 1e-3 {
-            return -1.0;
-        }
-        let mut dot = 0.0f64;
-        let mut idx = 0usize;
-        for yy in y0..y1 {
-            let row = &gray_a[yy * w + x0..yy * w + x1];
-            for &v in row {
-                dot += patch_norm[idx] * f64::from(v);
-                idx += 1;
+    for i in order {
+        let cand = selected[i];
+        let mid = (cand.cy as isize + expected_cam_y) as usize;
+        let stop = (mid + REACH + 1).min(h);
+        for y in ready..stop {
+            let last = y % WINDOW * stride;
+            let current = (y + 1) % WINDOW * stride;
+            let row = &mut gray_rows[y % WINDOW * w..][..w];
+            let (mut sum, mut squares) = (0., 0.);
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = gray(&landing[y * w + x]);
+                let v = f64::from(*pixel);
+                sum += v;
+                squares += v * v;
+                let [a, b] = sat[last + x + 1];
+                sat[current + x + 1] = [a + sum, b + squares];
             }
         }
-        dot * norm_a_inv / var_b_sum.sqrt()
-    };
+        ready = stop;
 
-    for cand in selected {
-        let mut sum_p = 0.0f64;
-        let mut sum_p2 = 0.0f64;
-        let mut idx = 0usize;
-        for yy in (cand.cy - HALF)..=(cand.cy + HALF) {
-            let row = &gray_b[yy * w + (cand.cx - HALF)..yy * w + (cand.cx + HALF + 1)];
-            for &v in row {
-                let vf = f64::from(v);
-                patch_norm[idx] = vf;
-                sum_p += vf;
-                sum_p2 += vf * vf;
-                idx += 1;
+        let mut patch = [0f64; SIDE * SIDE];
+        let mut sum = 0.;
+        let mut squares = 0.;
+        for (y, row) in patch.chunks_exact_mut(SIDE).enumerate() {
+            let start = (cand.cy - HALF + y) * w + cand.cx - HALF;
+            for (v, p) in row.iter_mut().zip(&pixels[start..]) {
+                *v = f64::from(gray(p));
+                sum += *v;
+                squares += *v * *v;
             }
         }
-        let mean_p = sum_p / PATCH_N;
-        let var_p_sum = sum_p2 - sum_p * mean_p;
-        if var_p_sum <= 1e-3 {
-            continue;
+        let mean = sum / PATCH_N;
+        let norm = 1. / (squares - sum * mean).sqrt();
+        for v in &mut patch {
+            *v -= mean;
         }
-        for v in &mut patch_norm {
-            *v -= mean_p;
-        }
-        let norm_p_inv = 1.0 / var_p_sum.sqrt();
-
-        // Coarse step 2 px around expected_cam.
-        let mut best_coarse_z = -1.0f64;
-        let mut best_coarse_d = (0isize, 0isize);
-        for oy in (-SEARCH_RAD..=SEARCH_RAD).step_by(2) {
-            let dy = expected_cam_y + oy;
-            let ay = cand.cy as isize + dy;
-            if ay < HALF as isize || ay + HALF as isize >= h as isize {
-                continue;
+        let score = |dx, dy| {
+            let x: isize = cand.cx as isize + dx;
+            let y: isize = cand.cy as isize + dy;
+            if x < HALF as isize
+                || y < HALF as isize
+                || x as usize + HALF >= w
+                || y as usize + HALF >= h
+                || hud(x, y)
+                || overlaps(x, y, p1.bbox, 8)
+            {
+                return -1.;
             }
-            for ox in (-SEARCH_RAD..=SEARCH_RAD).step_by(2) {
-                let dx = expected_cam_x + ox;
-                let ax = cand.cx as isize + dx;
-                if ax < HALF as isize || ax + HALF as isize >= w as isize {
-                    continue;
-                }
-                let z = eval_zncc(&patch_norm, norm_p_inv, ax as usize, ay as usize);
-                if z > best_coarse_z {
-                    best_coarse_z = z;
-                    best_coarse_d = (dx, dy);
+            let left = x as usize - HALF;
+            let right = left + SIDE;
+            let top = y as usize - HALF;
+            let a = top % WINDOW * stride;
+            let b = (top + SIDE) % WINDOW * stride;
+            let area = |k: usize| {
+                sat[b + right][k] + sat[a + left][k] - sat[a + right][k] - sat[b + left][k]
+            };
+            let sum = area(0);
+            let variance = area(1) - sum * sum / PATCH_N;
+            if variance <= 1e-3 {
+                return -1.;
+            }
+            let mut dot = 0.;
+            for (j, row) in patch.chunks_exact(SIDE).enumerate() {
+                let values = &gray_rows[(top + j) % WINDOW * w + left..][..SIDE];
+                for (&p, &v) in row.iter().zip(values) {
+                    dot += p * f64::from(v);
                 }
             }
-        }
-        if best_coarse_z < 0.50 {
-            continue;
-        }
-
-        // Fine 1 px around coarse best (-2..=2 covers missed odd offsets cleanly).
-        let mut best_fine_z = -1.0f64;
-        let mut best_fine_d = best_coarse_d;
-        for oy in -2..=2 {
-            let dy = best_coarse_d.1 + oy;
-            let ay = cand.cy as isize + dy;
-            if ay < HALF as isize || ay + HALF as isize >= h as isize {
-                continue;
-            }
-            for ox in -2..=2 {
-                let dx = best_coarse_d.0 + ox;
-                let ax = cand.cx as isize + dx;
-                if ax < HALF as isize || ax + HALF as isize >= w as isize {
-                    continue;
-                }
-                let z = eval_zncc(&patch_norm, norm_p_inv, ax as usize, ay as usize);
-                if z > best_fine_z {
-                    best_fine_z = z;
-                    best_fine_d = (dx, dy);
-                }
-            }
-        }
-        if best_fine_z < 0.75 {
-            continue;
-        }
-
-        let ax = (cand.cx as isize + best_fine_d.0) as usize;
-        let ay = (cand.cy as isize + best_fine_d.1) as usize;
-
-        // Parabolic subpixel refinement.
-        let sub_x = if ax > HALF && ax + HALF + 1 < w {
-            let zl = eval_zncc(&patch_norm, norm_p_inv, ax - 1, ay);
-            let zr = eval_zncc(&patch_norm, norm_p_inv, ax + 1, ay);
-            if zl > 0.0 && zr > 0.0 {
-                let denom = zl - 2.0 * best_fine_z + zr;
-                if denom < -1e-6 {
-                    (0.5 * (zl - zr) / denom).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            }
-        } else {
-            0.0
+            dot * norm / variance.sqrt()
         };
-        let sub_y = if ay > HALF && ay + HALF + 1 < h {
-            let zt = eval_zncc(&patch_norm, norm_p_inv, ax, ay - 1);
-            let zb = eval_zncc(&patch_norm, norm_p_inv, ax, ay + 1);
-            if zt > 0.0 && zb > 0.0 {
-                let denom = zt - 2.0 * best_fine_z + zb;
-                if denom < -1e-6 {
-                    (0.5 * (zt - zb) / denom).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        matches.push(Match {
-            dx: best_fine_d.0 as f64 + sub_x,
-            dy: best_fine_d.1 as f64 + sub_y,
-            zncc: best_fine_z,
-        });
+        if let Some((dx, dy, z)) =
+            locate_peak(expected_cam_x, expected_cam_y, SEARCH_RAD, 0.75, score)
+        {
+            matches.push((i, dx, dy, z));
+        }
     }
 
     if matches.len() < 4 {
         return None;
     }
 
-    let mut dxs: Vec<f64> = matches.iter().map(|m| m.dx).collect();
-    let mut dys: Vec<f64> = matches.iter().map(|m| m.dy).collect();
-    let med_dx = median_f64(&mut dxs);
-    let med_dy = median_f64(&mut dys);
-
-    // Wrong matches must not widen their own acceptance region.
-    let inliers: Vec<&Match> = matches
-        .iter()
-        .filter(|m| (m.dx - med_dx).hypot(m.dy - med_dy) <= 3.5)
-        .collect();
-    if inliers.len() < 4 {
+    // Confidence uses the original selection order, even though rows were
+    // evaluated top to bottom.
+    matches.sort_unstable_by_key(|m| m.0);
+    let center = |points: &[(usize, f64, f64, f64)]| {
+        let mut dx = [0.; MAX_PATCHES];
+        let mut dy = [0.; MAX_PATCHES];
+        for (i, &(_, x, y, _)) in points.iter().enumerate() {
+            dx[i] = x;
+            dy[i] = y;
+        }
+        (
+            median_f64(&mut dx[..points.len()]),
+            median_f64(&mut dy[..points.len()]),
+        )
+    };
+    let (med_dx, med_dy) = center(&matches);
+    matches.retain(|&(_, x, y, _)| (x - med_dx).hypot(y - med_dy) <= 3.5);
+    if matches.len() < 4 {
         return None;
     }
-
-    let mut in_dx: Vec<f64> = inliers.iter().map(|m| m.dx).collect();
-    let mut in_dy: Vec<f64> = inliers.iter().map(|m| m.dy).collect();
-    let cam_dx = median_f64(&mut in_dx);
-    let cam_dy = median_f64(&mut in_dy);
-
-    let mut in_res: Vec<f64> = inliers
-        .iter()
-        .map(|m| (m.dx - cam_dx).hypot(m.dy - cam_dy))
-        .collect();
-    let mad = 1.4826 * median_f64(&mut in_res);
-    if mad > 2.0 {
+    let (cam_dx, cam_dy) = center(&matches);
+    let mut residuals = [0.; MAX_PATCHES];
+    for (v, &(_, x, y, _)) in residuals.iter_mut().zip(&matches) {
+        *v = (x - cam_dx).hypot(y - cam_dy);
+    }
+    if 1.4826 * median_f64(&mut residuals[..matches.len()]) > 2.0 {
         return None;
     }
-
-    let mean_zncc = inliers.iter().map(|m| m.zncc).sum::<f64>() / inliers.len() as f64;
+    let mean_zncc = matches.iter().map(|m| m.3).sum::<f64>() / matches.len() as f64;
     let c1 = (t0.x + cam_dx, t0.y + cam_dy);
     let (along_err, cross_err, d_actual) = decompose_error(t0, d_target, p1, c1, u_hat, v_hat)?;
-    let confidence = (mean_zncc * (inliers.len() as f64 / 10.0).min(1.0)).clamp(0.0, 1.0);
+    let confidence = (mean_zncc * (matches.len() as f64 / 10.0).min(1.0)).clamp(0.0, 1.0);
     Some(ClosedLoopResult {
         d_target,
         d_actual,
@@ -1246,8 +1103,7 @@ fn try_target_track(
         return None;
     }
 
-    let gray_b = bgr_to_gray_f32(before);
-    let gray_a = bgr_to_gray_f32(after);
+    let pixels = before.bgr.as_chunks::<3>().0;
 
     // Optional background contrast guard when bg1 is supplied (3 * after.height).
     let has_bg1 = bg1.len() == after.height * 3;
@@ -1260,7 +1116,7 @@ fn try_target_track(
                 continue;
             }
             let xx = (tx0 + ox) as usize;
-            tpl_pts.push((ox, oy, f64::from(gray_b[yy * w + xx])));
+            tpl_pts.push((ox, oy, f64::from(gray(&pixels[yy * w + xx]))));
         }
     }
     if tpl_pts.len() < 40 {
@@ -1286,6 +1142,24 @@ fn try_target_track(
     ];
     let has_p1_box = p1.bbox[2] > 0 && p1.bbox[3] > 0;
 
+    // Only the rectangle actually searched can contribute to a match.
+    let search_rad = (0.6 * bw0).clamp(16.0, 64.0).round() as isize;
+    let base_cx = p1.x.round() as isize;
+    let base_cy = p1.y.round() as isize;
+    let reach = search_rad + 3;
+    let x0 = (base_cx - reach - rx).max(0);
+    let y0 = (base_cy - reach - ry).max(0);
+    let x1 = (base_cx + reach + rx + 1).min(w as isize);
+    let y1 = (base_cy + reach + ry + 1).min(h as isize);
+    let pitch = (x1 - x0) as usize;
+    let landed = after.bgr.as_chunks::<3>().0;
+    let mut values = Vec::with_capacity(pitch * (y1 - y0) as usize);
+    for y in y0..y1 {
+        let start = y as usize * w + x0 as usize;
+        values.extend(landed[start..start + pitch].iter().map(gray));
+    }
+    let value =
+        |x: isize, y: isize| f64::from(values[(y - y0) as usize * pitch + (x - x0) as usize]);
     let eval_masked_zncc = |cx_a: isize, cy_a: isize| -> f64 {
         if cx_a - rx < 0 || cx_a + rx >= w as isize || cy_a - ry < 0 || cy_a + ry >= h as isize {
             return -1.0;
@@ -1300,7 +1174,7 @@ fn try_target_track(
             {
                 continue;
             }
-            let vb = f64::from(gray_a[yy as usize * w + xx as usize]);
+            let vb = value(xx, yy);
             sum_a += va;
             sum_b += vb;
             count += 1;
@@ -1322,7 +1196,7 @@ fn try_target_track(
                 continue;
             }
             let da = va - ma;
-            let db = f64::from(gray_a[yy as usize * w + xx as usize]) - mb;
+            let db = value(xx, yy) - mb;
             cov += da * db;
             va2 += da * da;
             vb2 += db * db;
@@ -1333,72 +1207,17 @@ fn try_target_track(
         cov / (va2 * vb2).sqrt()
     };
 
-    let search_rad = (0.6 * bw0).clamp(16.0, 64.0).round() as isize;
-    let base_cx = p1.x.round() as isize;
-    let base_cy = p1.y.round() as isize;
-
-    let mut best_coarse_z = -1.0f64;
-    let mut best_coarse_p = (base_cx, base_cy);
-    for oy in (-search_rad..=search_rad).step_by(2) {
-        for ox in (-search_rad..=search_rad).step_by(2) {
-            let z = eval_masked_zncc(base_cx + ox, base_cy + oy);
-            if z > best_coarse_z {
-                best_coarse_z = z;
-                best_coarse_p = (base_cx + ox, base_cy + oy);
-            }
-        }
-    }
-    if best_coarse_z < 0.50 {
-        return None;
-    }
-
-    let mut best_fine_z = -1.0f64;
-    let mut best_fine_p = best_coarse_p;
-    for oy in -2..=2 {
-        for ox in -2..=2 {
-            let z = eval_masked_zncc(best_coarse_p.0 + ox, best_coarse_p.1 + oy);
-            if z > best_fine_z {
-                best_fine_z = z;
-                best_fine_p = (best_coarse_p.0 + ox, best_coarse_p.1 + oy);
-            }
-        }
-    }
-    if best_fine_z < 0.72 {
-        return None;
-    }
-
-    let sub_x = {
-        let zl = eval_masked_zncc(best_fine_p.0 - 1, best_fine_p.1);
-        let zr = eval_masked_zncc(best_fine_p.0 + 1, best_fine_p.1);
-        let denom = zl - 2.0 * best_fine_z + zr;
-        if zl > 0.0 && zr > 0.0 && denom < -1e-6 {
-            (0.5 * (zl - zr) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
-    };
-    let sub_y = {
-        let zt = eval_masked_zncc(best_fine_p.0, best_fine_p.1 - 1);
-        let zb = eval_masked_zncc(best_fine_p.0, best_fine_p.1 + 1);
-        let denom = zt - 2.0 * best_fine_z + zb;
-        if zt > 0.0 && zb > 0.0 && denom < -1e-6 {
-            (0.5 * (zt - zb) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
-    };
-
-    let c1 = (best_fine_p.0 as f64 + sub_x, best_fine_p.1 as f64 + sub_y);
+    let (x, y, best_fine_z) = locate_peak(base_cx, base_cy, search_rad, 0.72, eval_masked_zncc)?;
+    let c1 = (x, y);
     if has_bg1 {
         let cy = (c1.1.round() as isize).clamp(0, h as isize - 1) as usize;
         let bg = &bg1[cy * 3..cy * 3 + 3];
-        let px_a = after.bgr.as_chunks::<3>().0;
         let mut max_diff = 0u8;
         for &(ox, oy, _) in tpl_pts.iter().step_by(4) {
             let xx = c1.0.round() as isize + ox;
             let yy = c1.1.round() as isize + oy;
             if (0..w as isize).contains(&xx) && (0..h as isize).contains(&yy) {
-                let p = px_a[yy as usize * w + xx as usize];
+                let p = landed[yy as usize * w + xx as usize];
                 max_diff = max_diff.max(
                     p[0].abs_diff(bg[0])
                         .max(p[1].abs_diff(bg[1]))
