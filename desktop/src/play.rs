@@ -80,8 +80,7 @@ struct Game<'a> {
     capturer: crate::platform::Capturer,
     raw_scratch: Frame,
     clean_scratch: Frame,
-    settle_scratch: Frame,
-    confirm_frame_scratch: Frame,
+    frame_scratch: Frame,
     mode: CaptureMode,
     frame_period: Duration,
     round_start: Option<Duration>,
@@ -222,11 +221,6 @@ impl Game<'_> {
             );
             let poll = timeout.map_or(ms(200.), |t| ms(200.).min(t.saturating_sub(elapsed)));
             self.ctl.sleep(g, poll);
-        }
-    }
-    fn recycle_frame(&mut self, frame: Frame) {
-        if frame.bgr.capacity() > self.settle_scratch.bgr.capacity() {
-            self.settle_scratch = frame;
         }
     }
     fn recognition_frame_into(
@@ -418,18 +412,18 @@ impl Game<'_> {
             let mut frame = outcome
                 .frame
                 .take()
-                .unwrap_or_else(|| std::mem::take(&mut self.settle_scratch));
+                .unwrap_or_else(|| std::mem::take(&mut self.frame_scratch));
             // Invalidate the old observation before any capture failure or motion gap.
             let prior = outcome.detect.take();
             let rows = match self.recognition_frame_into(w, &mut frame) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
-                    self.recycle_frame(frame);
+                    self.frame_scratch = frame;
                     return Ok(None);
                 }
                 Err(reason) => {
                     // A gap breaks consecutive-frame evidence. Only observe until the deadline.
-                    self.recycle_frame(frame);
+                    self.frame_scratch = frame;
                     outcome.error = Some(reason);
                     departed = false;
                     has_prev = false;
@@ -531,9 +525,7 @@ impl Game<'_> {
                         break;
                     }
                     Some(LandingReadout::Dead) => {
-                        if let Some(old) = outcome.replace_with_dead_frame(reread) {
-                            self.recycle_frame(old);
-                        }
+                        outcome.replace_with_dead_frame(reread);
                         break;
                     }
                     Some(LandingReadout::Unclear) => outcome.settled = false,
@@ -626,13 +618,13 @@ impl Landing {
         }
     }
 
-    fn replace_with_dead_frame(&mut self, frame: Frame) -> Option<Frame> {
+    fn replace_with_dead_frame(&mut self, frame: Frame) {
         self.result = "dead";
         self.settled = false;
         self.score = None;
         self.frame_score = None;
         self.detect = None;
-        self.frame.replace(frame)
+        self.frame = Some(frame);
     }
 
     fn after_input(observation: Result<Self>) -> Self {
@@ -1492,10 +1484,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         missing_under_overlay = None;
         let piece = d.piece.as_ref().unwrap();
-        let prev_frame = game
-            .confirm_frame_scratch
-            .valid()
-            .then_some(&game.confirm_frame_scratch);
         let now = Instant::now();
         let last_ripple_score = match evaluate_confirm_gate(
             previous_confirm,
@@ -1503,7 +1491,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             aim,
             curr_score,
             state == ScreenState::Board,
-            prev_frame,
+            Some(&game.frame_scratch),
             &f,
             piece,
             t,
@@ -1542,7 +1530,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     score: curr_score,
                     captured_at: now,
                 });
-                std::mem::swap(&mut f, &mut game.confirm_frame_scratch);
+                std::mem::swap(&mut f, &mut game.frame_scratch);
                 game.ctl.sleep(g, poll.max(game.frame_period));
                 window = Some((w, g));
                 continue;
@@ -1704,7 +1692,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 break;
             }
             if let Some(frame) = landing.frame.take() {
-                game.recycle_frame(frame);
+                game.frame_scratch = frame;
             }
             observation = game.settle(&w, g, pre_score, floor, &f, reference_deadline);
         }
@@ -1772,9 +1760,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             landed.score_ms += waited.as_secs_f64() * 1000.;
         }
         let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
-            if let Some(old) = landed.replace_with_dead_frame(dead_frame) {
-                game.recycle_frame(old);
-            }
+            landed.replace_with_dead_frame(dead_frame);
             None
         } else {
             closed_loop
@@ -1968,24 +1954,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if outcome.result == "stopped" {
             break End::Stopped;
         }
-        let mut seeded_confirm = false;
         if outcome.result == "landed"
             && (limit == 0 || records.index < limit)
             && game.ctl.guard(g, true).is_ok()
         {
             game.vision.set_streak(records.streak);
-            if let Some(seed) = settled_aim_seed(game.vision, &mut landed)? {
-                previous_confirm = Some(seed);
-                seeded_confirm = true;
-            }
+            previous_confirm = settled_aim_seed(game.vision, &mut landed)?;
         }
-        if let Some(used) = landed.frame.take() {
-            if seeded_confirm {
-                let old_scratch = std::mem::replace(&mut game.confirm_frame_scratch, used);
-                game.recycle_frame(old_scratch);
-            } else {
-                game.recycle_frame(used);
-            }
+        if let Some(used) = landed.frame {
+            game.frame_scratch = used;
         }
         window = Some((w, g));
     };
@@ -2019,8 +1996,7 @@ pub(crate) fn run(
         capturer: Default::default(),
         raw_scratch: Frame::default(),
         clean_scratch: Frame::default(),
-        settle_scratch: Frame::default(),
-        confirm_frame_scratch: Frame::default(),
+        frame_scratch: Frame::default(),
         mode,
         frame_period: refresh_period(),
         round_start: None,
