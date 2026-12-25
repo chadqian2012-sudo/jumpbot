@@ -1614,6 +1614,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let actual_hold_ms = match game.jump(&w, g, hold)? {
             (PressOutcome::Sent, measured_ms) => measured_ms,
             (PressOutcome::WindowChanged, _) => {
+                records.interrupt();
                 attempts += 1;
                 if attempts >= retry_limit && current(&w)? {
                     game.pause_for_observation(g, "找不到安全按压位置，请移开遮挡");
@@ -1633,12 +1634,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // Only a sent jump proves that a new game started, not a lone stale board frame.
         pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
-        // A score advance across a gap breaks the combo. A lower reading
-        // cannot establish a different game without an explicit resume.
         let resumed = score_window.replace(session) != Some(session);
-        if takeoff_score != records.prev && (resumed || takeoff_score > records.score_floor()) {
-            records.resync(takeoff_score);
-        }
+        let center_cap = cfg.i("score_bonus_cap") as i32;
+        records.begin_jump(takeoff_score, resumed, center_cap);
         let score_floor = records.score_floor();
         let pre_score = same_game_score(score_floor, takeoff_score).or(records.prev);
         let jitter_ms = actual_hold_ms - hold;
@@ -1723,7 +1721,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             None
         };
-        let center_cap = cfg.i("score_bonus_cap") as i32;
         let mut dwell_started = None;
         let mut dwell_reread = Frame::default();
         let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
