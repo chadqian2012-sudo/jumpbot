@@ -259,13 +259,21 @@ impl Records {
         let score = same_game_score(floor, score);
         let mut hit = None;
         let mut applied_bonus = 0;
-        self.take_pending_bonus();
+        let pending = self.take_pending_bonus();
         if let ("landed", Some(now)) = (result, score) {
             let advanced = floor != Some(now);
             if advanced {
                 if let Some(prev) = self.prev {
                     let delta = now - prev;
-                    let next_center = self.streak.saturating_add(1).saturating_mul(2).min(cap);
+                    // A previous capped run is a candidate, not evidence for a payout.
+                    // Only the base left after resolving this jump may extend it.
+                    let next = pending
+                        .filter(|p| delta > cap && p.streak.saturating_mul(2) >= cap)
+                        .map_or(self.streak, |p| p.streak)
+                        .saturating_add(1);
+                    let next_center = next.saturating_mul(2).min(cap);
+                    let follows = |base| base == next_center && base <= 200;
+                    let inferred = |base| (4..=cap.min(200)).contains(&base) && base % 2 == 0;
                     let expected = expected_bonus.filter(|&b| b > 0);
                     // +6 can mean a third center, or a normal landing (+1) and a +5 reward.
                     let ambiguous_reward = delta == next_center
@@ -274,7 +282,6 @@ impl Records {
 
                     if delta == 1 {
                         hit = Some(false);
-                        self.streak = 0;
                     } else if let Some(mid) = intermediate_base_score.filter(|_| !ambiguous_reward) {
                         let base = mid - prev;
                         let bonus_part = now - mid;
@@ -282,82 +289,48 @@ impl Records {
                             || KNOWN_BONUSES.contains(&bonus_part),
                             |b| bonus_part == b,
                         );
-                        if base >= 1 && (bonus_part == 0 || bonus_matches) {
-                            if base == 1 {
-                                hit = Some(false);
-                                self.streak = 0;
-                                applied_bonus = bonus_part;
-                            } else if base <= 200 && base == next_center {
-                                hit = Some(true);
-                                self.streak = self.streak.saturating_add(1);
-                                applied_bonus = bonus_part;
-                            } else if (4..=cap.min(200)).contains(&base) && base % 2 == 0 {
-                                hit = Some(true);
-                                self.streak = base / 2;
-                                applied_bonus = bonus_part;
-                            }
+                        if (bonus_part == 0 || bonus_matches)
+                            && (base == 1 || base > 1 && follows(base) || inferred(base))
+                        {
+                            hit = Some(base != 1);
+                            applied_bonus = bonus_part;
                         }
                     }
 
                     if hit.is_none() && !ambiguous_reward {
-                        if let Some(b) = expected {
-                            if delta <= b {
-                                if delta <= 200 && delta == next_center {
-                                    hit = Some(true);
-                                    self.streak = self.streak.saturating_add(1);
-                                } else if (4..=cap.min(200)).contains(&delta) && delta % 2 == 0 {
-                                    hit = Some(true);
-                                    self.streak = delta / 2;
-                                }
-                            } else {
-                                let base = delta - b;
-                                if base == 1 {
-                                    hit = Some(false);
-                                    self.streak = 0;
-                                    applied_bonus = b;
-                                } else if base <= 200 && base == next_center {
-                                    hit = Some(true);
-                                    self.streak = self.streak.saturating_add(1);
-                                    applied_bonus = b;
-                                } else if delta <= 200 && delta == next_center {
-                                    hit = Some(true);
-                                    self.streak = self.streak.saturating_add(1);
-                                } else if (4..=cap.min(200)).contains(&base) && base % 2 == 0 {
-                                    hit = Some(true);
-                                    self.streak = base / 2;
-                                    applied_bonus = b;
-                                }
+                        if let Some(b) = expected.filter(|&b| delta > b) {
+                            let base = delta - b;
+                            if base == 1 || follows(base) {
+                                hit = Some(base != 1);
+                                applied_bonus = b;
+                            } else if follows(delta) {
+                                hit = Some(true);
+                            } else if inferred(base) {
+                                hit = Some(true);
+                                applied_bonus = b;
                             }
-                        } else if delta <= 200 && delta == next_center {
+                        } else if follows(delta) || inferred(delta) {
                             hit = Some(true);
-                            self.streak = self.streak.saturating_add(1);
-                        } else if (4..=cap.min(200)).contains(&delta) && delta % 2 == 0 {
-                            hit = Some(true);
-                            self.streak = delta / 2;
-                        } else if delta > cap || delta % 2 == 1 {
-                            let mut matched: Option<(Option<bool>, i32, i32)> = None;
-                            let mut count = 0usize;
-                            for b in KNOWN_BONUSES {
-                                if delta <= b {
-                                    continue;
-                                }
+                        } else if expected.is_none() && (delta > cap || delta % 2 == 1) {
+                            let mut matches = KNOWN_BONUSES.into_iter().filter(|&b| {
                                 let base = delta - b;
-                                if base == 1 {
-                                    matched = Some((Some(false), 0, b));
-                                    count += 1;
-                                } else if base <= 200 && base == next_center {
-                                    matched = Some((Some(true), self.streak.saturating_add(1), b));
-                                    count += 1;
-                                }
-                            }
-                            if count == 1 {
-                                if let Some((h, new_streak, b)) = matched {
-                                    hit = h;
-                                    self.streak = new_streak;
-                                    applied_bonus = b;
-                                }
+                                base == 1 || base > 1 && follows(base)
+                            });
+                            if let (Some(b), None) = (matches.next(), matches.next()) {
+                                hit = Some(delta - b != 1);
+                                applied_bonus = b;
                             }
                         }
+                    }
+                    if let Some(center) = hit {
+                        let base = delta - applied_bonus;
+                        self.streak = if !center {
+                            0
+                        } else if base == next_center {
+                            next
+                        } else {
+                            base / 2
+                        };
                     }
                     if (hit.is_some() || ambiguous_reward) && applied_bonus == 0 {
                         let streak_if_paid =
@@ -943,15 +916,7 @@ mod tests {
 
     #[test]
     fn an_unmatched_payout_cannot_erase_a_confirmed_capped_streak() {
-        for (prior, extra, gain, interrupted, expected) in [
-            (67, 20, 32, false, 68),
-            (45, 20, 32, false, 46),
-            (98, 20, 32, false, 99),
-            (28, 10, 32, false, 29),
-            (28, 10, 1, false, 0),
-            (28, 10, 2, false, 1),
-            (28, 10, 32, true, 16),
-        ] {
+        let pending = |prior, extra| {
             let mut r = Records::new(PathBuf::new());
             r.resync(Some(1000));
             r.streak = prior - 1;
@@ -961,8 +926,22 @@ mod tests {
             let start = 1032 + extra;
             assert!(!r.confirm_takeoff(start).unwrap());
             assert_eq!(r.prev, base);
+            (r, start)
+        };
+        for (prior, extra, gain, interrupted, expected) in [
+            (67, 20, 32, false, 68),
+            (45, 20, 32, false, 46),
+            (98, 20, 32, false, 99),
+            (28, 10, 32, false, 29),
+            (28, 10, 1, false, 0),
+            (28, 10, 2, false, 1),
+            (28, 10, 32, true, 16),
+        ] {
+            let (mut r, start) = pending(prior, extra);
             if interrupted {
+                // WindowChanged cancels the press, then the same window returns.
                 r.interrupt();
+                assert!(!r.confirm_takeoff(start).unwrap());
             }
             r.begin_jump(Some(start), false, 32);
             let (next, bonus) =
@@ -970,6 +949,32 @@ mod tests {
             assert_eq!((next.hit, bonus, r.streak), (Some(gain > 1), 0, expected));
             assert_eq!(r.fields()["best_streak"], prior.max(expected));
         }
+        for (mid, reward) in [(Some(1084), Some(5)), (None, Some(5)), (None, None)] {
+            let (mut r, start) = pending(67, 20);
+            r.begin_jump(Some(start), false, 32);
+            let (o, bonus) = r.judge_live("landed", Some(1089), Some(start), mid, 32, reward);
+            assert_eq!((o.hit, bonus, r.streak), (Some(true), 5, 68));
+            assert!(!r.confirm_takeoff(1094).unwrap());
+        }
+        // The same total with a lower observed base must not extend the old run.
+        let (mut r, start) = pending(67, 20);
+        r.begin_jump(Some(start), false, 32);
+        let (o, bonus) = r.judge_live("landed", Some(1089), Some(start), Some(1074), 32, Some(15));
+        assert_eq!((o.hit, bonus, r.streak), (Some(true), 15, 11));
+        let (mut r, start) = pending(67, 20);
+        r.begin_jump(Some(start), false, 32);
+        let (o, bonus) = r.judge_live("landed", Some(start + 52), Some(start), None, 32, None);
+        assert_eq!((o.hit, bonus, r.streak), (None, 0, 0));
+        let (mut r, start) = pending(67, 20);
+        r.begin_jump(Some(start), false, 32);
+        let base = Some(1084);
+        let (o, bonus) = r.judge_live("landed", base, Some(start), base, 32, Some(5));
+        assert_eq!((o.hit, bonus, r.streak), (Some(true), 0, 68));
+        assert!(r.confirm_takeoff(1089).unwrap());
+        assert_eq!((r.prev, r.streak), (Some(1089), 68));
+        r.resync(Some(0));
+        assert_eq!(r.judge("landed", Some(2), 32).hit, Some(true));
+        assert_eq!(r.streak, 1);
     }
     #[test]
     fn live_two_stage_and_unique_totals_credit_the_reward_once() {

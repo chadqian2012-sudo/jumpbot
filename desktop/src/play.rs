@@ -1614,6 +1614,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let actual_hold_ms = match game.jump(&w, g, hold)? {
             (PressOutcome::Sent, measured_ms) => measured_ms,
             (PressOutcome::WindowChanged, _) => {
+                records.interrupt();
                 attempts += 1;
                 if attempts >= retry_limit && current(&w)? {
                     game.pause_for_observation(g, "找不到安全按压位置，请移开遮挡");
