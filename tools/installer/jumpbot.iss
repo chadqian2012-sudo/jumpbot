@@ -5,10 +5,10 @@
   #define OutputDir "..\..\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.1"
+  #define AppVersion "2.0.2"
 #endif
 #ifndef AppVersionInfo
-  #define AppVersionInfo "2.0.1.0"
+  #define AppVersionInfo "2.0.2.0"
 #endif
 #if AppVersion == "2.0.0-official"
   #define ReleaseLabel AppVersion + " · 重大更新"
