@@ -228,15 +228,15 @@ impl Game<'_> {
         w: &Window,
         out: &mut Frame,
     ) -> Result<Option<CaptureRows>> {
+        if let Some(rows) = CaptureRows::native(self.c, w.width(), w.height()) {
+            return Ok(self.capturer.capture_into(w, self.mode, out)?.then_some(rows));
+        }
         if !self.capturer.capture_into(w, self.mode, &mut self.raw_scratch)? {
             return Ok(None);
         }
-        let (resized, rows) =
+        let (_, rows) =
             self.raw_scratch
                 .resized_for_recognition_into(self.c, &mut self.clean_scratch, out)?;
-        if !resized {
-            std::mem::swap(out, &mut self.raw_scratch);
-        }
         Ok(Some(rows))
     }
     // Only consult the window's own pixels after repeated failed screen reads.
