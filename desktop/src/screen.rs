@@ -3137,6 +3137,7 @@ fn direct_ncc_fallback(gray: &[u8], w: usize, h: usize, tpl: &ButtonTemplate, av
     best
 }
 
+#[derive(Default)]
 struct ButtonWorkspace {
     size: (usize, usize),
     bw: usize,
@@ -3150,9 +3151,8 @@ struct ButtonWorkspace {
     use_u32_sq: bool,
     combined: Vec<Complex32>,
     gray: Vec<u8>,
-    row_packed: Vec<Complex32>,
     spec_half: Vec<Complex32>,
-    corr_col: Vec<Complex32>,
+    fft_data: Vec<Complex32>,
     int_sum: Vec<u32>,
     int_sum2_u32: Vec<u32>,
     int_sum2_u64: Vec<u64>,
@@ -3169,7 +3169,6 @@ impl ButtonWorkspace {
         let (bw, bh) = (w / 2, h / 2);
         let active = [buttons[0].is_active(w, h), buttons[1].is_active(w, h)];
         let coarse_ok = [buttons[0].coarse_fits(w, h), buttons[1].coarse_fits(w, h)];
-        let any_coarse = coarse_ok[0] || coarse_ok[1];
         let valid_by = (0..2)
             .filter(|&i| coarse_ok[i])
             .map(|i| (h - buttons[i].h) / 2 + 1)
@@ -3181,140 +3180,71 @@ impl ButtonWorkspace {
             .max()
             .unwrap_or(0);
         let use_u32_sq = max_union_px <= 66_050;
-        let (
-            grid,
-            half_fw,
-            combined,
-            row_packed,
-            spec_half,
-            corr_col,
-            int_sum,
-            int_sum2_u32,
-            int_sum2_u64,
-            row_band,
-            band_prefix_sum,
-            band_prefix_sum2_u32,
-            band_prefix_sum2_u64,
-            thread_scratch,
-            thread_tiles,
-        ) = if any_coarse {
-            let grid = Fourier::new(bw, bh);
-            let (fw, fh) = (grid.width, grid.height);
-            let half_fw = fw / 2 + 1;
-            let fft_len = fw * fh;
-            let mut work = vec![Complex32::default(); fft_len];
-            let mut scratch = vec![Complex32::default(); grid.scratch_len()];
-            let mut specs = [Vec::new(), Vec::new()];
-            for i in 0..2 {
-                if !coarse_ok[i] {
-                    continue;
-                }
-                let c = buttons[i].coarse.as_ref().unwrap();
-                let mut out = vec![Complex32::default(); fft_len];
-                grid.fill_grid(c.nx, c.ny, &mut work, |mx, my| c.filter[my * c.nx + mx]);
-                grid.transform_forward_transposed(&mut work, &mut out, &mut scratch);
-                specs[i] = out;
-            }
-            let mut combined = vec![Complex32::default(); fft_len];
-            for idx in 0..fft_len {
-                let a = if coarse_ok[0] {
-                    specs[0][idx].conj()
-                } else {
-                    Complex32::default()
-                };
-                let b = if coarse_ok[1] {
-                    specs[1][idx].conj()
-                } else {
-                    Complex32::default()
-                };
-                combined[idx] = a + Complex32::new(0., 1.) * b;
-            }
-            let n_pairs = bh.div_ceil(2);
-            let ist = w + 1;
-            let scratch_len = grid.scratch_len();
-            let prefix_len = max_threads.max(1) * ist;
-            (
-                Some(grid),
-                half_fw,
-                combined,
-                vec![Complex32::default(); n_pairs * fw],
-                vec![Complex32::default(); half_fw * fh],
-                vec![Complex32::default(); fft_len],
-                vec![0u32; ist * (h + 1)],
-                if use_u32_sq {
-                    vec![0u32; ist * (h + 1)]
-                } else {
-                    Vec::new()
-                },
-                if use_u32_sq {
-                    Vec::new()
-                } else {
-                    vec![0u64; ist * (h + 1)]
-                },
-                vec![0u8; h + 1],
-                vec![0u32; prefix_len],
-                if use_u32_sq {
-                    vec![0u32; prefix_len]
-                } else {
-                    Vec::new()
-                },
-                if use_u32_sq {
-                    Vec::new()
-                } else {
-                    vec![0u64; prefix_len]
-                },
-                (0..max_threads)
-                    .map(|_| vec![Complex32::default(); scratch_len])
-                    .collect(),
-                (0..max_threads)
-                    .map(|_| vec![Complex32::default(); 4 * fw])
-                    .collect(),
-            )
-        } else {
-            (
-                None,
-                0,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
-        Self {
+        let mut ws = Self {
             size: (w, h),
             bw,
             bh,
             max_threads,
-            grid,
-            half_fw,
             active,
             coarse_ok,
             valid_by,
             use_u32_sq,
-            combined,
-            gray: vec![0u8; w * h],
-            row_packed,
-            spec_half,
-            corr_col,
-            int_sum,
-            int_sum2_u32,
-            int_sum2_u64,
-            row_band,
-            band_prefix_sum,
-            band_prefix_sum2_u32,
-            band_prefix_sum2_u64,
-            thread_scratch,
-            thread_tiles,
+            gray: vec![0; w * h],
+            ..Self::default()
+        };
+        if valid_by == 0 {
+            return ws;
         }
+
+        let grid = Fourier::new(bw, bh);
+        let (fw, fh) = (grid.width, grid.height);
+        ws.half_fw = fw / 2 + 1;
+        ws.fft_data = vec![Complex32::default(); fw * fh];
+        ws.combined = vec![Complex32::default(); fw * fh];
+        let scratch = grid.scratch_len();
+        ws.thread_scratch = (0..max_threads)
+            .map(|_| vec![Complex32::default(); scratch])
+            .collect();
+        // Accumulate each filter directly. The input and scratch are reused
+        // by the first image, so no pair of full-size spectra has to survive.
+        let mut spectrum = vec![Complex32::default(); fw * fh];
+        for (i, &fits) in coarse_ok.iter().enumerate() {
+            if fits {
+                let c = buttons[i].coarse.as_ref().unwrap();
+                grid.fill_grid(c.nx, c.ny, &mut ws.fft_data, |x, y| c.filter[y * c.nx + x]);
+                grid.transform_forward_transposed(
+                    &mut ws.fft_data,
+                    &mut spectrum,
+                    &mut ws.thread_scratch[0],
+                );
+                for (combined, v) in ws.combined.iter_mut().zip(&spectrum) {
+                    if i == 0 {
+                        *combined = v.conj();
+                    } else {
+                        *combined += Complex32::new(0., 1.) * v.conj();
+                    }
+                }
+            }
+        }
+        drop(spectrum);
+        ws.grid = Some(grid);
+        ws.spec_half = vec![Complex32::default(); ws.half_fw * fh];
+        ws.thread_tiles = (0..max_threads)
+            .map(|_| vec![Complex32::default(); 4 * fw])
+            .collect();
+        let integral = (w + 1) * (h + 1);
+        let prefix = max_threads * (w + 1);
+        ws.int_sum = vec![0; integral];
+        ws.row_band = vec![0; h + 1];
+        ws.band_prefix_sum = vec![0; prefix];
+        if use_u32_sq {
+            ws.int_sum2_u32 = vec![0; integral];
+            ws.band_prefix_sum2_u32 = vec![0; prefix];
+        } else {
+            ws.int_sum2_u64 = vec![0; integral];
+            ws.band_prefix_sum2_u64 = vec![0; prefix];
+        }
+        ws
     }
 
     fn run_ncc(
@@ -3326,7 +3256,7 @@ impl ButtonWorkspace {
     ) -> [BandBest; 2] {
         let (w, h) = self.size;
         let row_bytes = w * 3;
-        if !(self.coarse_ok[0] || self.coarse_ok[1]) {
+        let Some(grid) = &self.grid else {
             for y in 0..h {
                 bgr_row_to_gray(
                     &f.bgr[y * row_bytes..(y + 1) * row_bytes],
@@ -3342,21 +3272,16 @@ impl ButtonWorkspace {
                 }
             }
             return acc;
-        }
+        };
 
         let (bw, bh) = (self.bw, self.bh);
-        let grid = self.grid.as_ref().unwrap();
         let (fw, fh) = (grid.width, grid.height);
         let half_fw = self.half_fw;
         let n_pairs = bh.div_ceil(2);
         let ist = w + 1;
         let pool_threads = pool.map_or(1, WorkPool::max_threads);
         let n_threads = if w * h >= 65_536 {
-            pool_threads
-                .min(n_pairs)
-                .min(half_fw)
-                .min(self.valid_by.max(1))
-                .max(1)
+            pool_threads.min(n_pairs).min(half_fw).min(self.valid_by)
         } else {
             1
         };
@@ -3384,7 +3309,9 @@ impl ButtonWorkspace {
             }
             let mut bands = Vec::with_capacity(n_threads);
             let mut rem_gray = self.gray.as_mut_slice();
-            let mut rem_packed = self.row_packed.as_mut_slice();
+            // Packed rows are consumed by phase 2. Phase 3 overwrites the
+            // same storage only after the pool finishes reading them.
+            let mut rem_packed = &mut self.fft_data[..n_pairs * fw];
             let mut rem_sum = &mut self.int_sum[ist..];
             let mut rem_sum2_u32 = if self.use_u32_sq {
                 &mut self.int_sum2_u32[ist..]
@@ -3608,7 +3535,7 @@ impl ButtonWorkspace {
                     scratch: &mut scratch_slot[0],
                 });
             }
-            let row_packed = &self.row_packed;
+            let row_packed = &self.fft_data;
             let col_fft = &grid.columns[0];
             let phase2 = |_, band: &mut Band2<'_>| {
                 for r0 in (0..n_pairs).step_by(16) {
@@ -3656,7 +3583,7 @@ impl ButtonWorkspace {
                 scratch: &'a mut [Complex32],
             }
             let mut bands = Vec::with_capacity(n_threads);
-            let mut rem_corr = self.corr_col.as_mut_slice();
+            let mut rem_corr = self.fft_data.as_mut_slice();
             let mut rem_scratch = self.thread_scratch.as_mut_slice();
             for b in 0..n_threads {
                 let cr = band_range(b, n_threads, fw);
@@ -3781,7 +3708,7 @@ impl ButtonWorkspace {
                     }
                     _ => false,
                 };
-            let corr_col = &self.corr_col;
+            let corr_col = &self.fft_data;
             let row_fft_inv = &grid.rows[1];
             let valid_by = self.valid_by;
             let next_strip = AtomicUsize::new(0);
@@ -5257,6 +5184,7 @@ impl Screen {
             .as_ref()
             .is_none_or(|s| s.size != (w, h) || s.max_threads < pool_threads)
         {
+            cache.workspace.take();
             cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, pool_threads));
         }
         let workspace = cache.workspace.as_mut().unwrap();
@@ -5359,13 +5287,7 @@ mod tests {
                 f.bgr[i..i + row.len()].copy_from_slice(row);
             }
         }
-        let d = crate::vision::Detection {
-            piece: None,
-            target: None,
-            ambiguous_target: false,
-            piece_mask: vec![],
-            block_mask: vec![],
-        };
+        let d = crate::vision::Detection::default();
         let unknown = screen.state(&f, &cfg).unwrap();
         assert_eq!(unknown, ScreenState::UnknownDark);
         assert!(!unknown.playable(&f, &cfg, &screen, &d));

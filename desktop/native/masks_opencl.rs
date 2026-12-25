@@ -354,7 +354,7 @@ mod tests {
                 })
                 .collect(),
         );
-        masks.select(&small, [0, small.height]);
+        masks.select(&small, [0, small.height], &mut Vec::new());
         assert_eq!(masks.gpu.devices.as_ref().unwrap().len(), count);
         for remaining in (0..count).rev() {
             let i = masks.gpu.chosen.expect("a validated OpenCL device remains");

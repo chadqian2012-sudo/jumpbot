@@ -82,6 +82,8 @@ pub fn run() -> Result<()> {
     }
     if !o.image.is_empty() {
         let timing = JumpTiming::initial(&cfg, &o);
+        let mut d = Detection::default();
+        let mut normalized = Frame::default();
         for pattern in &o.image {
             let files: Vec<PathBuf> = if Path::new(pattern).is_file() {
                 vec![PathBuf::from(pattern)]
@@ -96,19 +98,20 @@ pub fn run() -> Result<()> {
             }
             for path in files {
                 let capture = Frame::read(&path)?;
-                let (normalized, rows) = capture.resized_for_recognition(&cfg)?;
-                let f = normalized.as_ref().unwrap_or(&capture);
+                let (resized, rows) = capture.resized_for_recognition_into(
+                    &cfg, &mut Frame::default(), &mut normalized,
+                )?;
+                let f = if resized { &normalized } else { &capture };
                 let cleaned = rows.outline_cleaned();
-                let mut d = crate::vision::Detection::default();
-                let ((), times) = measure_image(o.bench_repeat, || {
+                let times = measure_image(o.bench_repeat, || {
                     vision.reset_prior();
                     let t = Instant::now();
                     vision.detect_into_with_outline_cleaned(f, cleaned, &mut d)?;
-                    Ok(((), t.elapsed().as_secs_f64() * 1e6))
+                    Ok(t.elapsed().as_secs_f64() * 1e6)
                 })?;
                 let mut row = timing.detection(&d, None);
                 row["calibrated_dist_px"] = row["dist_px"].clone();
-                if normalized.is_some() {
+                if resized {
                     map_detection_to_capture(&mut d, capture.width as f64 / f.width as f64, rows);
                     row["piece"] = json!(d.piece);
                     row["target"] = json!(d.target);
@@ -140,21 +143,15 @@ pub fn run() -> Result<()> {
 }
 
 // An ordinary image keeps its first sample. An explicit benchmark discards it as warm-up.
-fn measure_image<T>(
+fn measure_image(
     repeat: Option<NonZeroUsize>,
-    mut detect: impl FnMut() -> Result<(T, f64)>,
-) -> Result<(T, Vec<f64>)> {
-    let (mut detection, first_us) = detect()?;
-    let Some(repeat) = repeat else {
-        return Ok((detection, vec![first_us]));
-    };
-    let mut times = Vec::new();
-    for _ in 0..repeat.get() {
-        let (next, us) = detect()?;
-        detection = next;
-        times.push(us);
+    mut detect: impl FnMut() -> Result<f64>,
+) -> Result<Vec<f64>> {
+    let first = detect()?;
+    match repeat {
+        None => Ok(vec![first]),
+        Some(n) => (0..n.get()).map(|_| detect()).collect(),
     }
-    Ok((detection, times))
 }
 
 // The public image result and its annotation use the caller's pixel coordinates.
@@ -923,7 +920,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
     records.resync(Some(0));
     let mut score_sim = 0i32;
 
-    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"));
+    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"), slope);
     let mut residual_agent = ResidualAgent::default();
     let mut mlp_holdout_evaluations = 0;
 
@@ -1044,7 +1041,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
             let dir = JumpDir::from_points(p0.x, t0.x);
             let phys_hold = calibrator
-                .predict(dir, d_eff)
+                .predict_jump(dir, d_eff, cross_vec)
                 .clamp(min_ms, max_ms);
             let sx = (f.width as f64 / 553.0).max(1e-6);
             let sy = (f.height as f64 / 1050.0).max(1e-6);
@@ -1081,16 +1078,8 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             let (u_hat, _, _) = axis_components(t0.x - p0.x, t0.y - p0.y, slope);
             let c1_x = if dir == JumpDir::Right { 170.0 } else { 383.0 };
             let c1_y = 635.0;
-            let bg_sample = if vision.masks.background_row_bgr().len() >= 3 {
-                let row = (t0.y.round() as usize).min(f.height - 1);
-                [
-                    vision.masks.background_row_bgr()[row * 3],
-                    vision.masks.background_row_bgr()[row * 3 + 1],
-                    vision.masks.background_row_bgr()[row * 3 + 2],
-                ]
-            } else {
-                [185, 195, 205]
-            };
+            let row = (t0.y.round() as usize).min(f.height - 1);
+            let bg_sample = det.row_bg.as_chunks::<3>().0[row];
             let after_f = build_sim_frame(
                 553,
                 1050,
@@ -1114,11 +1103,10 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             vision.reset_prior();
             let d1 = vision.detect_with_outline_cleaned(&after_f, false)?;
             if let Some(p1) = &d1.piece {
-                let cl_bg = vision.masks.background_row_bgr();
-                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cl_bg, cfg);
+                let cl = measure_closed_loop(f, &after_f, p0, t0, p1, &d1, cfg);
                 if landed_ok {
                     let outcome =
-                        residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat);
+                        residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat);
                     mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
                 }
             }
@@ -1391,7 +1379,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                     &ripple_frame,
                     pr,
                     Some(tr),
-                    vision.masks.background_row_bgr(),
+                    &dr.row_bg,
                     slope,
                 );
                 if r_score <= 0.18 {
@@ -1434,7 +1422,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 &before_frame,
                 p0,
                 Some(t0),
-                vision.masks.background_row_bgr(),
+                &det.row_bg,
                 slope,
             );
             if r_clean > 0.18 {
@@ -1444,7 +1432,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
             }
         }
         if matches!(sc.shape, SimShape::WhiteBlock { .. }) {
-            let wb = classify_white_block(&before_frame, t0, vision.masks.background_row_bgr(), cfg);
+            let wb = classify_white_block(&before_frame, t0, &det.row_bg, cfg);
             if !wb.is_white_block || t0.dot.is_some() {
                 return Err(format!(
                     "sim white_block_denial scenario {idx} failed denial: wb={wb:?} dot={:?}",
@@ -1458,7 +1446,7 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
 
         let diag = vision.last_target_diag().cloned();
         let (d_eff, _, cross_vec) = effective_jump_distance((p0.x, p0.y), (t0.x, t0.y), slope);
-        let phys_hold = calibrator.predict(dir, d_eff).clamp(min_ms, max_ms);
+        let phys_hold = calibrator.predict_jump(dir, d_eff, cross_vec).clamp(min_ms, max_ms);
         let detected_bonus = vision.last_target_bonus_points();
         let feat_pred = build_features(&ResidualFeatureInput {
             d_eff,
@@ -1549,12 +1537,11 @@ pub fn run_offline_sim_benchmark(cfg: &Config, backend: &str) -> Result<SimBench
                 t0,
                 p1,
                 &d1,
-                vision.masks.background_row_bgr(),
                 cfg,
             );
             if landed_ok {
                 let outcome =
-                    residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, feat_pred);
+                    residual_agent.observe_landing(&mut calibrator, dir, &cl, actual_hold, cross_vec, feat_pred);
                 mlp_holdout_evaluations += usize::from(outcome.is_some_and(|o| o.evaluated));
             }
         }
@@ -1693,14 +1680,13 @@ mod tests {
         ] {
             let repeat = Options::parse_from(args).bench_repeat;
             let mut calls = 0;
-            let (last, times) = measure_image(repeat, || {
+            let times = measure_image(repeat, || {
                 calls += 1;
-                Ok((calls, f64::from(calls)))
+                Ok(f64::from(calls))
             })
             .unwrap();
             assert_eq!(times, samples);
             assert_eq!(f64::from(calls), *samples.last().unwrap());
-            assert_eq!(last, calls);
         }
         assert!(Options::try_parse_from(["jumpbot", "--bench-repeat", "0"]).is_err());
     }
@@ -1744,9 +1730,7 @@ mod tests {
                 top_width: 20.,
                 dot: None,
             }),
-            ambiguous_target: false,
-            piece_mask: vec![],
-            block_mask: vec![],
+            ..Detection::default()
         };
         let target = d.target.as_ref().unwrap();
         let timing = JumpTiming::initial(&cfg, &o);
