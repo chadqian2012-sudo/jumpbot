@@ -118,10 +118,32 @@ impl Records {
         }
         Some(pending)
     }
+    fn pending_capped_center(&self, cap: i32) -> bool {
+        self.streak.saturating_mul(2) >= cap && self.delayed_bonus.is_some()
+    }
+    /// Only a sent jump can establish a new game after a resume. A higher
+    /// takeoff while a payout is pending needs the landing to settle the streak.
+    pub fn begin_jump(&mut self, score: Option<i32>, resumed: bool, cap: i32) {
+        let advanced = score > self.score_floor() && !self.pending_capped_center(cap);
+        if score != self.prev && (resumed || advanced) {
+            self.resync(score);
+        }
+    }
     pub fn confirm_takeoff(&mut self, score: i32) -> Result<bool> {
-        let Some(pending) = self.take_pending_bonus().filter(|p| p.total == score) else {
+        let Some(pending) = self.take_pending_bonus() else {
             return Ok(false);
         };
+        if pending.total != score {
+            // Keep the evidence of an uninterrupted center, never credit an
+            // unmatched increase. A cancelled press must not move the score.
+            if self.streak > 0
+                && pending.streak == self.streak
+                && self.prev.is_some_and(|prev| score > prev)
+            {
+                self.delayed_bonus = Some(pending);
+            }
+            return Ok(false);
+        }
         if let Some((row, label_len)) = pending.row {
             let bonus = score - self.recent.back().unwrap().score.unwrap();
             let file = self
@@ -179,7 +201,9 @@ impl Records {
         let Some(start) = same_game_score(floor, takeoff_score) else {
             return self.judge_with_dwell(result, score, intermediate_base_score, cap, expected_bonus);
         };
-        if self.prev != Some(start) {
+        let continued = self.pending_capped_center(cap)
+            && score.is_some_and(|now| now.saturating_sub(start) == cap);
+        if self.prev != Some(start) && !continued {
             self.streak = 0;
         }
         if floor != Some(start) {
@@ -917,6 +941,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unmatched_payout_cannot_erase_a_confirmed_capped_streak() {
+        for (prior, extra, gain, interrupted, expected) in [
+            (67, 20, 32, false, 68),
+            (45, 20, 32, false, 46),
+            (98, 20, 32, false, 99),
+            (28, 10, 32, false, 29),
+            (28, 10, 1, false, 0),
+            (28, 10, 2, false, 1),
+            (28, 10, 32, true, 16),
+        ] {
+            let mut r = Records::new(PathBuf::new());
+            r.resync(Some(1000));
+            r.streak = prior - 1;
+            let base = Some(1032);
+            let (previous, bonus) = r.judge_live("landed", base, Some(1000), base, 32, Some(5));
+            assert_eq!((previous.hit, bonus, r.streak), (Some(true), 0, prior));
+            let start = 1032 + extra;
+            assert!(!r.confirm_takeoff(start).unwrap());
+            assert_eq!(r.prev, base);
+            if interrupted {
+                r.interrupt();
+            }
+            r.begin_jump(Some(start), false, 32);
+            let (next, bonus) =
+                r.judge_live("landed", Some(start + gain), Some(start), None, 32, None);
+            assert_eq!((next.hit, bonus, r.streak), (Some(gain > 1), 0, expected));
+            assert_eq!(r.fields()["best_streak"], prior.max(expected));
+        }
+    }
     #[test]
     fn live_two_stage_and_unique_totals_credit_the_reward_once() {
         for (mid, total, hit, streak) in [
