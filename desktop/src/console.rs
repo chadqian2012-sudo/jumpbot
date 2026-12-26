@@ -1,6 +1,6 @@
 use crate::motion::{
-    anticipation_dip, ease_in_out_cubic, flight_tilt, landing_squash, safe_powf, spring_curve,
-    tile_dip_curve,
+    anticipation_dip, ballistic_lift, ease_in_out_cubic, flight_tilt, landing_squash, safe_powf,
+    spring_curve, tile_dip_curve,
 };
 use serde_json::Value;
 use std::{
@@ -154,8 +154,7 @@ impl Jump {
         let f = (elapsed / flight_s).clamp(0.0, 1.0);
         let smooth = ease_in_out_cubic(f);
         let u = (1.0 - safe_powf((1.0 - smooth).max(0.0), 1.16)).clamp(0.0, 1.0);
-        let air_f = safe_powf(f, 0.86);
-        let air = 4.0 * air_f * (1.0 - air_f);
+        let air = ballistic_lift(f);
         let to_f = self.to as f32;
         let dist = (to_f - self.from_pawn).abs().min(1.5);
         let pawn_world = self.from_pawn + (to_f - self.from_pawn) * u;
@@ -231,6 +230,178 @@ impl Jump {
     }
 }
 
+pub const CADENCE_HISTORY_CAP: usize = 12;
+pub const BASE_TARGET_WIDTH_RATIO: f32 = 0.24;
+pub const MIN_BLOCK_REL_SIZE: f32 = 0.52;
+pub const MAX_BLOCK_REL_SIZE: f32 = 1.38;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockShape {
+    Square,
+    Round,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockSpec {
+    pub shape: BlockShape,
+    pub rel_size: f32,
+    pub from_telemetry: bool,
+}
+
+impl Default for BlockSpec {
+    fn default() -> Self {
+        Self {
+            shape: BlockShape::Square,
+            rel_size: 1.0,
+            from_telemetry: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileSpecs {
+    entries: [Option<(i32, BlockSpec)>; 6],
+}
+
+impl Default for TileSpecs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TileSpecs {
+    pub const fn new() -> Self {
+        Self { entries: [None; 6] }
+    }
+
+    pub fn set(&mut self, tile_index: i32, mut spec: BlockSpec) {
+        spec.rel_size = if spec.rel_size.is_finite() {
+            spec.rel_size.clamp(MIN_BLOCK_REL_SIZE, MAX_BLOCK_REL_SIZE)
+        } else {
+            1.0
+        };
+        let entries = &mut self.entries;
+        if let Some((_, current)) = entries.iter_mut().flatten().find(|(i, _)| *i == tile_index) {
+            *current = spec;
+            return;
+        }
+        let end = entries.iter().position(Option::is_none).unwrap_or_else(|| {
+            entries.rotate_left(1);
+            entries.len() - 1
+        });
+        let pos = entries[..end].partition_point(|e| e.is_some_and(|(i, _)| i < tile_index));
+        entries.copy_within(pos..end, pos + 1);
+        entries[pos] = Some((tile_index, spec));
+    }
+
+    pub fn get(&self, tile_index: i32) -> Option<BlockSpec> {
+        self.entries.iter().flatten().find(|(i, _)| *i == tile_index).map(|(_, spec)| *spec)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for entry in self.entries {
+            if let Some((idx, spec)) = entry {
+                mix(&mut h, 1);
+                mix(&mut h, idx as u32 as u64);
+                mix(&mut h, spec.shape as u64);
+                mix(&mut h, spec.rel_size.to_bits() as u64);
+                mix(&mut h, u64::from(spec.from_telemetry));
+            } else {
+                mix(&mut h, 0);
+            }
+        }
+        h
+    }
+}
+
+pub fn normalize_target_size(width_ratio: f64) -> Option<f32> {
+    if !width_ratio.is_finite() || width_ratio <= 0.0 {
+        return None;
+    }
+    let rel = (width_ratio as f32) / BASE_TARGET_WIDTH_RATIO;
+    if !rel.is_finite() {
+        return None;
+    }
+    Some(rel.clamp(MIN_BLOCK_REL_SIZE, MAX_BLOCK_REL_SIZE))
+}
+
+fn status_client_width(status: &Value) -> Option<f64> {
+    if let Some(arr) = status["window"]["client"].as_array() {
+        if arr.len() >= 4 {
+            let x = arr[0].as_f64()?;
+            let r = arr[2].as_f64()?;
+            let w = r - x;
+            if w.is_finite() && w > 0.0 {
+                return Some(w);
+            }
+        }
+    }
+    for candidate in [&status["window"]["width"], &status["client_w"]] {
+        if let Some(w) = candidate.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+pub fn parse_target_spec(status: &Value) -> Option<BlockSpec> {
+    let shape = status["target_shape"].as_str().and_then(|raw| {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("round")
+            || s.eq_ignore_ascii_case("circle")
+            || s.eq_ignore_ascii_case("ellipse")
+            || s.eq_ignore_ascii_case("cylinder")
+            || s.eq_ignore_ascii_case("drum")
+        {
+            Some(BlockShape::Round)
+        } else if s.eq_ignore_ascii_case("square")
+            || s.eq_ignore_ascii_case("rect")
+            || s.eq_ignore_ascii_case("diamond")
+            || s.eq_ignore_ascii_case("box")
+            || s.eq_ignore_ascii_case("cube")
+        {
+            Some(BlockShape::Square)
+        } else {
+            None
+        }
+    });
+    let rel_size = status["target_size_ratio"]
+        .as_f64()
+        .and_then(normalize_target_size)
+        .or_else(|| {
+            let width_px = status["target_width_px"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)?;
+            let client_w = status_client_width(status)?;
+            normalize_target_size(width_px / client_w)
+        });
+    if shape.is_none() && rel_size.is_none() {
+        return None;
+    }
+    Some(BlockSpec {
+        shape: shape.unwrap_or(BlockShape::Square),
+        rel_size: rel_size.unwrap_or(1.0),
+        from_telemetry: true,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JumpSample {
+    pub hold_ms: f32,
+    pub score_delta: i32,
+    pub bullseye: bool,
+    pub dead: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Idle,
@@ -250,6 +421,10 @@ pub struct Console {
     pub log_sequence: u64,
     pub log_epoch: u64,
     pub landed: Option<Jump>,
+    pub jump_history: VecDeque<JumpSample>,
+    pub jump_history_seq: u64,
+    pub tile_specs: TileSpecs,
+    stage_window: Option<(u64, u64)>,
 }
 impl Console {
     pub fn new(error: Option<String>) -> Self {
@@ -265,6 +440,10 @@ impl Console {
             log_sequence: 0,
             log_epoch: 0,
             landed: None,
+            jump_history: VecDeque::new(),
+            jump_history_seq: 0,
+            tile_specs: TileSpecs::new(),
+            stage_window: None,
         }
     }
     pub fn started(&mut self, test: bool) {
@@ -349,48 +528,87 @@ impl Console {
                     self.log(format!("本轮实际识别后端：{backend}"));
                 }
             }
-            if phase == "starting"
+            let window = s["window"]["hwnd"].as_u64().zip(s["window"]["pid"].as_u64());
+            let changed_window = window.is_some_and(|id| self.stage_window.replace(id).is_some_and(|old| old != id));
+            if phase == "starting" || changed_window
                 || matches!(s["game_state"].as_str(), Some("game_over" | "start_page"))
             {
                 self.landed = None;
+                self.tile_specs.clear();
             }
-            if s["jump_uid"].is_string() && s["jump_uid"] != self.status["jump_uid"] {
-                let prev_score = self.status["score"].as_i64();
-                let next_score = s["score"].as_i64();
-                let score = next_score.map_or_else(|| "待判定".to_owned(), |v| v.to_string());
-                let result = match s["last_result"].as_str() {
-                    Some("landed") => {
+            if s["jump_uid"].is_string() {
+                let fresh = s["jump_uid"] != self.status["jump_uid"];
+                let landed = s["last_result"] == "landed";
+                // A bonus changes the score. Only the worker can confirm a center hit.
+                let center = landed && s["hits"].as_u64().unwrap_or_default()
+                    > self.status["hits"].as_u64().unwrap_or_default();
+                let score = s["score"].as_i64();
+                if fresh {
+                    let dead = s["last_result"] == "dead";
+                    let result = if landed { "已落地" } else if dead { "本局结束" } else { "落点待判定" };
+                    let hold = s["last_hold_ms"].as_f64().unwrap_or_default();
+                    if self.jump_history.len() == CADENCE_HISTORY_CAP {
+                        self.jump_history.pop_front();
+                    }
+                    self.jump_history.push_back(JumpSample {
+                        hold_ms: hold as f32,
+                        score_delta: 0,
+                        bullseye: false,
+                        dead,
+                    });
+                    self.jump_history_seq = self.jump_history_seq.wrapping_add(1);
+                    self.log(format!(
+                        "第 {} 跳　{}　分数 {}　蓄力 {:.0} ms",
+                        s["last_index"], result, score.map_or_else(|| "待判定".into(), |v| v.to_string()), hold
+                    ));
+                }
+                // A confirmed late award is published between two acquisition
+                // reads with the same jump ID. It never starts another bar.
+                let credit = !fresh && phase == "acquiring" && self.phase == phase
+                    && s["game_state"] == "playing" && self.status["game_state"] == "playing"
+                    && !changed_window && self.landed.is_some();
+                if landed && (fresh || center || credit) {
+                    let delta = self.status["score"].as_i64().zip(score)
+                        .map_or(0, |(prev, next)| next.saturating_sub(prev).clamp(0, i32::MAX as i64) as i32);
+                    if let Some(sample) = self.jump_history.back_mut() {
+                        sample.score_delta = sample.score_delta.saturating_add(delta);
+                        sample.bullseye |= center;
                         if let Some(j) = self.landed.as_mut() {
-                            if let (Some(prev), Some(next)) = (prev_score, next_score) {
-                                j.score_delta = (next - prev).clamp(0, i32::MAX as i64) as i32;
-                            }
-                            // Bonuses also change the score. Only the worker confirms a center hit.
-                            if s["hits"].as_u64().unwrap_or_default()
-                                > self.status["hits"].as_u64().unwrap_or_default()
-                            {
+                            j.score_delta = sample.score_delta;
+                            if center || (sample.bullseye && delta > 0) {
                                 j.combo = s["streak"].as_u64().unwrap_or_default() as u32;
                                 j.bullseye = true;
-                                j.bullseye_at = Some(self.observed);
+                                j.bullseye_at.get_or_insert(self.observed);
                             }
                         }
-                        "已落地"
                     }
-                    Some("dead") => "本局结束",
-                    _ => "落点待判定",
-                };
-                self.log(format!(
-                    "第 {} 跳　{}　分数 {}　蓄力 {:.0} ms",
-                    s["last_index"],
-                    result,
-                    score,
-                    s["last_hold_ms"].as_f64().unwrap_or_default()
-                ));
+                }
             }
-            if self.mode == Mode::Live && phase != self.phase {
-                if phase == "landing" {
+            // A sent press carries its destination even if a simultaneous pause
+            // or stop has already replaced the visible phase.
+            let sent = matches!(phase, "pausing" | "stopping") && s["target_shape"].is_string();
+            if self.mode == Mode::Live || sent {
+                let next = self.landed.map_or(1, |j| j.to + 1);
+                let entering = sent || (phase == "landing" && self.phase != phase);
+                let spec = if entering || matches!(phase, "acquiring" | "playing") {
+                    parse_target_spec(&s)
+                } else {
+                    None
+                };
+                if let Some(spec) = spec {
+                    self.tile_specs.set(next, spec);
+                } else if phase != "landing" {
+                    if let Some(slot) = self.tile_specs.entries.iter_mut()
+                        .find(|e| e.is_some_and(|(index, _)| index == next)) {
+                        *slot = None;
+                    }
+                }
+                if entering {
                     self.landed = Some(Jump::next(self.landed, self.observed));
                 }
-                self.phase = phase.into();
+                if phase != self.phase {
+                    self.phase = phase.into();
+                }
             }
         }
         self.status = s;
@@ -577,6 +795,46 @@ impl Console {
         })
     }
 
+    pub fn last_score_delta(&self) -> i32 {
+        self.jump_history.back().map_or(0, |s| s.score_delta)
+    }
+    pub fn normalized_cadence(&self) -> Vec<(f32, bool, bool)> {
+        if self.jump_history.is_empty() {
+            return Vec::new();
+        }
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for sample in &self.jump_history {
+            if sample.hold_ms.is_finite() && sample.hold_ms > 0.0 {
+                min_h = min_h.min(sample.hold_ms);
+                max_h = max_h.max(sample.hold_ms);
+            }
+        }
+        if !min_h.is_finite() || !max_h.is_finite() {
+            return self
+                .jump_history
+                .iter()
+                .map(|s| (0.25, s.bullseye, s.dead))
+                .collect();
+        }
+        let span = (max_h - min_h).max(240.0);
+        let mid = 0.5 * (min_h + max_h);
+        let lo = (mid - 0.5 * span).max(0.0);
+        let inv_span = 1.0 / span;
+        self.jump_history
+            .iter()
+            .map(|s| {
+                let norm_h = if s.hold_ms.is_finite() && s.hold_ms > 0.0 {
+                    let t = ((s.hold_ms - lo) * inv_span).clamp(0.0, 1.0);
+                    (0.20 + 0.80 * t).clamp(0.20, 1.0)
+                } else {
+                    0.20
+                };
+                (norm_h, s.bullseye, s.dead)
+            })
+            .collect()
+    }
+
     pub fn window(&self) -> String {
         if self.phase == "paused" {
             return "已暂停采集".into();
@@ -656,6 +914,39 @@ pub fn parse_shortcuts(text: &str) -> Vec<ShortcutPair<'_>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedJumpLog<'a> {
+    pub index: &'a str,
+    pub outcome: &'a str,
+    pub score: &'a str,
+    pub hold: &'a str,
+}
+
+pub fn parse_jump_log(line: &str) -> Option<ParsedJumpLog<'_>> {
+    let mut parts = line.split('\u{3000}');
+    let index = parts.next()?.trim();
+    let outcome = parts.next()?.trim();
+    let score = parts.next()?.trim();
+    let hold = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    if !index.starts_with('第')
+        || !index.ends_with('跳')
+        || outcome.is_empty()
+        || !score.starts_with("分数")
+        || !hold.starts_with("蓄力")
+    {
+        return None;
+    }
+    Some(ParsedJumpLog {
+        index,
+        outcome,
+        score,
+        hold,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogicalRect {
     pub x: i32,
     pub y: i32,
@@ -702,6 +993,7 @@ pub struct MetricsFooterLayout {
 pub struct MetricsBodyLayout {
     pub score_caption: LogicalRect,
     pub score_value: LogicalRect,
+    pub sparkline: LogicalRect,
     pub rows_top: i32,
     pub row_step: i32,
     pub row_label_w: i32,
@@ -800,8 +1092,9 @@ pub fn metrics_body_layout(
     let inner_r = right_x + right_width - pad;
     let inner_w = (inner_r - inner_x).max(120);
 
-    let score_caption = LogicalRect::new(inner_x, top + 58, inner_w, 18);
-    let score_y = score_caption.bottom() + 2;
+    let caption_y = top + 56;
+    let caption_h = 16;
+    let score_y = caption_y + caption_h + 6;
     let avail = (footer.rule_y - score_y).max(128);
     let score_gap = if avail >= 220 {
         10
@@ -811,9 +1104,29 @@ pub fn metrics_body_layout(
         4
     };
     let score_h = (avail * 35 / 100)
-        .clamp(54, 72)
+        .clamp(52, 68)
         .min((avail - score_gap - 84).max(52));
-    let score_value = LogicalRect::new(inner_x, score_y, inner_w, score_h);
+
+    let (score_caption, score_value, sparkline) = if inner_w >= 240 {
+        let score_w = (inner_w * 45 / 100).clamp(110, 192);
+        let score_caption = LogicalRect::new(inner_x, caption_y, score_w, caption_h);
+        let score_value = LogicalRect::new(inner_x, score_y, score_w, score_h);
+        let spark_x = score_value.right() + 12;
+        let spark_w = (inner_r - spark_x).max(0);
+        let sparkline = LogicalRect::new(
+            spark_x,
+            caption_y,
+            spark_w,
+            score_value.bottom() - caption_y,
+        );
+        (score_caption, score_value, sparkline)
+    } else {
+        let score_caption = LogicalRect::new(inner_x, caption_y, inner_w, caption_h);
+        let score_value = LogicalRect::new(inner_x, score_y, inner_w, score_h);
+        let sparkline =
+            LogicalRect::new(inner_r, caption_y, 0, score_value.bottom() - caption_y);
+        (score_caption, score_value, sparkline)
+    };
 
     let rows_top = score_value.bottom() + score_gap;
     let row_step = ((footer.rule_y - rows_top) / 4).max(20);
@@ -825,6 +1138,7 @@ pub fn metrics_body_layout(
     MetricsBodyLayout {
         score_caption,
         score_value,
+        sparkline,
         rows_top,
         row_step,
         row_label_w,
@@ -889,16 +1203,14 @@ pub fn activity_header_layout(
     let card_r = right_x + right_width;
     let btn_y = card_y + 8;
     let btn_h = 26;
-    let btn_gap = 6;
 
-    let larger_w = 32;
-    let smaller_w = 32;
-    let copy_w = 50;
+    let larger_w = 31;
+    let smaller_w = 31;
+    let copy_w = 62;
 
     let larger_btn = LogicalRect::new(card_r - 16 - larger_w, btn_y, larger_w, btn_h);
-    let smaller_btn =
-        LogicalRect::new(larger_btn.x - btn_gap - smaller_w, btn_y, smaller_w, btn_h);
-    let copy_btn = LogicalRect::new(smaller_btn.x - btn_gap - copy_w, btn_y, copy_w, btn_h);
+    let smaller_btn = LogicalRect::new(larger_btn.x - smaller_w, btn_y, smaller_w, btn_h);
+    let copy_btn = LogicalRect::new(smaller_btn.x - 8 - copy_w, btn_y, copy_w, btn_h);
 
     let title = LogicalRect::new(right_x + 16, card_y + 7, 68, 28);
     let sub_x = title.right() + 6;
@@ -931,7 +1243,7 @@ pub fn status_header_layout(left_width: i32, top: i32, left_split: i32) -> Statu
     let inner_r = 24 + left_width - 18;
     let inner_w = (inner_r - inner_x).max(120);
 
-    let badge_w = 148;
+    let badge_w = 154;
     let phase_badge = LogicalRect::new((inner_r - badge_w).max(inner_x), top + 14, badge_w, 30);
     let phase_note = LogicalRect::new(inner_x, top + 58, inner_w, 24);
 
@@ -1121,6 +1433,23 @@ mod tests {
         c.update(json!({"state":"playing", "jump_uid":"new-3", "last_result":"landed",
             "score":8, "hits":2, "streak":0}));
         assert!(c.landed.is_some_and(|j| !j.bullseye && j.score_delta == 6));
+        assert!(!c.jump_history.back().unwrap().bullseye);
+        let seq = c.jump_history_seq;
+        c.update(json!({"state":"acquiring", "jump_uid":"new-3", "last_result":"landed",
+            "score":13, "hits":3, "streak":1}));
+        assert_eq!(c.jump_history_seq, seq);
+        assert!(c.jump_history.back().unwrap().bullseye);
+        assert_eq!(c.last_score_delta(), 11);
+        let at = c.landed.unwrap().bullseye_at;
+        for score in [13, 18, 18] {
+            c.update(json!({"state":"acquiring","game_state":"playing","jump_uid":"new-3",
+                "last_result":"landed","score":score,"hits":3,"streak":2}));
+        }
+        assert_eq!(c.last_score_delta(), 16);
+        assert_eq!(c.landed.unwrap().bullseye_at, at);
+        assert_eq!(c.landed.unwrap().combo, 2);
+        assert_eq!(c.jump_history_seq, seq);
+        c.update(json!({"state":"paused", "streak":0}));
         assert_eq!(c.combo_streak(), 0);
     }
 
@@ -1538,7 +1867,9 @@ mod tests {
                         let st = status_header_layout(left_w, top, left_split);
                         let status_card_r = 24 + left_w;
                         let status_card_b = left_split - 10;
-                        assert!(st.phase_badge.w > 0 && st.phase_badge.h > 0);
+                        assert_eq!(st.phase_badge.w, 154);
+                        assert_eq!(st.phase_badge.right(), status_card_r - 18);
+                        assert!(st.phase_badge.h > 0);
                         assert!(st.phase_note.w > 0 && st.phase_note.h > 0);
                         assert!(st.diagram.w > 0 && st.diagram.h >= 40);
                         assert!(st.countdown.w > 0 && st.countdown.h > 0);
@@ -1620,10 +1951,23 @@ mod tests {
                         let mb = metrics_body_layout(right_x, right_w, top, right_split);
                         let metrics_card_r = right_x + right_w;
                         let metrics_card_b = right_split - 10;
-                        assert!(mb.score_caption.w > 0 && mb.score_caption.h > 0);
-                        assert!(mb.score_value.w > 0 && (52..=72).contains(&mb.score_value.h));
-                        assert!(mb.score_caption.bottom() < mb.score_value.y);
+                        assert_eq!(mb.score_caption.y, top + 56);
+                        assert_eq!(mb.score_caption.h, 16);
+                        assert_eq!(mb.score_value.y, mb.score_caption.bottom() + 6);
+                        assert!(mb.score_caption.w > 0);
+                        assert!(mb.score_value.w > 0 && (52..=68).contains(&mb.score_value.h));
                         assert!(mb.score_value.bottom() < mb.rows_top);
+                        assert!(!mb.score_caption.intersects(mb.sparkline));
+                        assert!(!mb.score_value.intersects(mb.sparkline));
+                        assert_eq!(mb.sparkline.y, top + 56);
+                        assert_eq!(mb.sparkline.bottom(), mb.score_value.bottom());
+                        if right_w - 36 >= 240 {
+                            assert!(mb.sparkline.w > 0);
+                            assert_eq!(mb.score_value.right() + 12, mb.sparkline.x);
+                            assert_eq!(mb.sparkline.right(), metrics_card_r - 18);
+                        } else {
+                            assert_eq!(mb.sparkline.w, 0);
+                        }
                         assert!(mb.row_step >= 20);
                         assert!(mb.rows_top + 4 * mb.row_step <= mb.footer.rule_y);
                         assert!(right_x + 18 + mb.row_label_w < mb.row_value_x);
@@ -1672,11 +2016,351 @@ mod tests {
                                 );
                             }
                         }
+                        assert_eq!(act.copy_btn.w, 62);
+                        assert_eq!(act.smaller_btn.w, 31);
+                        assert_eq!(act.larger_btn.w, 31);
+                        assert_eq!(act.smaller_btn.right(), act.larger_btn.x);
+                        assert_eq!(act.copy_btn.right() + 8, act.smaller_btn.x);
                         assert!(act.copy_btn.bottom() < act.rule_y);
                         assert!(act.rule_y < act.ledger.y);
                     }
                 }
             }
         }
+
+        // Narrow metrics column (< 240 inner width) cleanly collapses sparkline to 0 width.
+        let narrow = metrics_body_layout(500, 260, 144, 460);
+        assert_eq!(narrow.sparkline.w, 0);
+        assert_eq!(narrow.score_value.w, 260 - 36);
+        assert!(!narrow.score_value.intersects(narrow.sparkline));
+    }
+
+    #[test]
+    fn jump_history_caps_at_twelve_normalizes_cadence_and_persists_until_restart() {
+        let mut c = Console::new(None);
+        assert!(c.jump_history.is_empty());
+        assert_eq!(c.jump_history_seq, 0);
+        assert_eq!(c.last_score_delta(), 0);
+        assert!(c.normalized_cadence().is_empty());
+
+        c.started(false);
+        c.update(json!({"state": "playing", "score": 0}));
+        let mut score = 0_i64;
+        for i in 1..=15_u64 {
+            let delta = if i % 3 == 0 { 2 } else { 1 };
+            let dead = i == 15;
+            if !dead {
+                score += delta;
+            }
+            let hold = 220.0 + (i as f64) * 35.0;
+            c.update(json!({
+                "state": if dead { "dead" } else { "playing" },
+                "jump_uid": format!("u-{i}"),
+                "last_index": i,
+                "last_result": if dead { "dead" } else { "landed" },
+                "last_hold_ms": hold,
+                "hits": i.min(14) / 3,
+                "score": score,
+            }));
+        }
+        assert_eq!(c.jump_history.len(), CADENCE_HISTORY_CAP);
+        assert_eq!(c.jump_history_seq, 15);
+        assert_eq!(c.last_score_delta(), 0);
+        assert!(c.jump_history.back().unwrap().dead);
+        // Oldest 3 samples (i=1..=3) evicted; front is i=4 (hold = 360.0).
+        assert!((c.jump_history.front().unwrap().hold_ms - 360.0).abs() < 1e-3);
+
+        let bars = c.normalized_cadence();
+        assert_eq!(bars.len(), CADENCE_HISTORY_CAP);
+        for &(h, _, _) in &bars {
+            assert!(h.is_finite() && (0.20..=1.0).contains(&h), "bar h={h}");
+        }
+        assert!((bars[0].0 - 0.20).abs() < 1e-4);
+        assert!((bars[CADENCE_HISTORY_CAP - 1].0 - 1.0).abs() < 1e-4);
+        assert!(bars[CADENCE_HISTORY_CAP - 1].2);
+        // i=6 is the third visible bar and the worker confirmed a hit.
+        assert!(bars[2].1);
+
+        // Clean stop preserves history until the next session starts.
+        c.update(json!({"state": "stopped", "stop_reason": "控制端要求停止"}));
+        c.exited(false, true, Some(0), None);
+        assert_eq!(c.jump_history.len(), CADENCE_HISTORY_CAP);
+        assert_eq!(c.jump_history_seq, 15);
+
+        // Next started() resets history & delta cleanly.
+        c.started(false);
+        assert!(c.jump_history.is_empty());
+        assert_eq!(c.jump_history_seq, 0);
+        assert_eq!(c.last_score_delta(), 0);
+
+        // Edge case: all zero/invalid holds normalize to calm finite baseline.
+        c.update(json!({"state": "landing", "score": 0, "hits": 0}));
+        c.update(json!({
+            "state": "playing",
+            "jump_uid": "blind-1", "hits": 1, "streak": 1,
+            "last_index": 1,
+            "last_result": "landed",
+            "last_hold_ms": 0.0,
+            "score": 2
+        }));
+        assert_eq!(c.last_score_delta(), 2);
+        assert!(c.jump_history.back().unwrap().bullseye);
+        assert_eq!(c.normalized_cadence(), vec![(0.25, true, false)]);
+    }
+
+    #[test]
+    fn parse_jump_log_extracts_structured_columns_and_rejects_non_jump_lines() {
+        assert_eq!(
+            parse_jump_log("第 12 跳　已落地　分数 24　蓄力 438 ms"),
+            Some(ParsedJumpLog {
+                index: "第 12 跳",
+                outcome: "已落地",
+                score: "分数 24",
+                hold: "蓄力 438 ms",
+            })
+        );
+        assert_eq!(
+            parse_jump_log("第 3 跳　本局结束　分数 待判定　蓄力 0 ms"),
+            Some(ParsedJumpLog {
+                index: "第 3 跳",
+                outcome: "本局结束",
+                score: "分数 待判定",
+                hold: "蓄力 0 ms",
+            })
+        );
+        assert_eq!(parse_jump_log("已启动 · 后端：自动选择 · 窗口重开后继续"), None);
+        assert_eq!(parse_jump_log("本轮实际识别后端：cuda"), None);
+        assert_eq!(parse_jump_log("a　b　c　d"), None);
+        assert_eq!(
+            parse_jump_log("第 1 跳　已落地　分数 2　蓄力 300 ms　多余"),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_target_size_scales_proportionally_clamps_and_guards_invalid() {
+        assert!((normalize_target_size(0.24).unwrap() - 1.0).abs() < 1e-6);
+        assert!((normalize_target_size(0.14).unwrap() - (0.14 / 0.24)).abs() < 1e-5);
+        assert!((normalize_target_size(0.312).unwrap() - 1.30).abs() < 1e-5);
+        assert_eq!(normalize_target_size(0.05), Some(MIN_BLOCK_REL_SIZE));
+        assert_eq!(normalize_target_size(0.60), Some(MAX_BLOCK_REL_SIZE));
+        assert_eq!(normalize_target_size(0.0), None);
+        assert_eq!(normalize_target_size(-0.2), None);
+        assert_eq!(normalize_target_size(f64::NAN), None);
+        assert_eq!(normalize_target_size(f64::INFINITY), None);
+        assert_eq!(normalize_target_size(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn parse_target_spec_supports_ratio_px_fallback_and_missing_fields() {
+        assert_eq!(parse_target_spec(&json!({"state": "playing", "score": 5})), None);
+        assert_eq!(
+            parse_target_spec(&json!({"target_shape": "unknown", "target_size_ratio": 0.0})),
+            None
+        );
+
+        let small_round = parse_target_spec(&json!({
+            "target_shape": "round",
+            "target_size_ratio": 0.1392
+        }))
+        .unwrap();
+        assert_eq!(small_round.shape, BlockShape::Round);
+        assert!((small_round.rel_size - 0.58).abs() < 1e-4);
+        assert!(small_round.from_telemetry);
+
+        let large_square = parse_target_spec(&json!({
+            "target_shape": "SQUARE",
+            "target_size_ratio": 0.312
+        }))
+        .unwrap();
+        assert_eq!(large_square.shape, BlockShape::Square);
+        assert!((large_square.rel_size - 1.30).abs() < 1e-4);
+        assert!(large_square.from_telemetry);
+
+        // Fallback via target_width_px / window.client width is invariant under window scaling.
+        let px_1x = parse_target_spec(&json!({
+            "target_shape": "ellipse",
+            "target_width_px": 131.04,
+            "window": {"client": [50, 30, 596, 1072]}
+        }))
+        .unwrap();
+        let px_2x = parse_target_spec(&json!({
+            "target_shape": "round",
+            "target_width_px": 262.08,
+            "window": {"client": [100, 60, 1192, 2144]}
+        }))
+        .unwrap();
+        assert_eq!(px_1x.shape, BlockShape::Round);
+        assert!((px_1x.rel_size - 1.0).abs() < 1e-4);
+        assert!((px_1x.rel_size - px_2x.rel_size).abs() < 1e-6);
+
+        // Partial telemetry defaults missing field gracefully.
+        let shape_only = parse_target_spec(&json!({"target_shape": "round"})).unwrap();
+        assert_eq!(
+            shape_only,
+            BlockSpec {
+                shape: BlockShape::Round,
+                rel_size: 1.0,
+                from_telemetry: true
+            }
+        );
+        let size_only = parse_target_spec(&json!({"target_size_ratio": 0.30})).unwrap();
+        assert_eq!(size_only.shape, BlockShape::Square);
+        assert!((size_only.rel_size - 1.25).abs() < 1e-5);
+        assert!(size_only.from_telemetry);
+    }
+
+    #[test]
+    fn tile_specs_evicts_oldest_preserves_canonical_fingerprint_and_clears() {
+        let mut ts = TileSpecs::default();
+        let empty_fp = ts.fingerprint();
+        assert_eq!(ts.get(1), None);
+
+        let a = BlockSpec {
+            shape: BlockShape::Round,
+            rel_size: 0.58,
+            from_telemetry: true,
+        };
+        let b = BlockSpec {
+            shape: BlockShape::Square,
+            rel_size: 1.30,
+            from_telemetry: true,
+        };
+        ts.set(2, b);
+        ts.set(1, a);
+
+        let mut ts_rev = TileSpecs::new();
+        ts_rev.set(1, a);
+        ts_rev.set(2, b);
+        assert_eq!(ts, ts_rev);
+        assert_eq!(ts.fingerprint(), ts_rev.fingerprint());
+        assert_ne!(ts.fingerprint(), empty_fp);
+
+        // Overwriting an existing tile updates in place and changes fingerprint.
+        let b_updated = BlockSpec {
+            shape: BlockShape::Square,
+            rel_size: 1.15,
+            from_telemetry: true,
+        };
+        ts.set(2, b_updated);
+        assert_eq!(ts.get(2), Some(b_updated));
+        assert_ne!(ts.fingerprint(), ts_rev.fingerprint());
+
+        // Inserting tiles 1..=8 keeps the 6 most recent tiles (3..=8) and evicts 1 & 2.
+        let mut rolling = TileSpecs::new();
+        for k in 1..=8 {
+            rolling.set(
+                k,
+                BlockSpec {
+                    shape: if k % 2 == 0 {
+                        BlockShape::Round
+                    } else {
+                        BlockShape::Square
+                    },
+                    rel_size: 0.60 + k as f32 * 0.08,
+                    from_telemetry: true,
+                },
+            );
+        }
+        assert_eq!(rolling.get(1), None);
+        assert_eq!(rolling.get(2), None);
+        for k in 3..=8 {
+            assert!(rolling.get(k).is_some(), "expected tile {k} to be retained");
+        }
+
+        // Non-finite and out-of-range rel_size are sanitized safely.
+        rolling.set(
+            9,
+            BlockSpec {
+                shape: BlockShape::Round,
+                rel_size: f32::NAN,
+                from_telemetry: true,
+            },
+        );
+        assert_eq!(rolling.get(9).unwrap().rel_size, 1.0);
+
+        rolling.clear();
+        assert_eq!(rolling.fingerprint(), empty_fp);
+        assert_eq!(rolling.get(8), None);
+    }
+
+    #[test]
+    fn console_tile_specs_tracks_acquiring_locks_on_landing_and_carries_forward() {
+        let mut c = Console::new(None);
+        assert_eq!(c.tile_specs, TileSpecs::new());
+
+        // Selftest ignores target telemetry.
+        c.started(true);
+        c.update(json!({
+            "state": "acquiring",
+            "target_shape": "round",
+            "target_size_ratio": 0.14
+        }));
+        assert_eq!(c.tile_specs.get(1), None);
+
+        // Live session: acquiring updates upcoming tile 1, landing locks tile 1.
+        c.started(false);
+        c.update(json!({
+            "state": "acquiring",
+            "target_shape": "round",
+            "target_size_ratio": 0.14
+        }));
+        let t1_initial = c.tile_specs.get(1).unwrap();
+        assert_eq!(t1_initial.shape, BlockShape::Round);
+        assert!((t1_initial.rel_size - (0.14 / 0.24)).abs() < 1e-4);
+
+        c.update(json!({
+            "state": "landing",
+            "target_shape": "round",
+            "target_size_ratio": 0.15
+        }));
+        let t1_locked = c.tile_specs.get(1).unwrap();
+        assert_eq!(c.landed.unwrap().to, 1);
+        assert_eq!(t1_locked.shape, BlockShape::Round);
+        assert!((t1_locked.rel_size - (0.15 / 0.24)).abs() < 1e-4);
+
+        // Next acquiring/playing populates tile 2 while carrying tile 1 forward unchanged!
+        c.update(json!({
+            "state": "playing",
+            "score": 2,
+            "target_shape": "square",
+            "target_size_ratio": 0.312
+        }));
+        assert_eq!(c.tile_specs.get(1), Some(t1_locked));
+        let t2 = c.tile_specs.get(2).unwrap();
+        assert_eq!(t2.shape, BlockShape::Square);
+        assert!((t2.rel_size - 1.30).abs() < 1e-4);
+
+        c.update(json!({"state":"acquiring", "game_state":"missing_target",
+            "target_shape":null, "target_size_ratio":null}));
+        assert_eq!(c.tile_specs.get(1), Some(t1_locked));
+        assert_eq!(c.tile_specs.get(2), None);
+
+        // Second landing locks tile 2 while tile 1 remains intact for receding ground.
+        c.update(json!({
+            "state": "landing",
+            "target_shape": "square",
+            "target_size_ratio": 0.312
+        }));
+        assert_eq!(c.landed.unwrap().to, 2);
+        assert_eq!(c.tile_specs.get(1), Some(t1_locked));
+        assert_eq!(c.tile_specs.get(2), Some(t2));
+
+        let a = json!({"hwnd": 5, "pid": 7});
+        c.update(json!({"state":"acquiring", "window":a, "target_shape":"round"}));
+        c.update(json!({"state":"pausing", "target_shape":"round", "window":a}));
+        c.update(json!({"state":"paused","window":null}));
+        c.update(json!({"state":"resuming","window":a}));
+        assert_eq!(c.landed.unwrap().to, 3);
+        assert_eq!(c.tile_specs.get(3).unwrap().shape, BlockShape::Round);
+        c.update(json!({"state":"paused","window":null}));
+        c.update(json!({"state":"acquiring","window":{"hwnd":5,"pid":8},"target_shape":"square"}));
+        assert!(c.landed.is_none());
+        assert_eq!(c.tile_specs.get(1).unwrap().shape, BlockShape::Square);
+        assert!(c.tile_specs.get(3).is_none());
+
+        // Next session start clears tile_specs cleanly.
+        c.started(false);
+        assert_eq!(c.tile_specs, TileSpecs::new());
     }
 }

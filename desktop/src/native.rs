@@ -1,9 +1,9 @@
 use crate::{
-    console::{Console, Mode, Pose},
-    motion::{reveal_wave, smootherstep, Roller, Spring, Spring2D},
+    console::{Console, Mode, Pose, TileSpecs, CADENCE_HISTORY_CAP},
+    motion::{reveal_wave, scroll_rubber_band, smootherstep, Roller, Spring, Spring2D},
     painting::{
-        self, Colors, ConnState, Divider, Fonts, Layout, LogTone, PhaseTone, Scene, DEFAULT_RATIOS,
-        SCENE,
+        self, CadenceBar, Colors, ConnState, Divider, Fonts, Layout, LogTone, PhaseTone, Scene,
+        DEFAULT_RATIOS, SCENE,
     },
     Host, BACKENDS,
 };
@@ -36,13 +36,14 @@ use windows_sys::{
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{
             Controls::{
-                SetWindowTheme, BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_COMBOBOX,
-                ODT_LISTBOX, ODT_STATIC, WM_MOUSELEAVE,
+                SetWindowTheme, BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_COMBOBOX,
+                ODT_STATIC, WM_MOUSELEAVE,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
                 EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture,
-                SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
+                SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE,
+                VK_HOME, VK_NEXT, VK_PRIOR, VK_SPACE, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -448,11 +449,13 @@ thread_local! {
     static CONTROL_PROCS: RefCell<HashMap<isize, WNDPROC>> = RefCell::new(HashMap::new());
     static HOVERED_CONTROLS: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
     static DIRTY_CURSOR_MASK: Cell<u32> = const { Cell::new(0) };
+    static THEME_SEGMENT: Cell<Option<bool>> = const { Cell::new(None) };
+    static LEDGER_DRAG: Cell<Option<i32>> = const { Cell::new(None) };
+    static LEDGER_SB_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn id_bit(id: Id) -> u32 {
-    let idx = (id as usize).saturating_sub(Theme as usize);
-    if idx < 32 { 1u32 << idx } else { 0 }
+    1 << (id as usize - Theme as usize)
 }
 
 unsafe fn post_coalesced_wake(parent: HWND) {
@@ -510,19 +513,22 @@ fn render_reveal_band(
         offset = end;
     }
     saved.clear();
-    let band_pad = feather_half.max(ring_half) + 2.0;
+    let halo_shift = ring_half * 0.14;
+    let r_halo = r + halo_shift;
+    let band_pad = feather_half.max(ring_half + halo_shift) + 2.0;
     let r_min = (prev_r.min(r) - band_pad).max(0.0);
     let r_min_sq = r_min * r_min;
     let inner_edge = r - feather_half;
     let outer_edge = r + feather_half;
-    let clear_r = inner_edge.min(r - ring_half).max(0.0);
-    let keep_r = outer_edge.max(r + ring_half).max(0.0);
+    let clear_r = inner_edge.min(r_halo - ring_half).max(0.0);
+    let keep_r = outer_edge.max(r_halo + ring_half).max(0.0);
     let extent = keep_r.ceil() as i32;
     let clear_sq = clear_r * clear_r;
     let keep_sq = keep_r * keep_r;
     let clear_sq_i = clear_sq.floor() as i64;
     let keep_sq_i = keep_sq.ceil() as i64;
     let inv_ring = 1.0 / ring_half.max(1.0);
+    let inv_core = 1.0 / (ring_half * 0.48).max(1.0);
     let has_rim = rim_glow > 1e-4;
 
     for y in (cy - extent).max(0)..(cy + extent + 1).min(h) {
@@ -590,13 +596,19 @@ fn render_reveal_band(
                     }
                     let dist = (dist_sq_i as f32).sqrt();
                     let old_a = smootherstep(inner_edge, outer_edge, dist);
-                    let d_ring = (dist - r).abs() * inv_ring;
-                    let (ring_a, core_t) = if has_rim && d_ring < 1.0 {
-                        let bell = 1.0 - smootherstep(0.0, 1.0, d_ring);
-                        let core = bell * bell;
+                    let d_halo = (dist - r_halo).abs() * inv_ring;
+                    let d_core = (dist - r).abs() * inv_core;
+                    let (ring_a, core_t) = if has_rim && d_halo < 1.0 {
+                        let halo = 1.0 - smootherstep(0.0, 1.0, d_halo);
+                        let filament = if d_core < 1.0 {
+                            let f = 1.0 - smootherstep(0.0, 1.0, d_core);
+                            f * f
+                        } else {
+                            0.0
+                        };
                         (
-                            ((0.52 * bell + 0.32 * core) * rim_glow).clamp(0.0, 0.88),
-                            (core * 0.65).clamp(0.0, 1.0),
+                            ((0.46 * halo + 0.42 * filament) * rim_glow).clamp(0.0, 0.90),
+                            (filament * 0.78).clamp(0.0, 1.0),
                         )
                     } else {
                         (0.0, 0.0)
@@ -613,10 +625,10 @@ fn render_reveal_band(
                     let og = ((spx >> 8) & 0xff) as f32;
                     let or = ((spx >> 16) & 0xff) as f32;
 
-                    // Warm amber-to-ivory luminous wavefront ring composited OVER old snapshot.
+                    // Luminous golden leading halo + warm ivory filament composited OVER old snapshot.
                     let rr = 255.0;
-                    let rg = 179.0 + (238.0 - 179.0) * core_t;
-                    let rb = 31.0 + (192.0 - 31.0) * core_t;
+                    let rg = 179.0 + (244.0 - 179.0) * core_t;
+                    let rb = 31.0 + (206.0 - 31.0) * core_t;
 
                     let keep = old_a * (1.0 - ring_a);
                     let out_a = (ring_a + keep).clamp(0.0, 1.0);
@@ -631,6 +643,112 @@ fn render_reveal_band(
     }
 }
 
+unsafe fn ledger_metrics(list: HWND) -> (usize, i32, i32, f32) {
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
+    let item_h = (SendMessageW(list, LB_GETITEMHEIGHT, 0, 0) as i32).max(1);
+    let mut r = RECT::default();
+    GetClientRect(list, &mut r);
+    let view_h = (r.bottom - r.top).max(1);
+    let max_scroll = ((count as i32) * item_h - view_h).max(0) as f32;
+    (count, item_h, view_h, max_scroll)
+}
+
+// None follows the end. Store the fractional row so a font change keeps the same text in view.
+unsafe fn ledger_anchor(list: HWND) -> Option<f32> {
+    let (_, item_h, _, max_scroll) = ledger_metrics(list);
+    SCENE.with_borrow(|slot| {
+        let scroll = &slot.as_ref()?.ledger_scroll;
+        (scroll.target < max_scroll - item_h as f32 * 0.75)
+            .then_some(scroll.value / item_h as f32)
+    })
+}
+
+unsafe fn ledger_restore_scroll(list: HWND, anchor: Option<f32>) {
+    let (count, item_h, _, max_scroll) = ledger_metrics(list);
+    SCENE.with_borrow_mut(|slot| {
+        if let Some(s) = slot {
+            let y = anchor.map_or(max_scroll, |row| row * item_h as f32);
+            s.ledger_scroll.snap(y.clamp(0.0, max_scroll));
+            if max_scroll <= 0.5 {
+                s.ledger_sb_alpha.snap(0.0);
+                s.ledger_sb_hover.snap(0.0);
+                LEDGER_SB_UNTIL.set(None);
+            }
+        }
+    });
+    if count > 0 {
+        let top_idx = SCENE
+            .with_borrow(|slot| {
+                slot.as_ref()
+                    .map_or(0, |s| (s.ledger_scroll.value / item_h as f32).floor().max(0.0) as usize)
+            })
+            .min(count.saturating_sub(1));
+        SendMessageW(list, LB_SETTOPINDEX, top_idx, 0);
+    }
+}
+
+unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
+    if parent.is_null() {
+        return;
+    }
+    let mut dirty_rects: Vec<RECT> = Vec::new();
+    let mut wake = false;
+    SCENE.with_borrow_mut(|slot| {
+        let Some(s) = slot else { return };
+        if s.drag.is_some() {
+            return;
+        }
+        let next_card = client_pt.and_then(|pt| s.layout.card_index_at(pt.x, pt.y));
+        let next_row = client_pt.and_then(|pt| s.layout.metric_row_at(pt.x, pt.y));
+        if s.hovered_card != next_card {
+            let prev = s.hovered_card;
+            s.hovered_card = next_card;
+            for i in 0..4 {
+                let target = if next_card == Some(i) { 1.0 } else { 0.0 };
+                if s.motion {
+                    s.card_hover[i].set_target(target);
+                } else {
+                    s.card_hover[i].snap(target);
+                }
+                if !s.motion && (prev == Some(i) || next_card == Some(i)) {
+                    dirty_rects.extend_from_slice(&s.layout.card_frame_dirty_rects(i));
+                }
+            }
+            if s.motion {
+                wake = true;
+            }
+        }
+        if s.hovered_metric_row != next_row {
+            if let Some(old_row) = s.hovered_metric_row {
+                dirty_rects.push(s.layout.metric_row_pixels(old_row));
+            }
+            if let Some(new_row) = next_row {
+                dirty_rects.push(s.layout.metric_row_pixels(new_row));
+            }
+            s.hovered_metric_row = next_row;
+        }
+    });
+    for r in dirty_rects {
+        RedrawWindow(parent, &r, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+    if wake {
+        post_coalesced_wake(parent);
+    }
+}
+
+unsafe fn refresh_surface_hover_on_leave(parent: HWND) {
+    if parent.is_null() {
+        return;
+    }
+    let mut pt = POINT::default();
+    let still_inside = GetCursorPos(&mut pt) != 0 && ScreenToClient(parent, &mut pt) != 0 && {
+        let mut cr = RECT::default();
+        GetClientRect(parent, &mut cr);
+        pt.x >= cr.left && pt.x < cr.right && pt.y >= cr.top && pt.y < cr.bottom
+    };
+    update_surface_hover(parent, still_inside.then_some(pt));
+}
+
 unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let key = h as isize;
     let orig = CONTROL_PROCS.with_borrow(|m| m.get(&key).copied().flatten());
@@ -638,6 +756,10 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
         return 1;
     }
     let id = Id::from_raw(GetDlgCtrlID(h) as usize);
+    if msg == WM_PRINTCLIENT && id == Some(Ledger) && wp != 0 {
+        painting::ledger_view(h, wp as HDC);
+        return 0;
+    }
     if msg == WM_PAINT
         && matches!(
             id,
@@ -650,6 +772,7 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                     | Daemon
                     | Backend
                     | Shortcuts
+                    | Ledger
             )
         )
     {
@@ -667,18 +790,345 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
             Some(Daemon) => painting::daemon_checkbox(h, dc, focused, disabled),
             Some(Backend) => painting::backend_combo(h, dc, focused, disabled),
             Some(Shortcuts) => painting::shortcuts_bar(h, dc),
+            Some(Ledger) => painting::ledger_view(h, dc),
             _ => {}
         }
         EndPaint(h, &ps);
         return 0;
     }
+    if id == Some(Ledger) {
+        let parent = GetParent(h);
+        match msg {
+            WM_MOUSEWHEEL => {
+                let delta = (wp >> 16) as i16 as f32;
+                let (_, item_h, view_h, max_scroll) = ledger_metrics(h);
+                if max_scroll > 0.5 {
+                    let step = (item_h as f32 * 2.6).max(48.0);
+                    let delta_px = -(delta / WHEEL_DELTA as f32) * step;
+                    SCENE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            let raw_target = s.ledger_scroll.target + delta_px;
+                            let clamped = raw_target.clamp(0.0, max_scroll);
+                            if s.motion {
+                                s.ledger_scroll.set_target(clamped);
+                                let excess = raw_target - clamped;
+                                if excess.abs() > 0.5 {
+                                    let bounce = excess
+                                        .clamp(-(view_h as f32) * 0.25, view_h as f32 * 0.25)
+                                        * 4.5;
+                                    s.ledger_scroll.impulse(bounce);
+                                } else {
+                                    s.ledger_scroll.impulse(delta_px * 1.6);
+                                }
+                                s.ledger_sb_alpha.set_target(1.0);
+                            } else {
+                                s.ledger_scroll.snap(clamped);
+                                s.ledger_sb_alpha.snap(1.0);
+                            }
+                        }
+                    });
+                    LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
+                    InvalidateRect(h, null(), 0);
+                    post_coalesced_wake(parent);
+                }
+                return 0;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
+                SetFocus(h);
+                let mut cr = RECT::default();
+                GetClientRect(h, &mut cr);
+                let sb_hit = SCENE.with_borrow(|slot| {
+                    let s = slot.as_ref()?;
+                    let sb_zone = s.layout.px(16).max(14);
+                    if x < cr.right - sb_zone {
+                        return None;
+                    }
+                    painting::ledger_scrollbar_geometry(h, s.layout, s.ledger_scroll.value)
+                });
+                if let Some((track_top, thumb_y, thumb_h, max_scroll)) = sb_hit {
+                    if y >= thumb_y && y <= thumb_y + thumb_h {
+                        SetCapture(h);
+                        if GetCapture() == h {
+                            LEDGER_DRAG.set(Some(y - thumb_y));
+                            LEDGER_SB_UNTIL.set(None);
+                            SCENE.with_borrow_mut(|slot| {
+                                if let Some(s) = slot {
+                                    s.ledger_sb_dragging = true;
+                                    if s.motion {
+                                        s.ledger_sb_alpha.set_target(1.0);
+                                        s.ledger_sb_hover.set_target(1.0);
+                                    } else {
+                                        s.ledger_sb_alpha.snap(1.0);
+                                        s.ledger_sb_hover.snap(1.0);
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        let travel = (cr.bottom - 2 * track_top - thumb_h).max(1) as f32;
+                        let ratio = ((y - track_top - thumb_h / 2) as f32 / travel).clamp(0.0, 1.0);
+                        let target = ratio * max_scroll;
+                        SCENE.with_borrow_mut(|slot| {
+                            if let Some(s) = slot {
+                                if s.motion {
+                                    s.ledger_scroll.set_target(target);
+                                    s.ledger_sb_alpha.set_target(1.0);
+                                } else {
+                                    s.ledger_scroll.snap(target);
+                                    s.ledger_sb_alpha.snap(1.0);
+                                }
+                            }
+                        });
+                        LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
+                    }
+                    InvalidateRect(h, null(), 0);
+                    post_coalesced_wake(parent);
+                    return 0;
+                }
+                let (count, item_h, view_h, max_scroll) = ledger_metrics(h);
+                if count > 0 {
+                    let vis_scroll = SCENE.with_borrow(|slot| {
+                        slot.as_ref().map_or(0.0, |s| {
+                            scroll_rubber_band(s.ledger_scroll.value, max_scroll, view_h as f32)
+                        })
+                    });
+                    let idx = ((y as f32 + vis_scroll) / item_h as f32).floor() as isize;
+                    if idx >= 0 && (idx as usize) < count {
+                        SendMessageW(h, LB_SETCURSEL, idx as usize, 0);
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
+                let first = HOVERED_CONTROLS.with_borrow_mut(|m| {
+                    let entry = m.entry(key).or_insert(false);
+                    if !*entry {
+                        *entry = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if first {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    let mut pt = POINT { x, y };
+                    if ClientToScreen(h, &mut pt) != 0 && ScreenToClient(parent, &mut pt) != 0 {
+                        update_surface_hover(parent, Some(pt));
+                    }
+                }
+                if let Some(grab_off) = LEDGER_DRAG.get() {
+                    if GetCapture() == h {
+                        let mut cr = RECT::default();
+                        GetClientRect(h, &mut cr);
+                        let geom = SCENE.with_borrow(|slot| {
+                            let s = slot.as_ref()?;
+                            painting::ledger_scrollbar_geometry(h, s.layout, s.ledger_scroll.value)
+                        });
+                        if let Some((track_top, _, thumb_h, max_scroll)) = geom {
+                            let travel = (cr.bottom - 2 * track_top - thumb_h).max(1) as f32;
+                            let ratio =
+                                ((y - grab_off - track_top) as f32 / travel).clamp(0.0, 1.0);
+                            let next_scroll = ratio * max_scroll;
+                            SCENE.with_borrow_mut(|slot| {
+                                if let Some(s) = slot {
+                                    s.ledger_scroll.snap(next_scroll);
+                                }
+                            });
+                            InvalidateRect(h, null(), 0);
+                        }
+                        return 0;
+                    }
+                }
+                let mut cr = RECT::default();
+                GetClientRect(h, &mut cr);
+                let (_, _, _, max_scroll) = ledger_metrics(h);
+                let mut wake_ledger = false;
+                SCENE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        let sb_zone = s.layout.px(16).max(14);
+                        let over_sb = max_scroll > 0.5 && x >= cr.right - sb_zone;
+                        let target_hover = if over_sb { 1.0 } else { 0.0 };
+                        if (s.ledger_sb_hover.target - target_hover).abs() > 0.01 {
+                            if s.motion {
+                                s.ledger_sb_hover.set_target(target_hover);
+                            } else {
+                                s.ledger_sb_hover.snap(target_hover);
+                            }
+                            wake_ledger = true;
+                        }
+                        if over_sb {
+                            LEDGER_SB_UNTIL.set(None);
+                            if (s.ledger_sb_alpha.target - 1.0).abs() > 0.01 {
+                                if s.motion {
+                                    s.ledger_sb_alpha.set_target(1.0);
+                                } else {
+                                    s.ledger_sb_alpha.snap(1.0);
+                                }
+                                wake_ledger = true;
+                            }
+                        } else if s.ledger_sb_alpha.target > 0.01 && LEDGER_SB_UNTIL.get().is_none()
+                        {
+                            LEDGER_SB_UNTIL
+                                .set(Some(Instant::now() + Duration::from_millis(850)));
+                            wake_ledger = true;
+                        }
+                    }
+                });
+                if wake_ledger {
+                    InvalidateRect(h, null(), 0);
+                    post_coalesced_wake(parent);
+                }
+                return 0;
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                if LEDGER_DRAG.take().is_some() {
+                    if msg == WM_LBUTTONUP && GetCapture() == h {
+                        ReleaseCapture();
+                    }
+                    let over_sb = if msg == WM_LBUTTONUP {
+                        let x = lp as i16 as i32;
+                        let y = (lp >> 16) as i16 as i32;
+                        let mut cr = RECT::default();
+                        GetClientRect(h, &mut cr);
+                        let sb_zone = SCENE.with_borrow(|slot| {
+                            slot.as_ref().map_or(16, |s| s.layout.px(16).max(14))
+                        });
+                        x >= cr.right - sb_zone && x <= cr.right && y >= 0 && y <= cr.bottom
+                    } else {
+                        false
+                    };
+                    SCENE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            s.ledger_sb_dragging = false;
+                            let target_hover = if over_sb { 1.0 } else { 0.0 };
+                            if s.motion {
+                                s.ledger_sb_hover.set_target(target_hover);
+                            } else {
+                                s.ledger_sb_hover.snap(target_hover);
+                            }
+                        }
+                    });
+                    if over_sb {
+                        LEDGER_SB_UNTIL.set(None);
+                    } else {
+                        LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
+                    }
+                    InvalidateRect(h, null(), 0);
+                    post_coalesced_wake(parent);
+                    return 0;
+                }
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                let res = if let Some(orig) = orig {
+                    CallWindowProcW(Some(orig), h, msg, wp, lp)
+                } else {
+                    DefWindowProcW(h, msg, wp, lp)
+                };
+                InvalidateRect(h, null(), 0);
+                return res;
+            }
+            WM_MOUSELEAVE => {
+                HOVERED_CONTROLS.with_borrow_mut(|m| {
+                    m.insert(key, false);
+                });
+                if LEDGER_DRAG.get().is_none() {
+                    SCENE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            if s.motion {
+                                s.ledger_sb_hover.set_target(0.0);
+                            } else {
+                                s.ledger_sb_hover.snap(0.0);
+                            }
+                            if s.ledger_sb_alpha.target > 0.01 && LEDGER_SB_UNTIL.get().is_none() {
+                                LEDGER_SB_UNTIL
+                                    .set(Some(Instant::now() + Duration::from_millis(850)));
+                            }
+                        }
+                    });
+                    InvalidateRect(h, null(), 0);
+                    post_coalesced_wake(parent);
+                }
+                refresh_surface_hover_on_leave(parent);
+                return 0;
+            }
+            WM_KEYDOWN
+                if matches!(
+                    wp as u16,
+                    VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+                ) =>
+            {
+                let res = if let Some(orig) = orig {
+                    CallWindowProcW(Some(orig), h, msg, wp, lp)
+                } else {
+                    DefWindowProcW(h, msg, wp, lp)
+                };
+                let sel = SendMessageW(h, LB_GETCURSEL, 0, 0);
+                if sel >= 0 {
+                    let (_, item_h, view_h, max_scroll) = ledger_metrics(h);
+                    let row_top = sel as f32 * item_h as f32;
+                    let row_bot = row_top + item_h as f32;
+                    SCENE.with_borrow_mut(|slot| {
+                        if let Some(s) = slot {
+                            let cur = s.ledger_scroll.target;
+                            let next = if row_top < cur {
+                                row_top
+                            } else if row_bot > cur + view_h as f32 {
+                                row_bot - view_h as f32
+                            } else {
+                                cur
+                            }
+                            .clamp(0.0, max_scroll);
+                            if (next - cur).abs() > 0.5 {
+                                if s.motion {
+                                    s.ledger_scroll.set_target(next);
+                                    if max_scroll > 0.5 {
+                                        s.ledger_sb_alpha.set_target(1.0);
+                                    }
+                                } else {
+                                    s.ledger_scroll.snap(next);
+                                    if max_scroll > 0.5 {
+                                        s.ledger_sb_alpha.snap(1.0);
+                                    }
+                                }
+                                if max_scroll > 0.5 {
+                                    LEDGER_SB_UNTIL
+                                        .set(Some(Instant::now() + Duration::from_millis(850)));
+                                }
+                            }
+                        }
+                    });
+                }
+                InvalidateRect(h, null(), 0);
+                post_coalesced_wake(parent);
+                return res;
+            }
+            _ => {}
+        }
+        return if let Some(orig) = orig {
+            CallWindowProcW(Some(orig), h, msg, wp, lp)
+        } else {
+            DefWindowProcW(h, msg, wp, lp)
+        };
+    }
     let mut wake = false;
     if let Some(id) = id.filter(|id| {
         !matches!(
             id,
-            Phase | PhaseNote | ActualBackend | Kernel | Notice | Shortcuts
+            Phase | PhaseNote | ActualBackend | Kernel | Notice | Shortcuts | Ledger
         )
     }) {
+        let parent = GetParent(h);
         if msg == WM_SETCURSOR && IsWindowEnabled(h) != 0 {
             SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             return 1;
@@ -686,6 +1136,7 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
         match msg {
             WM_MOUSEMOVE => {
                 let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
                 let mut cr = RECT::default();
                 GetClientRect(h, &mut cr);
                 let w = (cr.right - cr.left).max(1);
@@ -707,6 +1158,10 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                         dwHoverTime: 0,
                     };
                     TrackMouseEvent(&mut tme);
+                    let mut pt = POINT { x, y };
+                    if ClientToScreen(h, &mut pt) != 0 && ScreenToClient(parent, &mut pt) != 0 {
+                        update_surface_hover(parent, Some(pt));
+                    }
                 }
                 let mut need_paint = first;
                 SCENE.with_borrow_mut(|slot| {
@@ -750,8 +1205,15 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 });
                 InvalidateRect(h, null(), 0);
                 wake = true;
+                refresh_surface_hover_on_leave(parent);
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if id == Theme {
+                    let x = lp as i16 as i32;
+                    let mut cr = RECT::default();
+                    GetClientRect(h, &mut cr);
+                    THEME_SEGMENT.set(Some(x >= (cr.right - cr.left) / 2));
+                }
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
                         let anim = s.buttons.entry(id).or_default();
@@ -766,11 +1228,16 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 wake = true;
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                let release_impulse = msg == WM_LBUTTONUP;
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
                         let anim = s.buttons.entry(id).or_default();
+                        let was_pressed = anim.press.target > 0.5;
                         if s.motion {
                             anim.press.set_target(0.0);
+                            if release_impulse && was_pressed {
+                                anim.press.impulse(-2.2);
+                            }
                         } else {
                             anim.press.snap(0.0);
                         }
@@ -783,6 +1250,9 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 InvalidateRect(h, null(), 0);
             }
             WM_KEYDOWN if wp == VK_SPACE as usize => {
+                if id == Theme {
+                    THEME_SEGMENT.set(None);
+                }
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
                         let anim = s.buttons.entry(id).or_default();
@@ -800,8 +1270,12 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
                         let anim = s.buttons.entry(id).or_default();
+                        let was_pressed = anim.press.target > 0.5;
                         if s.motion {
                             anim.press.set_target(0.0);
+                            if was_pressed {
+                                anim.press.impulse(-2.2);
+                            }
                         } else {
                             anim.press.snap(0.0);
                         }
@@ -823,8 +1297,12 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
         let target = if checked { 1.0 } else { 0.0 };
         SCENE.with_borrow_mut(|slot| {
             if let Some(s) = slot {
+                let changed = (s.daemon_check.target - target).abs() > 0.5;
                 if s.motion {
                     s.daemon_check.set_target(target);
+                    if changed {
+                        s.daemon_check.impulse(if checked { 2.6 } else { -2.2 });
+                    }
                 } else {
                     s.daemon_check.snap(target);
                 }
@@ -912,25 +1390,6 @@ unsafe fn end_drag(hwnd: HWND) {
     }
 }
 
-unsafe fn log_position(list: HWND) -> (isize, bool) {
-    let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
-    let mut r = RECT::default();
-    GetClientRect(list, &mut r);
-    let page = (r.bottom as isize / SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1)).max(1);
-    (top, top + page >= SendMessageW(list, LB_GETCOUNT, 0, 0))
-}
-unsafe fn restore_log_position(list: HWND, top: isize, tail: bool) {
-    let n = SendMessageW(list, LB_GETCOUNT, 0, 0);
-    if n > 0 {
-        SendMessageW(
-            list,
-            LB_SETTOPINDEX,
-            if tail { n - 1 } else { top } as usize,
-            0,
-        );
-    }
-}
-
 unsafe fn place_controls(
     hwnd: HWND,
     layout: Layout,
@@ -965,13 +1424,13 @@ unsafe fn place_controls_region(
         }
     }
     // Keep the same content in view when a divider or the notice changes its height.
-    let ledger_pos = (!fonts_changed)
+    let ledger_tail = (!fonts_changed)
         .then(|| {
             moved
                 .iter()
                 .find(|(id, _, _)| *id == Ledger)
                 .filter(|(_, child, _)| IsWindowVisible(*child) != 0)
-                .map(|&(_, child, _)| (child, log_position(child)))
+                .map(|&(_, child, _)| (child, ledger_anchor(child)))
         })
         .flatten();
     if !moved.is_empty() {
@@ -1005,8 +1464,8 @@ unsafe fn place_controls_region(
             }
         }
     }
-    if let Some((child, (top, tail))) = ledger_pos {
-        restore_log_position(child, top, tail);
+    if let Some((child, tail)) = ledger_tail {
+        ledger_restore_scroll(child, tail);
     }
     if previous.is_none() || fonts_changed {
         RedrawWindow(
@@ -1034,7 +1493,7 @@ unsafe fn place_controls_region(
                 InvalidateRect(child, null(), 0);
             }
         } else {
-            let flags = if matches!(id, Backend | Ledger | Empty | Window) {
+            let flags = if matches!(id, Backend | Empty | Window) {
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN
             } else {
                 RDW_INVALIDATE | RDW_NOCHILDREN
@@ -1165,8 +1624,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                 }
                 return 0;
             } else if msg == WM_MOUSEMOVE {
-                let hit = SCENE.with_borrow(|s| s.as_ref()?.layout.hit(x, y));
-                if hit.is_some() {
+                let (hit, over_surface) = SCENE.with_borrow(|s| {
+                    let Some(s) = s.as_ref() else {
+                        return (None, false);
+                    };
+                    let hit = s.layout.hit(x, y);
+                    let over = hit.is_some()
+                        || s.layout.card_index_at(x, y).is_some()
+                        || s.layout.metric_row_at(x, y).is_some();
+                    (hit, over)
+                });
+                if over_surface {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1176,11 +1644,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                     TrackMouseEvent(&mut tme);
                 }
                 set_divider_hover(h, hit);
+                update_surface_hover(h, Some(POINT { x, y }));
             }
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_MOUSELEAVE => {
             set_divider_hover(h, None);
+            refresh_surface_hover_on_leave(h);
             0
         }
         WM_CANCELMODE => {
@@ -1215,8 +1685,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             match d.CtlType {
                 ODT_STATIC => painting::roller(d),
                 ODT_COMBOBOX => painting::combo_item(d),
-                ODT_LISTBOX => painting::ledger_item(d),
-                _ => painting::button(d),
+                ODT_BUTTON => painting::button(d),
+                _ => {} // The ledger paints its own client area.
             }
             1
         }
@@ -1521,6 +1991,43 @@ fn sync_scene_stage_fields(s: &Console, motion: bool) -> StageFields {
     }
 }
 
+fn sync_target_tile_size(
+    tile_specs: &TileSpecs,
+    target_spec_tile: &mut i32,
+    target_size_spring: &mut Spring,
+    target_tile: i32,
+    motion: bool,
+    dt: f32,
+) -> (bool, bool) {
+    let desired_rel = tile_specs
+        .get(target_tile)
+        .map_or(1.0, |spec| spec.rel_size);
+    let mut dirty = false;
+    let mut moving = false;
+    if *target_spec_tile != target_tile {
+        *target_spec_tile = target_tile;
+        target_size_spring.snap(desired_rel);
+        dirty = true;
+    } else if (target_size_spring.target - desired_rel).abs() > 1e-3 {
+        if motion {
+            target_size_spring.set_target(desired_rel);
+        } else {
+            target_size_spring.snap(desired_rel);
+        }
+        dirty = true;
+    }
+    if !target_size_spring.settled() {
+        if motion {
+            target_size_spring.step(dt);
+        } else {
+            target_size_spring.snap(desired_rel);
+        }
+        dirty = true;
+        moving = motion && !target_size_spring.settled();
+    }
+    (dirty, moving)
+}
+
 struct View {
     hwnd: HWND,
     fade_overlay: HWND,
@@ -1553,6 +2060,8 @@ struct View {
     last_conn_paint: Instant,
     last_score_val: Option<i64>,
     last_jumps_val: Option<i64>,
+    last_hit_rate: Option<f64>,
+    last_land_rate: Option<f64>,
     last_elapsed_sec: Option<Option<u64>>,
     last_caption_colors: Option<(u32, u32, u32)>,
 }
@@ -1608,6 +2117,8 @@ impl View {
             last_conn_paint: now,
             last_score_val: None,
             last_jumps_val: None,
+            last_hit_rate: None,
+            last_land_rate: None,
             last_elapsed_sec: None,
             last_caption_colors: None,
         };
@@ -1643,7 +2154,6 @@ impl View {
                 Ledger => (
                     w!("LISTBOX"),
                     WS_TABSTOP
-                        | WS_VSCROLL
                         | LBS_NOINTEGRALHEIGHT as u32
                         | LBS_OWNERDRAWFIXED as u32
                         | LBS_HASSTRINGS as u32,
@@ -1704,6 +2214,7 @@ impl View {
                     | Kernel
                     | Notice
                     | Shortcuts
+                    | Ledger
             ) {
                 let prev = SetWindowLongPtrW(
                     child,
@@ -1796,14 +2307,23 @@ impl View {
                 InvalidateRect(self.child(id), null(), 0);
                 return;
             }
-            if id == Phase && self.text.contains_key(&Phase) {
+            if id == Phase {
+                let prev = self.text.get(&Phase).cloned().unwrap_or_default();
+                let had_prev = !prev.is_empty();
                 SCENE.with_borrow_mut(|scene| {
                     if let Some(scene) = scene {
-                        if self.motion {
+                        let target_w =
+                            painting::measure_phase_pill_width(&scene.fonts, scene.layout, s);
+                        if had_prev {
+                            scene.phase_prev_text = prev;
+                        }
+                        if self.motion && had_prev {
                             scene.phase_slide.snap(0.0);
                             scene.phase_slide.set_target(1.0);
+                            scene.phase_pill_w.set_target(target_w);
                         } else {
                             scene.phase_slide.snap(1.0);
+                            scene.phase_pill_w.snap(target_w);
                         }
                     }
                 });
@@ -1904,7 +2424,7 @@ impl View {
         self.fade = None;
         dismiss_fade_surface();
     }
-    unsafe fn start_fade(&mut self) {
+    unsafe fn start_fade(&mut self, origin: Option<bool>) {
         self.end_fade();
         if !self.motion || IsIconic(self.hwnd) != 0 {
             return;
@@ -1914,9 +2434,12 @@ impl View {
         if r.right <= 0 || r.bottom <= 0 {
             return;
         }
+        let target_dark = !self.dark;
         let Some((center, scale)) = SCENE.with_borrow(|s| {
-            s.as_ref()
-                .map(|sc| (sc.theme_thumb_center(), sc.layout.scale))
+            s.as_ref().map(|sc| {
+                let pt = sc.theme_segment_center(origin.unwrap_or(target_dark));
+                (pt, sc.layout.scale)
+            })
         }) else {
             return;
         };
@@ -2070,10 +2593,11 @@ impl View {
             self.top.set_target(target_top);
         }
         let top_px = self.top.value.round() as i32;
-        let (top, tail) = log_position(self.child(Ledger));
+        let ledger_tail = ledger_anchor(self.child(Ledger));
         let dpi = GetDpiForWindow(self.hwnd);
         let thumb_target = if self.dark { 1.0 } else { 0.0 };
         let stage = sync_scene_stage_fields(ui, self.motion);
+        let phase_label = ui.labels().0;
         let (layout, previous, old_fonts) = SCENE.with_borrow_mut(|slot| {
             let previous = slot.as_ref().map(|s| s.layout);
             let ratios = previous.map_or(self.initial_ratios, |l| l.ratios);
@@ -2109,6 +2633,7 @@ impl View {
                     s.theme_thumb.snap(thumb_target);
                     s.phase_slide.snap(1.0);
                     s.phase_note_slide.snap(1.0);
+                    s.phase_pill_w.snap(s.phase_pill_w.target);
                     s.charging.snap(s.charging.target);
                     s.daemon_check.snap(s.daemon_check.target);
                     s.countdown_spring.snap(s.countdown_spring.target);
@@ -2122,8 +2647,23 @@ impl View {
                     s.backend_fade.snap(1.0);
                     s.kernel_fade.snap(1.0);
                     s.combo_badge.snap(s.combo_badge.target);
+                    s.combo_sheen.snap(1.0);
                     s.stage_spot
                         .snap(s.stage_spot.x.target, s.stage_spot.y.target);
+                    s.target_size_spring.snap(s.target_size_spring.target);
+                    s.sparkline_flash.snap(0.0);
+                    s.ledger_scroll.snap(s.ledger_scroll.target);
+                    s.ledger_sb_alpha.snap(s.ledger_sb_alpha.target);
+                    s.ledger_sb_hover.snap(s.ledger_sb_hover.target);
+                    for c in &mut s.card_hover {
+                        c.snap(c.target);
+                    }
+                    for f in &mut s.metric_row_flash {
+                        f.snap(0.0);
+                    }
+                    for b in &mut s.cadence_bars {
+                        b.height.snap(b.height.target);
+                    }
                     for h in &mut s.divider_hover {
                         h.snap(h.target);
                     }
@@ -2134,7 +2674,14 @@ impl View {
                         btn.snap();
                     }
                 }
-                changed.then(|| std::mem::replace(&mut s.fonts, Fonts::new(layout, self.log_size)))
+                let replaced = changed
+                    .then(|| std::mem::replace(&mut s.fonts, Fonts::new(layout, self.log_size)));
+                if changed {
+                    let cur_phase = self.text.get(&Phase).map_or(phase_label, String::as_str);
+                    let w = painting::measure_phase_pill_width(&s.fonts, layout, cur_phase);
+                    s.phase_pill_w.snap(w);
+                }
+                replaced
             } else {
                 let tone = PhaseTone::for_phase(&ui.phase, notice);
                 let tone_cols = tone.colors(colors);
@@ -2147,19 +2694,46 @@ impl View {
                     a.enabled_t.snap(if on { 1.0 } else { 0.0 });
                     init_buttons.insert(id, a);
                 }
+                let fonts = Fonts::new(layout, self.log_size);
+                let init_pill_w = painting::measure_phase_pill_width(&fonts, layout, phase_label);
+                let init_target_tile = ui.landed.map_or(1, |j| j.to + 1);
+                let init_target_rel = ui
+                    .tile_specs
+                    .get(init_target_tile)
+                    .map_or(1.0, |sp| sp.rel_size);
                 *slot = Some(Scene {
                     layout,
                     colors,
-                    fonts: Fonts::new(layout, self.log_size),
+                    fonts,
                     log_size: self.log_size,
                     motion: self.motion,
                     transition: self.transition,
                     frame_time: Instant::now(),
                     landing: None,
+                    tile_specs: ui.tile_specs,
+                    target_spec_tile: init_target_tile,
+                    target_size_spring: Spring::snappy(init_target_rel),
                     notice,
                     drag: None,
                     hovered_divider: None,
                     divider_hover: [Spring::hover(0.0); 3],
+                    card_hover: [Spring::card(0.0); 4],
+                    hovered_card: None,
+                    hovered_metric_row: None,
+                    metric_row_flash: [Spring::pulse(0.0); 4],
+                    cadence_bars: [CadenceBar::default(); CADENCE_HISTORY_CAP],
+                    cadence_len: 0,
+                    cadence_seq: 0,
+                    last_score_delta: ui.last_score_delta(),
+                    last_hold_ms: ui.last_hold_ms().map(|v| v as f32),
+                    sparkline_flash: Spring::pulse(0.0),
+                    combo_sheen: Spring::sheen(1.0),
+                    phase_pill_w: Spring::snappy(init_pill_w),
+                    phase_prev_text: String::new(),
+                    ledger_scroll: Spring::scroll(0.0),
+                    ledger_sb_alpha: Spring::snappy(0.0),
+                    ledger_sb_hover: Spring::hover(0.0),
+                    ledger_sb_dragging: false,
                     rollers: HashMap::new(),
                     buttons: init_buttons,
                     theme_thumb: Spring::bouncy(thumb_target),
@@ -2212,7 +2786,7 @@ impl View {
         if previous.is_none() || old_fonts.is_some() || layout.scale != self.last_scale {
             self.last_scale = layout.scale;
             self.log_metrics();
-            restore_log_position(self.child(Ledger), top, tail);
+            ledger_restore_scroll(self.child(Ledger), ledger_tail);
         }
         // Child windows may select the previous fonts until WM_SETFONT returns.
         drop(old_fonts);
@@ -2287,7 +2861,8 @@ impl View {
         ReleaseDC(list, dc);
     }
     unsafe fn zoom_log(&mut self, delta: i32) {
-        let (top, tail) = log_position(self.child(Ledger));
+        let list = self.child(Ledger);
+        let tail = ledger_anchor(list);
         self.log_size = (self.log_size + delta).clamp(10, 20);
         let (old, font) = SCENE.with_borrow_mut(|scene| {
             let scene = scene.as_mut().unwrap();
@@ -2300,7 +2875,8 @@ impl View {
         }
         DeleteObject(old);
         self.log_metrics();
-        restore_log_position(self.child(Ledger), top, tail);
+        ledger_restore_scroll(list, tail);
+        InvalidateRect(list, null(), 0);
         let allow_smaller = self.log_size > 10;
         let allow_larger = self.log_size < 20;
         if allow_smaller {
@@ -2322,18 +2898,25 @@ impl View {
             self.enabled(LogLarger, false);
         }
     }
-    unsafe fn sync(&mut self, s: &Console) -> (AnimateMode, bool) {
+    unsafe fn sync(&mut self, s: &Console) -> (AnimateMode, bool, bool) {
         let dt = self.clock.tick(1.0 / 60.0);
-        let (mode, dirty) = self.sync_step(s, dt, Instant::now());
+        let (mode, dirty, diagram_dirty) = self.sync_step(s, dt, Instant::now());
         if mode == AnimateMode::Idle {
             self.clock.mark_idle();
         }
-        (mode, dirty)
+        (mode, dirty, diagram_dirty)
     }
-    unsafe fn sync_step(&mut self, s: &Console, dt: f32, now: Instant) -> (AnimateMode, bool) {
+    unsafe fn sync_step(
+        &mut self,
+        s: &Console,
+        dt: f32,
+        now: Instant,
+    ) -> (AnimateMode, bool, bool) {
         WAKE_PENDING.store(false, Ordering::Release);
         let notice = !s.notice.is_empty();
-        if !SCENE.with_borrow(|scene| scene.as_ref().is_some_and(|v| v.notice == notice)) {
+        let layout_rebuilt =
+            !SCENE.with_borrow(|scene| scene.as_ref().is_some_and(|v| v.notice == notice));
+        if layout_rebuilt {
             self.layout(s);
         }
         if IsIconic(self.hwnd) != 0 && self.fade.is_some() {
@@ -2491,6 +3074,8 @@ impl View {
         }
         let next_score_val = s.status["score"].as_i64();
         let next_jumps_val = s.status["jumps"].as_i64();
+        let next_hit_rate = s.status["hit_rate"].as_f64();
+        let next_land_rate = s.status["landing_rate"].as_f64();
         let score_delta = match (self.last_score_val, next_score_val) {
             (Some(prev), Some(next)) if next > prev => Some(next - prev),
             _ => None,
@@ -2499,13 +3084,26 @@ impl View {
             (self.last_jumps_val, next_jumps_val),
             (Some(prev), Some(next)) if next > prev
         );
+        let hit_bumped = matches!(
+            (self.last_hit_rate, next_hit_rate),
+            (Some(prev), Some(next)) if (next - prev).abs() > 0.05
+        );
+        let land_bumped = matches!(
+            (self.last_land_rate, next_land_rate),
+            (Some(prev), Some(next)) if (next - prev).abs() > 0.05
+        );
         self.last_score_val = next_score_val;
         self.last_jumps_val = next_jumps_val;
+        self.last_hit_rate = next_hit_rate;
+        self.last_land_rate = next_land_rate;
+        let next_hold_ms = s.last_hold_ms().map(|v| v as f32);
 
-        let mut thumb_dirty = false;
         let mut thumb_moving = false;
-        let mut buttons_moving = false;
         let mut dividers_moving = false;
+        let mut cards_moving = false;
+        let mut metric_rows_moving = false;
+        let mut sparkline_moving = false;
+        let mut ledger_dirty = false;
         let mut daemon_dirty = false;
         let mut daemon_moving = false;
         let mut phase_dirty = false;
@@ -2530,14 +3128,18 @@ impl View {
         let mut charging_moving = false;
         let mut combo_badge_moving = false;
         let mut stage_spot_moving = false;
+        let mut target_size_moving = false;
         let mut dirty_dividers = [None; 3];
+        let mut dirty_card_frames: Vec<RECT> = Vec::new();
+        let mut dirty_metric_rows: [Option<RECT>; 4] = [None; 4];
+        let mut dirty_sparkline = None;
+        let mut dirty_top_pill = None;
         let mut dirty_gauges: [Option<RECT>; 2] = [None; 2];
         let mut dirty_conn_dot = None;
         let mut dirty_footer_telemetry = None;
         let mut dirty_accent_bar = None;
         let mut dirty_activity_hdr = None;
-        let mut dirty_rollers = Vec::new();
-        let mut dirty_buttons = Vec::new();
+        let mut dirty_controls = 0u32;
         let mut dirty_entry_bars = None;
         let mut dirty_top_stripe = None;
         let mut dirty_diagram = None;
@@ -2545,6 +3147,10 @@ impl View {
             let scene = v.as_mut().unwrap();
             let previous = scene.frame_time;
             scene.frame_time = now;
+            // Repaint the settled colours on the final tick as well.
+            ledger_dirty = scene.motion && scene.log_items.back().is_some_and(|(_, added, _)| {
+                previous.saturating_duration_since(*added) < painting::LOG_ENTRY_DURATION
+            });
             let changed = scene.landing != s.landed;
             scene.landing = s.landed;
             let entry_end = scene.transition + painting::ENTRY_DURATION;
@@ -2570,6 +3176,7 @@ impl View {
             let mut stage_visual_dirty = false;
             let mut accent_tip_dirty = false;
             if scene.combo_streak != stage.combo_streak {
+                dirty_sparkline = Some(scene.layout.sparkline_pixels());
                 let prev_streak = scene.combo_streak;
                 if (prev_streak >= 2) != (stage.combo_streak >= 2) {
                     accent_tip_dirty = true;
@@ -2583,11 +3190,14 @@ impl View {
                         }
                         scene.combo_badge.set_target(1.0);
                         scene.combo_badge.impulse(3.8);
+                        scene.combo_sheen.snap(0.0);
+                        scene.combo_sheen.set_target(1.0);
                     } else {
                         scene.combo_badge.set_target(badge_target);
                     }
                 } else {
                     scene.combo_badge.snap(badge_target);
+                    scene.combo_sheen.snap(1.0);
                 }
                 stage_visual_dirty = true;
             }
@@ -2600,14 +3210,41 @@ impl View {
                 stage_visual_dirty = true;
                 combo_badge_moving = scene.motion && !scene.combo_badge.settled();
             }
+            if !scene.combo_sheen.settled() {
+                if scene.motion {
+                    scene.combo_sheen.step(dt);
+                } else {
+                    scene.combo_sheen.snap(1.0);
+                }
+                stage_visual_dirty = true;
+                if scene.motion && !scene.combo_sheen.settled() {
+                    combo_badge_moving = true;
+                }
+            }
+            let pose = scene.landing.map_or_else(Pose::default, |j| {
+                if scene.motion {
+                    j.pose(now)
+                } else {
+                    j.rest()
+                }
+            });
+            if scene.tile_specs != s.tile_specs {
+                scene.tile_specs = s.tile_specs;
+                stage_visual_dirty = true;
+            }
+            let (size_dirty, size_moving) = sync_target_tile_size(
+                &scene.tile_specs,
+                &mut scene.target_spec_tile,
+                &mut scene.target_size_spring,
+                pose.target_tile,
+                scene.motion,
+                dt,
+            );
+            if size_dirty {
+                stage_visual_dirty = true;
+            }
+            target_size_moving = size_moving;
             let (spot_tx, spot_ty) = if s.mode == Mode::Live {
-                let pose = scene.landing.map_or_else(Pose::default, |j| {
-                    if scene.motion {
-                        j.pose(now)
-                    } else {
-                        j.rest()
-                    }
-                });
                 (
                     (0.23 + 0.54 * pose.along).clamp(0.05, 0.95),
                     (0.72 - 0.17 * pose.along).clamp(0.15, 0.92),
@@ -2654,6 +3291,77 @@ impl View {
             if scene.log_count != log_count {
                 scene.log_count = log_count;
                 dirty_activity_hdr = Some(scene.layout.activity_header_pixels());
+            }
+
+            if scene.cadence_seq != s.jump_history_seq
+                || scene.last_score_delta != s.last_score_delta()
+            {
+                let norm = s.normalized_cadence();
+                let prev_len = scene.cadence_len;
+                let delta_j = s.jump_history_seq.saturating_sub(scene.cadence_seq) as usize;
+                let append = delta_j < CADENCE_HISTORY_CAP && prev_len > 0
+                    && scene.cadence_seq <= s.jump_history_seq;
+                let kept = if append {
+                    let keep = prev_len.min(norm.len().saturating_sub(delta_j));
+                    scene.cadence_bars.copy_within(prev_len - keep..prev_len, 0);
+                    keep
+                } else {
+                    0
+                };
+                for (i, &(h, bullseye, dead)) in norm.iter().enumerate() {
+                    let bar = &mut scene.cadence_bars[i];
+                    bar.bullseye = bullseye;
+                    bar.dead = dead;
+                    if !scene.motion {
+                        bar.height.snap(h);
+                    } else if i < kept {
+                        bar.height.set_target(h);
+                    } else if append || i + 1 == norm.len() {
+                        bar.height = Spring::pop(0.0);
+                        bar.height.set_target(h);
+                        bar.height.impulse(2.8);
+                    } else {
+                        bar.height = Spring::pop(h);
+                    }
+                }
+                scene.cadence_len = norm.len();
+                scene.cadence_seq = s.jump_history_seq;
+                scene.last_score_delta = s.last_score_delta();
+                scene.last_hold_ms = next_hold_ms;
+                if scene.motion && !norm.is_empty() {
+                    scene.sparkline_flash.snap(1.0);
+                    scene.sparkline_flash.set_target(0.0);
+                } else {
+                    scene.sparkline_flash.snap(0.0);
+                }
+                dirty_sparkline = Some(scene.layout.sparkline_pixels());
+            } else if scene.last_hold_ms != next_hold_ms {
+                scene.last_hold_ms = next_hold_ms;
+                dirty_sparkline = Some(scene.layout.sparkline_pixels());
+            }
+            for b in scene.cadence_bars.iter_mut().take(scene.cadence_len) {
+                if !b.height.settled() {
+                    if scene.motion {
+                        b.height.step(dt);
+                    } else {
+                        b.height.snap(b.height.target);
+                    }
+                    dirty_sparkline = Some(scene.layout.sparkline_pixels());
+                    if scene.motion && !b.height.settled() {
+                        sparkline_moving = true;
+                    }
+                }
+            }
+            if !scene.sparkline_flash.settled() {
+                if scene.motion {
+                    scene.sparkline_flash.step(dt);
+                } else {
+                    scene.sparkline_flash.snap(0.0);
+                }
+                dirty_sparkline = Some(scene.layout.sparkline_pixels());
+                if scene.motion && !scene.sparkline_flash.settled() {
+                    sparkline_moving = true;
+                }
             }
 
             if (scene.hit_gauge.target - hit_target).abs() > 0.001 {
@@ -2742,6 +3450,7 @@ impl View {
             if scene.primary_live != primary_live {
                 scene.primary_live = primary_live;
                 primary_pulse_dirty = true;
+                dirty_top_pill = Some(scene.layout.top_pill_pixels());
             }
 
             if (scene.charging.target - charging_target).abs() > 0.01 {
@@ -2813,6 +3522,7 @@ impl View {
                     >= Duration::from_millis(13)
             {
                 primary_pulse_dirty = true;
+                dirty_top_pill = Some(scene.layout.top_pill_pixels());
                 self.last_primary_paint = now;
             }
 
@@ -2836,6 +3546,23 @@ impl View {
                 scene.jumps_flash.snap(1.0);
                 scene.jumps_flash.set_target(0.0);
                 jumps_dirty = true;
+            }
+            for (i, fl) in scene.metric_row_flash.iter_mut().enumerate() {
+                if scene.motion && [jumps_bumped, hit_bumped, land_bumped, false][i] {
+                    fl.snap(1.0);
+                    fl.set_target(0.0);
+                }
+                if !fl.settled() {
+                    if scene.motion {
+                        fl.step(dt);
+                    } else {
+                        fl.snap(0.0);
+                    }
+                    dirty_metric_rows[i] = Some(scene.layout.metric_row_pixels(i));
+                    if scene.motion && !fl.settled() {
+                        metric_rows_moving = true;
+                    }
+                }
             }
             if !scene.jumps_flash.settled() {
                 if scene.motion {
@@ -2939,6 +3666,14 @@ impl View {
                 }
                 phase_dirty = true;
             }
+            if !scene.phase_pill_w.settled() {
+                if scene.motion {
+                    scene.phase_pill_w.step(dt);
+                } else {
+                    scene.phase_pill_w.snap(scene.phase_pill_w.target);
+                }
+                phase_dirty = true;
+            }
             if scene.countdown_ratio != next_cd_ratio {
                 if let Some(r) = next_cd_ratio {
                     if scene.countdown_ratio.is_none() || !scene.motion {
@@ -2962,7 +3697,46 @@ impl View {
             }
             phase_moving = !scene.phase_blend.settled()
                 || !scene.phase_slide.settled()
+                || !scene.phase_pill_w.settled()
                 || !scene.countdown_spring.settled();
+
+            for i in 0..4 {
+                if !scene.card_hover[i].settled() {
+                    if scene.motion {
+                        scene.card_hover[i].step(dt);
+                    } else {
+                        scene.card_hover[i].snap(scene.card_hover[i].target);
+                    }
+                    dirty_card_frames.extend_from_slice(&scene.layout.card_frame_dirty_rects(i));
+                    if scene.motion && !scene.card_hover[i].settled() {
+                        cards_moving = true;
+                    }
+                }
+            }
+
+            if scene.ledger_sb_dragging || scene.ledger_sb_hover.target >= 0.5 {
+                LEDGER_SB_UNTIL.set(None);
+            } else if let Some(until) = LEDGER_SB_UNTIL.get() {
+                if now >= until {
+                    LEDGER_SB_UNTIL.set(None);
+                    if scene.motion {
+                        scene.ledger_sb_alpha.set_target(0.0);
+                    } else {
+                        scene.ledger_sb_alpha.snap(0.0);
+                        ledger_dirty = true;
+                    }
+                }
+            }
+            for spring in [&mut scene.ledger_scroll, &mut scene.ledger_sb_alpha, &mut scene.ledger_sb_hover] {
+                if !spring.settled() {
+                    if scene.motion {
+                        spring.step(dt);
+                    } else {
+                        spring.snap(spring.target);
+                    }
+                    ledger_dirty = true;
+                }
+            }
 
             for (i, d) in [Divider::Columns, Divider::LeftRow, Divider::RightRow]
                 .into_iter()
@@ -2993,7 +3767,7 @@ impl View {
                 } else {
                     scene.theme_thumb.snap(scene.theme_thumb.target);
                 }
-                thumb_dirty = true;
+                dirty_controls |= id_bit(Theme);
                 thumb_moving = !scene.theme_thumb.settled();
             }
             for (&id, btn) in &mut scene.buttons {
@@ -3003,10 +3777,7 @@ impl View {
                     } else {
                         btn.snap();
                     }
-                    dirty_buttons.push(id);
-                    if btn.active() {
-                        buttons_moving = true;
-                    }
+                    dirty_controls |= id_bit(id);
                 }
             }
             for (&id, roller) in &mut scene.rollers {
@@ -3016,7 +3787,7 @@ impl View {
                     } else {
                         roller.snap();
                     }
-                    dirty_rollers.push(id);
+                    dirty_controls |= id_bit(id);
                 }
             }
             scene.motion && scene.frame_time < end
@@ -3028,15 +3799,7 @@ impl View {
             } else {
                 self.cursor_active_until = None;
             }
-            for &(id, _) in IDS {
-                if cursor_mask & id_bit(id) != 0 {
-                    if id == Theme {
-                        thumb_dirty = true;
-                    } else if !dirty_buttons.contains(&id) {
-                        dirty_buttons.push(id);
-                    }
-                }
-            }
+            dirty_controls |= cursor_mask;
         } else if self.cursor_active_until.is_some_and(|until| now >= until)
             || !self.motion
             || IsIconic(self.hwnd) != 0
@@ -3044,9 +3807,25 @@ impl View {
             self.cursor_active_until = None;
         }
         let cursor_tracking = self.cursor_active_until.is_some();
-        let mut any_dirty = top_changed || ratio_changed || stretch_changed;
+        let mut any_dirty = top_changed || ratio_changed || stretch_changed || layout_rebuilt;
         for rect in dirty_dividers.into_iter().flatten() {
             InvalidateRect(self.hwnd, &rect, 0);
+            any_dirty = true;
+        }
+        for rect in dirty_card_frames {
+            InvalidateRect(self.hwnd, &rect, 0);
+            any_dirty = true;
+        }
+        for rect in dirty_metric_rows.into_iter().flatten() {
+            RedrawWindow(self.hwnd, &rect, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+            any_dirty = true;
+        }
+        if let Some(sp) = dirty_sparkline {
+            InvalidateRect(self.hwnd, &sp, 0);
+            any_dirty = true;
+        }
+        if let Some(tp) = dirty_top_pill {
+            InvalidateRect(self.hwnd, &tp, 0);
             any_dirty = true;
         }
         for rect in dirty_gauges.into_iter().flatten() {
@@ -3082,11 +3861,8 @@ impl View {
             InvalidateRect(self.hwnd, &board, 0);
             any_dirty = true;
         }
-        if thumb_dirty {
-            InvalidateRect(self.child(Theme), null(), 0);
-            any_dirty = true;
-        }
         for (id, dirty) in [
+            (Ledger, ledger_dirty),
             (Daemon, daemon_dirty),
             (Phase, phase_dirty),
             (PhaseNote, phase_note_dirty),
@@ -3099,16 +3875,17 @@ impl View {
             (Score, score_dirty),
             (Jumps, jumps_dirty),
         ] {
-            if dirty && !dirty_buttons.contains(&id) && !dirty_rollers.contains(&id) {
-                InvalidateRect(self.child(id), null(), 0);
-                any_dirty = true;
+            if dirty {
+                dirty_controls |= id_bit(id);
             }
         }
-        for id in dirty_buttons.into_iter().chain(dirty_rollers) {
-            if id != Theme {
-                InvalidateRect(self.child(id), null(), 0);
-                any_dirty = true;
+        if dirty_controls != 0 {
+            for &(id, _) in IDS {
+                if dirty_controls & id_bit(id) != 0 {
+                    InvalidateRect(self.child(id), null(), 0);
+                }
             }
+            any_dirty = true;
         }
 
         let mut end_fade = false;
@@ -3211,14 +3988,21 @@ impl View {
             self.send(Ledger, LB_RESETCONTENT, 0, 0);
             self.log_sequence = 0;
             self.log_epoch = s.log_epoch;
+            LEDGER_SB_UNTIL.set(None);
             SCENE.with_borrow_mut(|v| {
                 if let Some(sc) = v {
                     sc.log_items.clear();
+                    sc.ledger_scroll.snap(0.0);
+                    sc.ledger_sb_alpha.snap(0.0);
+                    sc.ledger_sb_hover.snap(0.0);
                 }
             });
+            InvalidateRect(self.child(Ledger), null(), 0);
+            any_dirty = true;
         }
         if self.log_sequence < s.log_sequence {
-            let (top, tail) = log_position(self.child(Ledger));
+            let list = self.child(Ledger);
+            let tail = ledger_anchor(list).is_none();
             let delta = (s.log_sequence - self.log_sequence).min(s.logs.len() as u64) as usize;
             let mut removed = 0;
             let start_seq = s.log_sequence.saturating_sub(delta as u64);
@@ -3247,54 +4031,43 @@ impl View {
                     }
                 });
             }
-            restore_log_position(self.child(Ledger), (top - removed).max(0), tail);
+            let (_, item_h, _, new_max) = ledger_metrics(list);
+            SCENE.with_borrow_mut(|v| {
+                if let Some(sc) = v {
+                    if tail {
+                        if sc.motion {
+                            sc.ledger_scroll.set_target(new_max);
+                        } else {
+                            sc.ledger_scroll.snap(new_max);
+                        }
+                    } else {
+                        let shift = removed as f32 * item_h as f32;
+                        let next_val = (sc.ledger_scroll.value - shift).clamp(0.0, new_max);
+                        let next_tgt = (sc.ledger_scroll.target - shift).clamp(0.0, new_max);
+                        sc.ledger_scroll.value = next_val;
+                        sc.ledger_scroll.set_target(next_tgt);
+                    }
+                }
+            });
+            InvalidateRect(list, null(), 0);
+            any_dirty = true;
             self.log_sequence = s.log_sequence;
         }
         self.visible(Ledger, !s.logs.is_empty());
         self.visible(Empty, s.logs.is_empty());
-        let mut fading_indices = Vec::new();
-        SCENE.with_borrow(|sc| {
-            if let Some(sc) = sc.as_ref().filter(|sc| sc.motion && !s.logs.is_empty()) {
-                for (idx, (_, added_at, _)) in sc.log_items.iter().enumerate() {
-                    if now.saturating_duration_since(*added_at) < Duration::from_millis(280) {
-                        fading_indices.push(idx);
-                    }
-                }
-            }
+        let (rollers_active, buttons_active, ledger_active) = SCENE.with_borrow(|slot| {
+            let sc = slot.as_ref().unwrap();
+            (
+                sc.rollers.values().any(Roller::active),
+                sc.buttons.values().any(|b| b.active()),
+                sc.motion && (!sc.ledger_scroll.settled()
+                    || !sc.ledger_sb_alpha.settled()
+                    || !sc.ledger_sb_hover.settled()
+                    || sc.log_items.back().is_some_and(|(_, added, _)| {
+                        now.saturating_duration_since(*added) < painting::LOG_ENTRY_DURATION
+                    })),
+            )
         });
-        let logs_fading = !fading_indices.is_empty();
-        if logs_fading {
-            any_dirty = true;
-            let list = self.child(Ledger);
-            let mut fallback = false;
-            for idx in fading_indices {
-                let mut item_rect = RECT::default();
-                if SendMessageW(
-                    list,
-                    LB_GETITEMRECT,
-                    idx,
-                    (&mut item_rect as *mut RECT) as isize,
-                ) != LB_ERR as isize
-                {
-                    InvalidateRect(list, &item_rect, 0);
-                } else {
-                    fallback = true;
-                }
-            }
-            if fallback {
-                InvalidateRect(list, null(), 0);
-            }
-        }
-
-        let rollers_active = SCENE.with_borrow(|sc| {
-            sc.as_ref()
-                .is_some_and(|sc| sc.rollers.values().any(Roller::active))
-        });
-        let buttons_active = buttons_moving
-            || SCENE.with_borrow(|sc| {
-                sc.as_ref()
-                    .is_some_and(|sc| sc.buttons.values().any(|b| b.active()))
-            });
         let active_motion = scene_moving
             || daemon_moving
             || phase_moving
@@ -3306,10 +4079,14 @@ impl View {
             || combo_moving
             || combo_badge_moving
             || stage_spot_moving
+            || target_size_moving
+            || cards_moving
+            || metric_rows_moving
+            || sparkline_moving
+            || ledger_active
             || copy_moving
             || flash_moving
             || dividers_moving
-            || logs_fading
             || rollers_active
             || thumb_moving
             || buttons_active
@@ -3337,7 +4114,7 @@ impl View {
             0
         } else if s.mode != Mode::Idle {
             80
-        } else if self.copied_until.is_some() {
+        } else if self.copied_until.is_some() || LEDGER_SB_UNTIL.get().is_some() {
             120
         } else {
             0
@@ -3349,7 +4126,9 @@ impl View {
             }
             self.timer = interval;
         }
-        (anim_mode, any_dirty)
+        let diagram_dirty =
+            dirty_diagram.is_some() || top_changed || ratio_changed || stretch_changed || layout_rebuilt;
+        (anim_mode, any_dirty, diagram_dirty)
     }
 }
 impl Drop for View {
@@ -3377,6 +4156,9 @@ impl Drop for View {
             CONTROL_PROCS.with_borrow_mut(HashMap::clear);
             HOVERED_CONTROLS.with_borrow_mut(HashMap::clear);
             DIRTY_CURSOR_MASK.set(0);
+            THEME_SEGMENT.set(None);
+            LEDGER_DRAG.set(None);
+            LEDGER_SB_UNTIL.set(None);
             WAKE_PENDING.store(false, Ordering::Release);
             if !self.font_resource.is_null() {
                 RemoveFontMemResourceEx(self.font_resource);
@@ -3525,7 +4307,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                             *last_poll = Instant::now();
                         }
                         Theme => {
-                            v.start_fade();
+                            v.start_fade(THEME_SEGMENT.take());
                             v.dark = !v.dark;
                             v.apply_theme();
                             v.manual = true;
@@ -3646,10 +4428,11 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             if let Some(scale) = scaled_to {
                                 let list = v.child(Ledger);
-                                let (top, tail) = log_position(list);
+                                let tail = ledger_anchor(list);
                                 v.last_scale = scale;
                                 v.log_metrics();
-                                restore_log_position(list, top, tail);
+                                ledger_restore_scroll(list, tail);
+                                InvalidateRect(list, null(), 0);
                             }
                             if let Some(board) = board {
                                 InvalidateRect(hwnd, &board, 0);
@@ -3703,20 +4486,39 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 if host.closing && host.session.is_none() {
                     break;
                 }
-                let (next_anim, any_dirty) = v.sync(&host.ui);
+                let (next_anim, any_dirty, diagram_dirty) = v.sync(&host.ui);
                 animating = next_anim;
+                let (dragging, fast_resize) = SCENE.with_borrow(|s| {
+                    s.as_ref()
+                        .map_or((false, false), |sc| (sc.drag.is_some(), sc.fast_resize))
+                });
+                let mut pre_flushed = 0u32;
                 if any_dirty && IsIconic(hwnd) == 0 {
+                    if diagram_dirty
+                        && dwm_ok
+                        && !dragging
+                        && !fast_resize
+                        && IsWindowVisible(hwnd) != 0
+                    {
+                        // Render the stage before waiting for the next compositor tick.
+                        painting::prewarm_diagram(hwnd);
+                        hires.set(false);
+                        if DwmFlush() == 0 {
+                            pre_flushed = 1;
+                        } else {
+                            dwm_ok = false;
+                        }
+                    }
                     // Present dirty regions synchronously on this VSync tick so WM_MOUSEMOVE
                     // cannot starve WM_PAINT or push presentation a frame late.
                     RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    GdiFlush();
                 }
                 if animating == AnimateMode::Idle {
                     hires.set(false);
                     continue;
                 }
 
-                let dragging =
-                    SCENE.with_borrow(|s| s.as_ref().is_some_and(|sc| sc.drag.is_some()));
                 let (target_dur, stride) = if animating == AnimateMode::Active {
                     (pacing.active_target, pacing.active_vblanks)
                 } else {
@@ -3727,7 +4529,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
 
                 if dwm_ok && !dragging && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     hires.set(false);
-                    let mut flushes = 0u32;
+                    let mut flushes = pre_flushed;
                     while flushes < stride && Instant::now() + slack < deadline {
                         if DwmFlush() != 0 {
                             dwm_ok = false;
@@ -3802,10 +4604,26 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
                 if need_sync {
-                    let (next_anim, any_dirty) = v.sync(&host.ui);
+                    let (next_anim, any_dirty, diagram_dirty) = v.sync(&host.ui);
                     animating = next_anim;
+                    let (dragging, fast_resize) = SCENE.with_borrow(|s| {
+                        s.as_ref()
+                            .map_or((false, false), |sc| (sc.drag.is_some(), sc.fast_resize))
+                    });
                     if any_dirty && IsIconic(hwnd) == 0 {
+                        if diagram_dirty
+                            && dwm_ok
+                            && !dragging
+                            && !fast_resize
+                            && IsWindowVisible(hwnd) != 0
+                        {
+                            painting::prewarm_diagram(hwnd);
+                            if DwmFlush() != 0 {
+                                dwm_ok = false;
+                            }
+                        }
                         RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+                        GdiFlush();
                     }
                     if msg.hwnd == hwnd
                         && msg.message == ACTION
@@ -3940,6 +4758,71 @@ mod tests {
             assert_eq!(scene.combo_streak, 0);
             assert!(!scene.footer_telemetry.contains("连击"));
         }
+    }
+
+    #[test]
+    fn sync_target_tile_size_snaps_on_tile_change_and_eases_on_refinement() {
+        use crate::console::{BlockShape, BlockSpec};
+
+        let mut specs = TileSpecs::new();
+        specs.set(
+            1,
+            BlockSpec {
+                shape: BlockShape::Round,
+                rel_size: 0.58,
+                from_telemetry: true,
+            },
+        );
+        let mut spec_tile = 1;
+        let mut sp = Spring::snappy(1.0);
+
+        // Same tile, telemetry refines size -> eases smoothly rather than snapping.
+        let (dirty, moving) =
+            sync_target_tile_size(&specs, &mut spec_tile, &mut sp, 1, true, 1.0 / 60.0);
+        assert!(dirty);
+        assert!(moving);
+        assert!(sp.value < 1.0 && sp.value > 0.58);
+
+        // Settles strictly to exact rest so idle CPU stays 0.0000s.
+        for _ in 0..120 {
+            sync_target_tile_size(&specs, &mut spec_tile, &mut sp, 1, true, 1.0 / 60.0);
+        }
+        let (dirty_idle, moving_idle) =
+            sync_target_tile_size(&specs, &mut spec_tile, &mut sp, 1, true, 1.0 / 60.0);
+        assert!(!dirty_idle);
+        assert!(!moving_idle);
+        assert!((sp.value - 0.58).abs() < 1e-4);
+
+        // Target tile advances 1 -> 2 -> instant snap to new tile size (no rubber-band lag).
+        specs.set(
+            2,
+            BlockSpec {
+                shape: BlockShape::Square,
+                rel_size: 1.30,
+                from_telemetry: true,
+            },
+        );
+        let (dirty_adv, moving_adv) =
+            sync_target_tile_size(&specs, &mut spec_tile, &mut sp, 2, true, 1.0 / 60.0);
+        assert!(dirty_adv);
+        assert!(!moving_adv);
+        assert_eq!(spec_tile, 2);
+        assert!((sp.value - 1.30).abs() < 1e-4);
+
+        // Reduced motion snaps immediately even on same-tile refinement.
+        specs.set(
+            2,
+            BlockSpec {
+                shape: BlockShape::Square,
+                rel_size: 0.72,
+                from_telemetry: true,
+            },
+        );
+        let (dirty_rm, moving_rm) =
+            sync_target_tile_size(&specs, &mut spec_tile, &mut sp, 2, false, 1.0 / 60.0);
+        assert!(dirty_rm);
+        assert!(!moving_rm);
+        assert!((sp.value - 0.72).abs() < 1e-4);
     }
 
     #[test]
@@ -4094,7 +4977,7 @@ mod tests {
 
     #[test]
     fn capture_visual_snapshots() {
-        use crate::console::Jump;
+        use crate::console::{BlockShape, BlockSpec, Jump, JumpSample};
         use serde_json::json;
 
         let Ok(dir) = std::env::var("JUMPBOT_SHOT_DIR") else {
@@ -4315,49 +5198,84 @@ mod tests {
             };
 
             let mut next_epoch = 1u64;
+            let mut next_cadence_seq = 10u64;
             let mut make_live =
                 |now: Instant, score: i64, jumps: i64, combo: u32, hold_ms: f64| {
                     let mut c = Console::new(None);
                     c.started(false);
                     next_epoch += 1;
                     c.log_epoch = next_epoch;
-                c.log("已启动 · 后端：自动选择 · 窗口重开后继续".into());
-                c.log("已找到游戏窗口，准备开始。 窗口 0x001A08C2，进程 18420".into());
-                c.log("本轮实际识别后端：cuda".into());
-                c.log("第 12 跳　已落地　分数 24　蓄力 438 ms".into());
-                c.log("第 13 跳　已落地　分数 26　蓄力 482 ms".into());
-                c.log(format!(
-                    "第 {jumps} 跳　已落地　分数 {score}　蓄力 {hold_ms:.0} ms"
-                ));
-                c.phase = "playing".into();
-                c.observed = now;
-                c.status = json!({
-                    "state": "playing",
-                    "game_state": "playing",
-                    "hotkey_registered": true,
-                    "control_generation": 1,
-                    "pause_hotkey": "Alt+P",
-                    "mask_backend": "cuda",
-                    "background_kernel": "rust",
-                    "score": score,
-                    "streak": combo,
-                    "jumps": jumps,
-                    "hit_rate": 92.8,
-                    "landing_rate": 96.4,
-                    "active_elapsed_s": 124.0,
-                    "elapsed_running": true,
-                    "last_hold_ms": hold_ms,
-                    "last_dist_px": 238.0,
-                    "k": 2.58,
-                    "window": {
-                        "title": "跳一跳",
-                        "pid": 18420,
-                        "hwnd": 1706178,
-                        "client": [50, 30, 596, 1072]
+                    c.log("已启动 · 后端：自动选择 · 窗口重开后继续".into());
+                    c.log("已找到游戏窗口，准备开始。 窗口 0x001A08C2，进程 18420".into());
+                    c.log("本轮实际识别后端：cuda".into());
+                    c.log("第 12 跳　已落地　分数 24　蓄力 438 ms".into());
+                    c.log("第 13 跳　已落地　分数 26　蓄力 482 ms".into());
+                    c.log(format!(
+                        "第 {jumps} 跳　已落地　分数 {score}　蓄力 {hold_ms:.0} ms"
+                    ));
+                    let samples: &[(f32, i32, bool)] = &[
+                        (332.0, 1, false),
+                        (418.0, 1, false),
+                        (524.0, 2, true),
+                        (386.0, 1, false),
+                        (612.0, 1, false),
+                        (448.0, 2, true),
+                        (492.0, 4, true),
+                        (358.0, 1, false),
+                        (564.0, 1, false),
+                        (438.0, 2, true),
+                        (482.0, 4, true),
+                    ];
+                    for &(h_ms, delta, bullseye) in samples {
+                        c.jump_history.push_back(JumpSample {
+                            hold_ms: h_ms,
+                            score_delta: delta,
+                            bullseye,
+                            dead: false,
+                        });
                     }
-                });
-                c
-            };
+                    let last_delta = if combo >= 2 {
+                        (combo as i32 * 2).min(8)
+                    } else {
+                        1
+                    };
+                    c.jump_history.push_back(JumpSample {
+                        hold_ms: hold_ms as f32,
+                        score_delta: last_delta,
+                        bullseye: combo >= 2,
+                        dead: false,
+                    });
+                    next_cadence_seq += 12;
+                    c.jump_history_seq = next_cadence_seq;
+                    c.phase = "playing".into();
+                    c.observed = now;
+                    c.status = json!({
+                        "state": "playing",
+                        "game_state": "playing",
+                        "hotkey_registered": true,
+                        "control_generation": 1,
+                        "pause_hotkey": "Alt+P",
+                        "mask_backend": "cuda",
+                        "background_kernel": "rust",
+                        "score": score,
+                        "streak": combo,
+                        "jumps": jumps,
+                        "hit_rate": 92.8,
+                        "landing_rate": 96.4,
+                        "active_elapsed_s": 124.0,
+                        "elapsed_running": true,
+                        "last_hold_ms": hold_ms,
+                        "last_dist_px": 238.0,
+                        "k": 2.58,
+                        "window": {
+                            "title": "跳一跳",
+                            "pid": 18420,
+                            "hwnd": 1706178,
+                            "client": [50, 30, 596, 1072]
+                        }
+                    });
+                    c
+                };
 
             let now = Instant::now();
             let idle = Console::new(None);
@@ -4377,7 +5295,7 @@ mod tests {
                 null_mut(),
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
-            v.start_fade();
+            v.start_fade(None);
             if !v.fade_overlay.is_null() {
                 ShowWindow(v.fade_overlay, SW_HIDE);
             }
@@ -4533,6 +5451,166 @@ mod tests {
                 }
             });
             capture_png(hwnd, "14_wide_1440x860_light", false);
+
+            // 15_dark_ledger_scrolled (18+ structured jump logs showing custom minimalist scrollbar)
+            let mut ledger_ui = make_live(now, 42, 18, 2, 510.0);
+            ledger_ui.logs.clear();
+            ledger_ui.log_sequence = 0;
+            ledger_ui.log_epoch = 200;
+            ledger_ui.log("已启动 · 后端：自动选择 · 窗口重开后继续".into());
+            ledger_ui.log("已找到游戏窗口，准备开始。 窗口 0x001A08C2，进程 18420".into());
+            ledger_ui.log("本轮实际识别后端：cuda".into());
+            let mut running_score = 0i64;
+            let holds = [
+                332, 418, 524, 386, 612, 448, 492, 358, 564, 438, 482, 510, 396, 464, 540, 420,
+                478, 510,
+            ];
+            for (idx, &h_ms) in holds.iter().enumerate() {
+                let jump_no = idx + 1;
+                running_score += if jump_no % 3 == 0 { 2 } else { 1 };
+                ledger_ui.log(format!(
+                    "第 {jump_no} 跳　已落地　分数 {running_score}　蓄力 {h_ms} ms"
+                ));
+            }
+            resize_to(hwnd, &mut v, &ledger_ui, 1200, 830, now);
+            set_theme(&mut v, &ledger_ui, true, now);
+            let list = v.child(Ledger);
+            let (_, _, _, max_scroll) = ledger_metrics(list);
+            LEDGER_SB_UNTIL.set(None);
+            SCENE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.ledger_scroll.snap((max_scroll * 0.45).clamp(0.0, max_scroll));
+                    s.ledger_sb_alpha.snap(1.0);
+                    s.ledger_sb_hover.snap(0.35);
+                }
+            });
+            InvalidateRect(list, null(), 0);
+            capture_png(hwnd, "15_dark_ledger_scrolled", false);
+
+            // Stage v3 proportional shape/size & resize-invariance snapshots (16..22):
+            // 16..18: Standing standard Square (1.00) -> upcoming small Round (0.58)
+            //         across default (1200x830), compact (720x560), and wide (1440x860).
+            let mut v3_small_round = make_live(now, 28, 14, 0, 340.0);
+            v3_small_round.tile_specs.set(
+                0,
+                BlockSpec {
+                    shape: BlockShape::Square,
+                    rel_size: 1.00,
+                    from_telemetry: true,
+                },
+            );
+            v3_small_round.tile_specs.set(
+                1,
+                BlockSpec {
+                    shape: BlockShape::Round,
+                    rel_size: 0.58,
+                    from_telemetry: true,
+                },
+            );
+            let snap_v3_charging = |now: Instant, rel: f32| {
+                SCENE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        s.charging.snap(1.0);
+                        s.charge_started = Some(now - Duration::from_millis(420));
+                        s.target_size_spring.snap(rel);
+                        s.hit_gauge.snap(0.928);
+                        s.land_gauge.snap(0.964);
+                        s.frame_time = now;
+                    }
+                });
+            };
+            resize_to(hwnd, &mut v, &v3_small_round, 1200, 830, now);
+            set_theme(&mut v, &v3_small_round, true, now);
+            snap_v3_charging(now, 0.58);
+            capture_png(hwnd, "16_v3_small_round_default", false);
+
+            resize_to(hwnd, &mut v, &v3_small_round, 720, 560, now);
+            snap_v3_charging(now, 0.58);
+            capture_png(hwnd, "17_v3_small_round_compact", false);
+
+            set_theme(&mut v, &v3_small_round, false, now);
+            resize_to(hwnd, &mut v, &v3_small_round, 1440, 860, now);
+            snap_v3_charging(now, 0.58);
+            capture_png(hwnd, "18_v3_small_round_wide", false);
+
+            // 19..21: Standing small Round (0.58, carried forward after landing) ->
+            //         upcoming large Square (1.30) across default, compact, and wide.
+            let mut v3_large_square = make_live(now, 32, 15, 2, 540.0);
+            v3_large_square.landed = Some(Jump::next(None, now - Duration::from_secs(2)));
+            v3_large_square.tile_specs.set(
+                0,
+                BlockSpec {
+                    shape: BlockShape::Square,
+                    rel_size: 1.00,
+                    from_telemetry: true,
+                },
+            );
+            v3_large_square.tile_specs.set(
+                1,
+                BlockSpec {
+                    shape: BlockShape::Round,
+                    rel_size: 0.58,
+                    from_telemetry: true,
+                },
+            );
+            v3_large_square.tile_specs.set(
+                2,
+                BlockSpec {
+                    shape: BlockShape::Square,
+                    rel_size: 1.30,
+                    from_telemetry: true,
+                },
+            );
+            let snap_v3_settled = |now: Instant, rel: f32| {
+                SCENE.with_borrow_mut(|slot| {
+                    if let Some(s) = slot {
+                        s.charging.snap(0.0);
+                        s.target_size_spring.snap(rel);
+                        s.stage_spot.snap(0.23, 0.72);
+                        s.hit_gauge.snap(0.928);
+                        s.land_gauge.snap(0.964);
+                        s.frame_time = now;
+                    }
+                });
+            };
+            resize_to(hwnd, &mut v, &v3_large_square, 1200, 830, now);
+            set_theme(&mut v, &v3_large_square, true, now);
+            snap_v3_settled(now, 1.30);
+            capture_png(hwnd, "19_v3_large_square_default", false);
+
+            resize_to(hwnd, &mut v, &v3_large_square, 720, 560, now);
+            snap_v3_settled(now, 1.30);
+            capture_png(hwnd, "20_v3_large_square_compact", false);
+
+            set_theme(&mut v, &v3_large_square, false, now);
+            resize_to(hwnd, &mut v, &v3_large_square, 1440, 860, now);
+            snap_v3_settled(now, 1.30);
+            capture_png(hwnd, "21_v3_large_square_wide", false);
+
+            // 22_v3_round_landing_retract: 60ms post-touchdown onto small Round (0.58)
+            // showing elliptical bullseye ripple scaled to small drum, 0.14s retracting
+            // flight ribbon, and upcoming large Square (1.30).
+            let mut v3_round_retract = make_live(now, 36, 16, 3, 410.0);
+            let retract_start = now - Jump::FLIGHT_DURATION - Duration::from_millis(60);
+            let mut round_jump = Jump::next(None, retract_start).with_bullseye(true);
+            round_jump.combo = 3;
+            round_jump.score_delta = 6;
+            v3_round_retract.landed = Some(round_jump);
+            v3_round_retract.tile_specs = v3_large_square.tile_specs;
+            resize_to(hwnd, &mut v, &v3_round_retract, 1200, 830, now);
+            set_theme(&mut v, &v3_round_retract, true, now);
+            SCENE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.charging.snap(0.0);
+                    s.combo_badge.snap(1.04);
+                    s.target_size_spring.snap(1.30);
+                    s.stage_spot.snap(0.68, 0.58);
+                    s.hit_gauge.snap(0.944);
+                    s.land_gauge.snap(1.0);
+                    s.frame_time = now;
+                }
+            });
+            capture_png(hwnd, "22_v3_round_landing_retract", false);
 
             drop(v);
         }

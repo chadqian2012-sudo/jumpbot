@@ -111,7 +111,7 @@ impl Spring {
     }
 
     pub fn press(value: f32) -> Self {
-        Self::new(value, 0.16, 0.82)
+        Self::new(value, 0.16, 0.78)
     }
 
     pub fn elastic(value: f32) -> Self {
@@ -128,6 +128,18 @@ impl Spring {
 
     pub fn pop(value: f32) -> Self {
         Self::new(value, 0.30, 0.72)
+    }
+
+    pub fn scroll(value: f32) -> Self {
+        Self::new(value, 0.28, 0.96)
+    }
+
+    pub fn sheen(value: f32) -> Self {
+        Self::new(value, 0.42, 0.98)
+    }
+
+    pub fn card(value: f32) -> Self {
+        Self::new(value, 0.22, 0.94)
     }
 
     pub fn set_target(&mut self, target: f32) {
@@ -327,6 +339,62 @@ pub fn rubber_band(excess: f32, dim: f32) -> f32 {
     (1.0 - 1.0 / (excess.abs() * 0.55 / dim + 1.0)) * dim * excess.signum()
 }
 
+/// Volume-preserving 3D squash/stretch scale factors `(scale_x, scale_y)` where
+/// `scale_x * scale_x * scale_y ≈ 1.0` and `0.0` maps to exact `(1.0, 1.0)`.
+pub fn volume_squash_scale(squash: f32) -> (f32, f32) {
+    if !squash.is_finite() {
+        return (1.0, 1.0);
+    }
+    let scale_y = (1.0 - 0.22 * squash).clamp(0.72, 1.28);
+    (1.0 / scale_y.sqrt(), scale_y)
+}
+
+/// Spring-driven entrance curve for an upcoming platform rising gently from below,
+/// returning `(elevation_offset, opacity)`.
+///
+/// Exact `(1.0, 0.0)` at `enter_p <= 0.0`, slight buoyant spring settle near `0.55`,
+/// and exact `(0.0, 1.0)` at `enter_p >= 1.0`.
+pub fn platform_rise_curve(enter_p: f32) -> (f32, f32) {
+    if enter_p.is_nan() || enter_p <= 0.0 {
+        return (1.0, 0.0);
+    }
+    if enter_p >= 1.0 {
+        return (0.0, 1.0);
+    }
+    let raw_offset = 1.0 - spring_curve(enter_p * 0.48, 0.34, 0.76);
+    let tail = 1.0 - smoothstep(0.90, 1.0, enter_p);
+    let elevation_offset = (raw_offset * tail).clamp(-0.08, 1.0);
+    let opacity = smootherstep(0.0, 0.52, enter_p);
+    (elevation_offset, opacity)
+}
+
+/// Apple-style scroll overscroll rubber-banding around `[0.0, max_scroll]`.
+///
+/// Identity inside `[0.0, max_scroll]`, and smoothly damped via `rubber_band` with
+/// `dim = (viewport_h * 0.14).clamp(12.0, 36.0)` beyond either boundary.
+pub fn scroll_rubber_band(value: f32, max_scroll: f32, viewport_h: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let max_s = if max_scroll.is_finite() {
+        max_scroll.max(0.0)
+    } else {
+        0.0
+    };
+    let dim = if viewport_h.is_finite() {
+        (viewport_h * 0.14).clamp(12.0, 36.0)
+    } else {
+        12.0
+    };
+    if value < 0.0 {
+        rubber_band(value, dim)
+    } else if value > max_s {
+        max_s + rubber_band(value - max_s, dim)
+    } else {
+        value
+    }
+}
+
 /// Micro pre-launch anticipation coil in `[0.0, 1.0]` over `f in (0.0, 0.12)`.
 ///
 /// Peaking smoothly at `f = 0.048` (`1.0`) with zero slope at launch and zero first/second
@@ -356,6 +424,36 @@ pub fn flight_tilt(f: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Ballistic flight elevation envelope in `[0.0, 1.0]` with subtle apex micro-hang.
+///
+/// Uses a slightly front-loaded rise (`f^0.90`) and softened crest (`parabola^0.90`) that
+/// peaks at exact `1.0` near `f ≈ 0.463` and aligns smoothly with `flight_tilt` level-off.
+/// Exact `0.0` for `f <= 0.0`, `f >= 1.0`, or non-finite inputs.
+pub fn ballistic_lift(f: f32) -> f32 {
+    if !f.is_finite() || f <= 0.0 || f >= 1.0 {
+        return 0.0;
+    }
+    let air_f = safe_powf(f, 0.90);
+    let parabola = (4.0 * air_f * (1.0 - air_f)).clamp(0.0, 1.0);
+    safe_powf(parabola, 0.90).clamp(0.0, 1.0)
+}
+
+/// Post-touchdown flight ribbon retraction alpha in `[0.0, 1.0]`.
+///
+/// Returns `1.0` at `post_s <= 0.0`, decays quadratically `((1 - t)^2)` across `(0, duration_s)`,
+/// and returns exact `0.0` for `post_s >= duration_s`, `duration_s <= 0.0`, or non-finite inputs.
+pub fn ribbon_retract_alpha(post_s: f32, duration_s: f32) -> f32 {
+    if !post_s.is_finite() || !duration_s.is_finite() || duration_s <= 0.0 || post_s >= duration_s {
+        return 0.0;
+    }
+    if post_s <= 0.0 {
+        return 1.0;
+    }
+    let t = (post_s / duration_s).clamp(0.0, 1.0);
+    let rem = 1.0 - t;
+    (rem * rem).clamp(0.0, 1.0)
 }
 
 /// Circular theme reveal wavefront curve returning `(radius_frac, rim_glow)` in `[0.0, 1.0]`.
@@ -734,6 +832,9 @@ mod tests {
             Spring::pulse(0.0),
             Spring::reveal(0.0),
             Spring::pop(0.0),
+            Spring::scroll(0.0),
+            Spring::sheen(0.0),
+            Spring::card(0.0),
         ];
         for mut sp in presets {
             sp.set_target(1.0);
@@ -914,6 +1015,164 @@ mod tests {
         assert_eq!(rubber_band(0.0, dim), 0.0);
         assert_eq!(rubber_band(f32::NAN, dim), 0.0);
         assert_eq!(rubber_band(10.0, f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn v2_presets_settle_cleanly_with_expected_damping_feel() {
+        // Tuned press (0.16, 0.78) has crisp subtle tactile rebound and settles well within budget.
+        let mut press = Spring::press(0.0);
+        press.set_target(1.0);
+        let mut press_max = 0.0_f32;
+        for _ in 0..60 {
+            press.step(1.0 / 60.0);
+            press_max = press_max.max(press.value);
+        }
+        assert!(press_max > 1.005 && press_max < 1.06, "press_max={press_max}");
+        assert!(press.settled());
+        assert_eq!(press.value, 1.0);
+        assert_eq!(press.velocity, 0.0);
+
+        // Scroll, sheen, and card are high-damping smooth glides that settle cleanly to exact rest.
+        for (name, mut sp) in [
+            ("scroll", Spring::scroll(0.0)),
+            ("sheen", Spring::sheen(0.0)),
+            ("card", Spring::card(0.0)),
+        ] {
+            sp.set_target(1.0);
+            let mut max_v = 0.0_f32;
+            for _ in 0..120 {
+                sp.step(1.0 / 60.0);
+                assert!(sp.value.is_finite() && sp.velocity.is_finite());
+                max_v = max_v.max(sp.value);
+            }
+            assert!(max_v <= 1.005, "{name} should not visibly overshoot: {max_v}");
+            assert!(sp.settled(), "{name} failed to settle: {sp:?}");
+            assert_eq!(sp.value, 1.0);
+            assert_eq!(sp.velocity, 0.0);
+        }
+
+        // Inertial wheel scroll with velocity impulse glides smoothly and settles cleanly.
+        let mut wheel = Spring::scroll(120.0);
+        wheel.set_target(240.0);
+        wheel.impulse(180.0);
+        assert!(!wheel.settled());
+        for _ in 0..180 {
+            wheel.step(1.0 / 60.0);
+            assert!(wheel.value.is_finite() && wheel.velocity.is_finite());
+        }
+        assert!(wheel.settled());
+        assert_eq!(wheel.value, 240.0);
+        assert_eq!(wheel.velocity, 0.0);
+    }
+
+    #[test]
+    fn volume_squash_scale_preserves_volume_and_guards_boundaries() {
+        assert_eq!(volume_squash_scale(0.0), (1.0, 1.0));
+        assert_eq!(volume_squash_scale(-0.0), (1.0, 1.0));
+        assert_eq!(volume_squash_scale(f32::NAN), (1.0, 1.0));
+        assert_eq!(volume_squash_scale(f32::INFINITY), (1.0, 1.0));
+        assert_eq!(volume_squash_scale(f32::NEG_INFINITY), (1.0, 1.0));
+
+        // Positive squash compresses Y and widens X while preserving sx^2 * sy ≈ 1.
+        let (sx_sq, sy_sq) = volume_squash_scale(0.8);
+        assert!(sy_sq < 1.0 && sx_sq > 1.0);
+        assert!((sx_sq * sx_sq * sy_sq - 1.0).abs() < 1e-5);
+
+        // Negative squash stretches Y and narrows X while preserving sx^2 * sy ≈ 1.
+        let (sx_st, sy_st) = volume_squash_scale(-0.35);
+        assert!(sy_st > 1.0 && sx_st < 1.0);
+        assert!((sx_st * sx_st * sy_st - 1.0).abs() < 1e-5);
+
+        // Extreme inputs stay strictly within clamped bounds and remain finite.
+        for s in [-100.0_f32, -2.0, -0.5, 0.5, 1.0, 2.0, 100.0] {
+            let (sx, sy) = volume_squash_scale(s);
+            assert!((0.86..=1.22).contains(&sx), "sx out of bounds for {s}: {sx}");
+            assert!((0.72..=1.28).contains(&sy), "sy out of bounds for {s}: {sy}");
+            assert!((sx * sx * sy - 1.0).abs() < 1e-4, "volume drift for {s}: sx={sx} sy={sy}");
+        }
+    }
+
+    #[test]
+    fn platform_rise_curve_rises_buoyantly_from_below_and_settles_exact() {
+        assert_eq!(platform_rise_curve(-0.2), (1.0, 0.0));
+        assert_eq!(platform_rise_curve(0.0), (1.0, 0.0));
+        assert_eq!(platform_rise_curve(1.0), (0.0, 1.0));
+        assert_eq!(platform_rise_curve(1.5), (0.0, 1.0));
+        assert_eq!(platform_rise_curve(f32::NAN), (1.0, 0.0));
+        assert_eq!(platform_rise_curve(f32::NEG_INFINITY), (1.0, 0.0));
+        assert_eq!(platform_rise_curve(f32::INFINITY), (0.0, 1.0));
+
+        let mut min_offset = 1.0_f32;
+        let mut prev_opacity = 0.0_f32;
+        for i in 1..100 {
+            let p = i as f32 / 100.0;
+            let (offset, opacity) = platform_rise_curve(p);
+            assert!(offset.is_finite() && opacity.is_finite());
+            assert!(
+                (-0.08..=1.0).contains(&offset),
+                "offset out of range at p={p}: {offset}"
+            );
+            assert!(
+                opacity >= prev_opacity - 1e-6 && opacity <= 1.0,
+                "opacity not monotonic at p={p}: {prev_opacity} -> {opacity}"
+            );
+            min_offset = min_offset.min(offset);
+            prev_opacity = opacity;
+        }
+        // Underdamped zeta=0.76 produces a gentle buoyant overshoot (< 0) before settling at 0.
+        assert!(
+            min_offset < -0.01 && min_offset > -0.06,
+            "expected gentle buoyant settle: {min_offset}"
+        );
+        // Fully opaque once past 0.52.
+        assert_eq!(platform_rise_curve(0.52).1, 1.0);
+    }
+
+    #[test]
+    fn scroll_rubber_band_is_identity_inside_bounds_and_damped_outside() {
+        let max_scroll = 240.0;
+        let viewport_h = 200.0; // dim = 28.0
+        let dim = 28.0;
+
+        for v in [0.0_f32, 12.5, 120.0, 239.9, 240.0] {
+            assert_eq!(scroll_rubber_band(v, max_scroll, viewport_h), v);
+        }
+
+        // Overscroll past top (< 0) is strictly bounded in (-dim, 0) and monotonic.
+        let mut prev_neg = 0.0_f32;
+        for v in [-5.0_f32, -25.0, -100.0, -1000.0] {
+            let y = scroll_rubber_band(v, max_scroll, viewport_h);
+            assert!(y < prev_neg && y > -dim, "top overscroll({v}) = {y}");
+            prev_neg = y;
+        }
+
+        // Overscroll past bottom (> max_scroll) is strictly bounded in (max_scroll, max_scroll + dim).
+        let mut prev_pos = max_scroll;
+        for excess in [5.0_f32, 25.0, 100.0, 1000.0] {
+            let y = scroll_rubber_band(max_scroll + excess, max_scroll, viewport_h);
+            assert!(
+                y > prev_pos && y < max_scroll + dim,
+                "bottom overscroll(+{excess}) = {y}"
+            );
+            prev_pos = y;
+        }
+
+        // Viewport dim clamps to [12.0, 36.0].
+        assert!(scroll_rubber_band(-10_000.0, 100.0, 10.0) > -12.0);
+        assert!(scroll_rubber_band(-10_000.0, 100.0, 1000.0) > -36.0);
+        assert!(scroll_rubber_band(-10_000.0, 100.0, 1000.0) < -30.0);
+
+        // Non-scrollable list (max_scroll == 0) still rubber-bands symmetrically around 0.
+        let pos = scroll_rubber_band(40.0, 0.0, 200.0);
+        let neg = scroll_rubber_band(-40.0, 0.0, 200.0);
+        assert!(pos > 0.0 && pos < dim);
+        assert!((pos + neg).abs() < 1e-6);
+
+        // Non-finite guards.
+        assert_eq!(scroll_rubber_band(f32::NAN, max_scroll, viewport_h), 0.0);
+        assert_eq!(scroll_rubber_band(f32::INFINITY, max_scroll, viewport_h), 0.0);
+        assert!(scroll_rubber_band(50.0, f32::NAN, viewport_h).is_finite());
+        assert!(scroll_rubber_band(-50.0, max_scroll, f32::NAN).is_finite());
     }
 
     #[test]
@@ -1183,5 +1442,56 @@ mod tests {
         let (r3, a3) = impact_ring_curve(0.45, 0.5);
         assert!(r1 > 0.0 && r1 < r2 && r2 < r3 && r3 <= 1.0);
         assert!(a1 <= 1.0 && a1 > a2 && a2 > a3 && a3 > 0.0);
+    }
+
+    #[test]
+    fn ballistic_lift_and_ribbon_retract_alpha_match_stage_v3_contract() {
+        // ballistic_lift: exact 0 outside (0, 1), unimodal peak at 1.0 near f ≈ 0.463.
+        assert_eq!(ballistic_lift(-0.2), 0.0);
+        assert_eq!(ballistic_lift(0.0), 0.0);
+        assert_eq!(ballistic_lift(1.0), 0.0);
+        assert_eq!(ballistic_lift(1.5), 0.0);
+        assert_eq!(ballistic_lift(f32::NAN), 0.0);
+        assert_eq!(ballistic_lift(f32::INFINITY), 0.0);
+        assert_eq!(ballistic_lift(f32::NEG_INFINITY), 0.0);
+
+        let peak_f = safe_powf(0.5, 1.0 / 0.90);
+        let peak = ballistic_lift(peak_f);
+        assert!((peak - 1.0).abs() < 1e-5, "peak={peak} at f={peak_f}");
+        assert!(ballistic_lift(0.5) > 0.99, "apex hang at 0.5 should stay near 1.0");
+
+        let mut prev = 0.0_f32;
+        for i in 1..46 {
+            let v = ballistic_lift(i as f32 / 100.0);
+            assert!(v > prev && v <= 1.0, "climb not monotonic at {i}: {prev} -> {v}");
+            prev = v;
+        }
+        let mut prev_desc = 1.0_f32;
+        for i in 47..100 {
+            let v = ballistic_lift(i as f32 / 100.0);
+            assert!(v < prev_desc && v > 0.0, "descent not monotonic at {i}: {prev_desc} -> {v}");
+            prev_desc = v;
+        }
+
+        // ribbon_retract_alpha: 1.0 at <=0, quadratic decay across (0, dur), 0.0 at >=dur or bad inputs.
+        assert_eq!(ribbon_retract_alpha(0.0, 0.14), 1.0);
+        assert_eq!(ribbon_retract_alpha(-0.05, 0.14), 1.0);
+        assert_eq!(ribbon_retract_alpha(0.14, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.30, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.05, 0.0), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.05, -0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::NAN, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.05, f32::NAN), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::INFINITY, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::NEG_INFINITY, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.05, f32::INFINITY), 0.0);
+
+        assert!((ribbon_retract_alpha(0.07, 0.14) - 0.25).abs() < 1e-6);
+        let mut prev_a = 1.0_f32;
+        for i in 1..14 {
+            let a = ribbon_retract_alpha(i as f32 * 0.01, 0.14);
+            assert!(a < prev_a && a > 0.0, "alpha not strictly decreasing at {i}: {prev_a} -> {a}");
+            prev_a = a;
+        }
     }
 }
