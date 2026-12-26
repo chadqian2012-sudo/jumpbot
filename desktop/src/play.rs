@@ -1492,7 +1492,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let shape = pair.map(|_| {
             use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
             if game.vision.last_target_diag().is_some_and(|diag| {
-                diag.top_face_model == "ellipse"
+                // Only recovered caps use "center-dot". Other marked tiles retain their face model.
+                matches!(diag.top_face_model, "ellipse" | "center-dot")
                     || matches!(diag.special_kind, Some(SilverPillar | MedicineBottle))
             }) {
                 "round"
