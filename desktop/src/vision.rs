@@ -2770,7 +2770,23 @@ fn find_target(
     let (w, h) = (frame.width as f64, frame.height as f64);
     let scale_x = w / 553.0;
     let scale_y = h / 1050.0;
-    let neutral = |[b, g, r]: [u8; 3]| b.max(g).max(r) - b.min(g).min(r) <= 2;
+    let median = |x, y| median_pixel(frame, x, y);
+    let background = |p, y| matches_background(frame, row_bg, y, |bg| bg_dist(p, bg) <= 6);
+    let spread = |[b, g, r]: [i32; 3]| b.max(g).max(r) - b.min(g).min(r);
+    let neutral = |p: [u8; 3]| spread(p.map(i32::from)) <= 2;
+    let through_stem = |p: [u8; 3], y| {
+        if background(p, y) {
+            return true;
+        }
+        // The sky fraction is tint / span. Removing it must leave a possible
+        // grey level, allowing one unit of tint rounding across the 8-bit range.
+        let bg = row_bg_bgr_at(frame, row_bg, y).map(i32::from);
+        let p = p.map(i32::from);
+        let (span, tint) = (spread(bg), spread(p));
+        let grey = std::array::from_fn(|i| p[i] * span - bg[i] * tint);
+        tint > 2 && tint <= span + 1 && spread(grey) <= span
+            && grey.into_iter().all(|v| (-255..=255 * (span - tint + 1)).contains(&v))
+    };
     let mut block_mask_packed =
         Mask::from_pixels_into(block_mask, frame.width, frame.height, scratch.block_bits);
     let mut piece_mask_packed =
@@ -3141,9 +3157,9 @@ fn find_target(
                 let disc = Mask::from_pixels_into(mask, cols as usize, rows as usize, scratch.block_bits);
                 let regions = disc.regions_with(scratch.region);
                 disc.recycle(scratch.block_bits);
-                let x = dot.0.round() as i32;
-                let y = dot.1.round() as i32;
+                let (x, y) = (dot.0.round() as i32, dot.1.round() as i32);
                 let id = regions.labels[((y - top) * cols + x - left) as usize];
+                let x = x as usize;
                 let [l, t, w, h, area] = regions.stats[id as usize];
                 let mx = f64::from(l) + f64::from(w - 1) * 0.5;
                 let my = f64::from(t) + f64::from(h - 1) * 0.5;
@@ -3157,15 +3173,14 @@ fn find_target(
                     && filled_ellipse(regions.labels, cols as usize, id, [l, t, w, h], mx, my)
                     // Follow the neutral material from the face into the stem.
                     // Sampling only below the fitted rim misses a sliced-off rim.
-                    && x as usize > gap && (x as usize) + gap + 1 < frame.width
+                    && x > gap && x + gap + 1 < frame.width
                     && bottom + 2 * gap <= frame.height && (y as usize..bottom + 2 * gap).all(|row| {
-                        let bg = row_bg_bgr_at(frame, row_bg, row);
-                        let supported = |xx| {
-                            let p = median_pixel(frame, xx, row);
-                            neutral(p) && bg_dist(p, bg) > 6
-                        };
-                        let x = x as usize;
-                        supported(x) && (supported(x - gap) || supported(x + gap))
+                        let mid = median(x, row);
+                        !through_stem(mid, row) && [x - gap, x + gap].into_iter().any(|u| {
+                            let side = median(u, row);
+                            neutral(side) && !background(side, row)
+                                && (neutral(mid) || bg_dist(mid, side) <= 6)
+                        })
                     })
                 {
                     pedestal = Some(Block {
@@ -3348,8 +3363,6 @@ fn find_target(
     let joined = diamond && dx > flank && !separate
         && (chosen.y - axis_y).abs() > gap as f64 && (flank_y - axis_y).abs() <= gap as f64;
     let visible = |x, y| bg_dist(pixel(x, y), row_bg_bgr_at(frame, row_bg, y)) > 6;
-    let median = |x, y| median_pixel(frame, x, y);
-    let background = |p, y| matches_background(frame, row_bg, y, |bg| bg_dist(p, bg) <= 6);
     // Stripping a shadow may also cut into a pale flank. Where the fitted
     // edge span disagrees with the mask, prefer two visible edges to one.
     if needs_marker || (selected.model == "single-edge" && separate
@@ -3850,30 +3863,15 @@ fn find_target(
         if model == "ellipse" && bh > bw && wb.is_white_block && x > pad && x + pad + 1 < frame.width
             && bottom >= r && bottom + pad + r <= by + bh
             && median(x, chosen.y.round() as usize) == [245; 3]
+            && (bottom..bottom + pad).any(|y| {
+                [x - pad, x + pad].into_iter().all(|u| background(median(u, y), y))
+                    && [x - gap, x, x + gap].into_iter().all(|u| {
+                        through_stem(median(u, y), y)
+                            && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
+                    })
+            })
         {
-            if (bottom..bottom + pad).any(|y| {
-                let bg = row_bg_bgr_at(frame, row_bg, y);
-                if ![x - pad, x + pad].into_iter().all(|u| background(median(u, y), y)) {
-                    return false;
-                }
-                let mut channels = [0, 1, 2];
-                channels.sort_unstable_by_key(|&i| bg[i]);
-                let [lo, mid, hi] = channels;
-                // Mixing sky with grey scales both channel differences equally,
-                // up to rounding. A light stripe alone is not a break.
-                let tint = |p: [u8; 3]| {
-                    let q = p.map(i32::from);
-                    (q[hi] - q[lo], q[mid] - q[lo])
-                };
-                let (span, hue) = tint(bg);
-                [x - gap, x, x + gap].into_iter().all(|u| {
-                    let (amount, value) = tint(median(u, y));
-                    amount > 2 && amount <= span + 1 && (value * span - hue * amount).abs() <= span
-                        && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
-                })
-            }) {
-                return Ok(TargetSelection::Ambiguous);
-            }
+            return Ok(TargetSelection::Ambiguous);
         }
     }
     if needs_marker && chosen.dot.is_none() {
