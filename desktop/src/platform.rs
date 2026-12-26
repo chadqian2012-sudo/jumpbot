@@ -10,7 +10,7 @@ use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     rc::Rc,
-    sync::Mutex,
+    sync::{mpsc, Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -850,18 +850,24 @@ impl Drop for ReusableSurface {
     }
 }
 
+pub(crate) type Reference = mpsc::Receiver<Option<Frame>>;
+
 #[derive(Default)]
 pub(crate) struct Capturer {
     surface: Option<ReusableSurface>,
-    reference: Option<(Instant, std::sync::mpsc::Receiver<Option<Frame>>)>,
+    reference: Option<Weak<mpsc::Sender<Option<Frame>>>>,
 }
 
 impl Capturer {
     /// PrintWindow runs synchronously inside the window owner. An unresponsive
     /// foreign window must not stall the foreground controls or pile up requests.
-    pub(crate) fn reference_frame(&mut self, window: &Window, since: Instant) -> Option<Frame> {
+    pub(crate) fn reference_frame(
+        &mut self,
+        window: &Window,
+        pending: &mut Option<Reference>,
+    ) -> Option<Frame> {
         let window = window.clone();
-        self.read_reference(since, move || {
+        self.read_reference(pending, move || {
             window.capture(CaptureMode::PrintWindow).ok().flatten()
         })
     }
@@ -873,21 +879,24 @@ impl Capturer {
 
     fn read_reference(
         &mut self,
-        since: Instant,
+        pending: &mut Option<Reference>,
         capture: impl FnOnce() -> Option<Frame> + Send + 'static,
     ) -> Option<Frame> {
-        use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
-        if let Some((start, rx)) = &self.reference {
-            match rx.try_recv() {
-                Err(TryRecvError::Empty) => return None,
-                Ok(frame) if *start == since => {
-                    self.reference = None;
-                    return frame;
-                }
-                _ => self.reference = None,
+        use mpsc::RecvTimeoutError;
+        // Only the worker owns the sender. Dropping the observation discards
+        // its pixels without freeing the slot while the capture is still running.
+        if let Some(worker) = &self.reference {
+            if worker.strong_count() != 0 {
+                return None;
+            }
+            self.reference = None;
+            if let Some(frame) = pending.take().and_then(|rx| rx.try_recv().ok()) {
+                return frame;
             }
         }
-        let (send, receive) = channel();
+        let (send, receive) = mpsc::channel();
+        let send = Arc::new(send);
+        let worker = Arc::downgrade(&send);
         std::thread::Builder::new()
             .spawn(move || {
                 let _ = send.send(capture());
@@ -896,7 +905,8 @@ impl Capturer {
         match receive.recv_timeout(Duration::from_millis(50)) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => {
-                self.reference = Some((since, receive));
+                self.reference = Some(worker);
+                *pending = Some(receive);
                 None
             }
             Err(RecvTimeoutError::Disconnected) => None,
@@ -1342,7 +1352,7 @@ mod tests {
     fn slow_reference_belongs_to_one_continuous_observation() {
         use std::sync::mpsc::channel;
         let mut capture = Capturer::default();
-        let first = Instant::now();
+        let mut first = None;
         let frame = |value| {
             Some(Frame {
                 width: 1,
@@ -1352,7 +1362,7 @@ mod tests {
         };
         let (release, wait) = channel();
         assert!(capture
-            .read_reference(first, move || {
+            .read_reference(&mut first, move || {
                 wait.recv().unwrap();
                 frame(1)
             })
@@ -1361,32 +1371,35 @@ mod tests {
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let late = loop {
-            if let Some(f) = capture.read_reference(first, || panic!("duplicated read")) {
+            if let Some(f) = capture.read_reference(&mut first, || panic!("duplicated read")) {
                 break f;
             }
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         };
         assert_eq!(late.bgr, [1; 3]);
-        let (done, rx) = channel();
-        capture.reference = Some((first, rx));
-        let next = Instant::now();
-        assert!(capture.read_reference(next, || panic!("duplicated read")).is_none());
-        assert!(capture.awaiting_reference());
-        done.send(frame(2)).unwrap();
-        let current = capture
-            .read_reference(next, move || frame(3))
-            .or_else(|| {
-                while capture.awaiting_reference() {
-                    if let Some(f) = capture.read_reference(next, || panic!("duplicated read")) {
-                        return Some(f);
-                    }
-                    assert!(Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
-                None
+        assert!(first.is_none());
+        let (done, wait) = channel();
+        assert!(capture
+            .read_reference(&mut first, move || {
+                wait.recv().unwrap();
+                frame(2)
             })
-            .unwrap();
+            .is_none());
+        drop(first);
+        let mut next = None;
+        assert!(capture
+            .read_reference(&mut next, || panic!("duplicated read"))
+            .is_none());
+        assert!(capture.awaiting_reference());
+        done.send(()).unwrap();
+        let current = loop {
+            if let Some(f) = capture.read_reference(&mut next, move || frame(3)) {
+                break f;
+            }
+            assert!(capture.awaiting_reference() && Instant::now() < deadline);
+            std::thread::yield_now();
+        };
         assert_eq!(current.bgr, [3; 3]);
         assert!(!capture.awaiting_reference());
     }
