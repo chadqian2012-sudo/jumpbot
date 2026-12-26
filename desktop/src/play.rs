@@ -228,10 +228,26 @@ impl Game<'_> {
         w: &Window,
         out: &mut Frame,
     ) -> Result<Option<CaptureRows>> {
+        let mut read = |dst: &mut Frame| {
+            if self.mode == CaptureMode::Screen {
+                return self.capturer.capture_into(w, self.mode, dst);
+            }
+            let g = self.ctl.generation();
+            let Some(frame) = self
+                .capturer
+                .print_frame(w, Some(std::mem::take(dst)), || {
+                    self.ctl.guard(g, true).is_ok() && (self.o.background || w.is_foreground())
+                })?
+            else {
+                return Ok(false);
+            };
+            *dst = frame;
+            Ok(true)
+        };
         if let Some(rows) = CaptureRows::native(self.c, w.width(), w.height()) {
-            return Ok(self.capturer.capture_into(w, self.mode, out)?.then_some(rows));
+            return Ok(read(out)?.then_some(rows));
         }
-        if !self.capturer.capture_into(w, self.mode, &mut self.raw_scratch)? {
+        if !read(&mut self.raw_scratch)? {
             return Ok(None);
         }
         let (_, rows) =
@@ -772,9 +788,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     };
     let g = game.ctl.generation();
     let mut w = find()?;
-    let raw_frame = |w: &Window| {
-        w.capture(game.mode)?
-            .ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
+    let raw_frame = |game: &mut Game<'_>, w: &Window| {
+        let raw = if game.mode == CaptureMode::PrintWindow {
+            game.capturer
+                .print_frame(w, None, || game.ctl.guard(g, true).is_ok())?
+        } else {
+            w.capture(game.mode)?
+        };
+        raw.ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
     };
     let activate = !o.dry_run && !o.no_activate && !o.background;
     if activate {
@@ -787,7 +808,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     if let Some(xy) = &o.click_xy {
         let (x, y) = xy.split_once(',').ok_or("click-xy 需要两个比例")?;
         drop(game.ctl.guard(g, true)?);
-        let frame = raw_frame(&w)?.for_recognition(cfg)?;
+        let frame = raw_frame(game, &w)?.for_recognition(cfg)?;
         if frame.is_solid_color()
             || frame.has_dark_center(cfg)
             || matches!(
@@ -831,7 +852,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
             }
             w = fresh;
         }
-        let raw = raw_frame(&w)?;
+        let raw = raw_frame(game, &w)?;
         if o.dry_run || jump {
             let (mut f, f_rows) = raw.mapped_for_recognition(cfg)?;
             let mut d = game
@@ -851,7 +872,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
                 game.ctl
                     .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
                 drop(game.ctl.guard(g, true)?);
-                let (next_f, next_rows) = raw_frame(&w)?.mapped_for_recognition(cfg)?;
+                let (next_f, next_rows) = raw_frame(game, &w)?.mapped_for_recognition(cfg)?;
                 f = next_f;
                 d = game
                     .vision
