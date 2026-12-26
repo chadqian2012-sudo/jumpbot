@@ -165,10 +165,9 @@ impl Spring {
     }
 
     pub fn settled(&self) -> bool {
-        if !self.value.is_finite() || !self.velocity.is_finite() || !self.target.is_finite() {
-            return false;
-        }
-        let scale = self.target.abs().clamp(1.0, 4.0);
+        // Pixel offsets lose precision with distance. Keep unit springs exact
+        // while allowing subpixel rest at the far end of the ledger.
+        let scale = self.target.abs().max(1.0).sqrt();
         self.velocity.abs() < 2e-3 * scale && (self.value - self.target).abs() < 1e-3 * scale
     }
 
@@ -1063,6 +1062,18 @@ mod tests {
         assert!(wheel.settled());
         assert_eq!(wheel.value, 240.0);
         assert_eq!(wheel.velocity, 0.0);
+
+        // Rounding at long scroll offsets must not keep the idle window awake.
+        for hz in [144, 240, 360] {
+            let mut wheel = Spring::scroll(2762.);
+            wheel.set_target(2512.4);
+            wheel.impulse(-249.6 * 1.6);
+            for _ in 0..hz * 2 {
+                wheel.step(1. / hz as f32);
+            }
+            assert_eq!(wheel.value, wheel.target);
+            assert_eq!(wheel.velocity, 0.);
+        }
     }
 
     #[test]

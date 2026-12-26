@@ -653,6 +653,34 @@ unsafe fn ledger_metrics(list: HWND) -> (usize, i32, i32, f32) {
     (count, item_h, view_h, max_scroll)
 }
 
+fn reveal_scrollbar(s: &mut Scene) {
+    s.ledger_sb_alpha.set_target(1.0);
+    LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
+}
+
+fn scroll_ledger(s: &mut Scene, target: f32) {
+    if s.motion {
+        s.ledger_scroll.set_target(target);
+        reveal_scrollbar(s);
+    } else {
+        s.ledger_scroll.snap(target);
+    }
+}
+
+fn hover_scrollbar(s: &mut Scene, over: bool) -> bool {
+    let target = if over { 1.0 } else { 0.0 };
+    if s.ledger_sb_hover.target == target {
+        return false;
+    }
+    if s.motion {
+        s.ledger_sb_hover.set_target(target);
+        reveal_scrollbar(s);
+    } else {
+        s.ledger_sb_hover.snap(target);
+    }
+    true
+}
+
 // None follows the end. Store the fractional row so a font change keeps the same text in view.
 unsafe fn ledger_anchor(list: HWND) -> Option<f32> {
     let (_, item_h, _, max_scroll) = ledger_metrics(list);
@@ -809,8 +837,8 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                         if let Some(s) = slot {
                             let raw_target = s.ledger_scroll.target + delta_px;
                             let clamped = raw_target.clamp(0.0, max_scroll);
+                            scroll_ledger(s, clamped);
                             if s.motion {
-                                s.ledger_scroll.set_target(clamped);
                                 let excess = raw_target - clamped;
                                 if excess.abs() > 0.5 {
                                     let bounce = excess
@@ -820,14 +848,9 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                                 } else {
                                     s.ledger_scroll.impulse(delta_px * 1.6);
                                 }
-                                s.ledger_sb_alpha.set_target(1.0);
-                            } else {
-                                s.ledger_scroll.snap(clamped);
-                                s.ledger_sb_alpha.snap(1.0);
                             }
                         }
                     });
-                    LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
                     InvalidateRect(h, null(), 0);
                     post_coalesced_wake(parent);
                 }
@@ -852,17 +875,10 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                         SetCapture(h);
                         if GetCapture() == h {
                             LEDGER_DRAG.set(Some(y - thumb_y));
-                            LEDGER_SB_UNTIL.set(None);
                             SCENE.with_borrow_mut(|slot| {
                                 if let Some(s) = slot {
                                     s.ledger_sb_dragging = true;
-                                    if s.motion {
-                                        s.ledger_sb_alpha.set_target(1.0);
-                                        s.ledger_sb_hover.set_target(1.0);
-                                    } else {
-                                        s.ledger_sb_alpha.snap(1.0);
-                                        s.ledger_sb_hover.snap(1.0);
-                                    }
+                                    hover_scrollbar(s, true);
                                 }
                             });
                         }
@@ -872,16 +888,9 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                         let target = ratio * max_scroll;
                         SCENE.with_borrow_mut(|slot| {
                             if let Some(s) = slot {
-                                if s.motion {
-                                    s.ledger_scroll.set_target(target);
-                                    s.ledger_sb_alpha.set_target(1.0);
-                                } else {
-                                    s.ledger_scroll.snap(target);
-                                    s.ledger_sb_alpha.snap(1.0);
-                                }
+                                scroll_ledger(s, target);
                             }
                         });
-                        LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
                     }
                     InvalidateRect(h, null(), 0);
                     post_coalesced_wake(parent);
@@ -953,37 +962,11 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 let mut cr = RECT::default();
                 GetClientRect(h, &mut cr);
                 let (_, _, _, max_scroll) = ledger_metrics(h);
-                let mut wake_ledger = false;
-                SCENE.with_borrow_mut(|slot| {
-                    if let Some(s) = slot {
-                        let sb_zone = s.layout.px(16).max(14);
-                        let over_sb = max_scroll > 0.5 && x >= cr.right - sb_zone;
-                        let target_hover = if over_sb { 1.0 } else { 0.0 };
-                        if (s.ledger_sb_hover.target - target_hover).abs() > 0.01 {
-                            if s.motion {
-                                s.ledger_sb_hover.set_target(target_hover);
-                            } else {
-                                s.ledger_sb_hover.snap(target_hover);
-                            }
-                            wake_ledger = true;
-                        }
-                        if over_sb {
-                            LEDGER_SB_UNTIL.set(None);
-                            if (s.ledger_sb_alpha.target - 1.0).abs() > 0.01 {
-                                if s.motion {
-                                    s.ledger_sb_alpha.set_target(1.0);
-                                } else {
-                                    s.ledger_sb_alpha.snap(1.0);
-                                }
-                                wake_ledger = true;
-                            }
-                        } else if s.ledger_sb_alpha.target > 0.01 && LEDGER_SB_UNTIL.get().is_none()
-                        {
-                            LEDGER_SB_UNTIL
-                                .set(Some(Instant::now() + Duration::from_millis(850)));
-                            wake_ledger = true;
-                        }
-                    }
+                let wake_ledger = SCENE.with_borrow_mut(|slot| {
+                    slot.as_mut().is_some_and(|s| {
+                        let over = max_scroll > 0.5 && x >= cr.right - s.layout.px(16).max(14);
+                        hover_scrollbar(s, over)
+                    })
                 });
                 if wake_ledger {
                     InvalidateRect(h, null(), 0);
@@ -1011,19 +994,9 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                     SCENE.with_borrow_mut(|slot| {
                         if let Some(s) = slot {
                             s.ledger_sb_dragging = false;
-                            let target_hover = if over_sb { 1.0 } else { 0.0 };
-                            if s.motion {
-                                s.ledger_sb_hover.set_target(target_hover);
-                            } else {
-                                s.ledger_sb_hover.snap(target_hover);
-                            }
+                            hover_scrollbar(s, over_sb);
                         }
                     });
-                    if over_sb {
-                        LEDGER_SB_UNTIL.set(None);
-                    } else {
-                        LEDGER_SB_UNTIL.set(Some(Instant::now() + Duration::from_millis(850)));
-                    }
                     InvalidateRect(h, null(), 0);
                     post_coalesced_wake(parent);
                     return 0;
@@ -1045,15 +1018,7 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 if LEDGER_DRAG.get().is_none() {
                     SCENE.with_borrow_mut(|slot| {
                         if let Some(s) = slot {
-                            if s.motion {
-                                s.ledger_sb_hover.set_target(0.0);
-                            } else {
-                                s.ledger_sb_hover.snap(0.0);
-                            }
-                            if s.ledger_sb_alpha.target > 0.01 && LEDGER_SB_UNTIL.get().is_none() {
-                                LEDGER_SB_UNTIL
-                                    .set(Some(Instant::now() + Duration::from_millis(850)));
-                            }
+                            hover_scrollbar(s, false);
                         }
                     });
                     InvalidateRect(h, null(), 0);
@@ -1090,21 +1055,7 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                             }
                             .clamp(0.0, max_scroll);
                             if (next - cur).abs() > 0.5 {
-                                if s.motion {
-                                    s.ledger_scroll.set_target(next);
-                                    if max_scroll > 0.5 {
-                                        s.ledger_sb_alpha.set_target(1.0);
-                                    }
-                                } else {
-                                    s.ledger_scroll.snap(next);
-                                    if max_scroll > 0.5 {
-                                        s.ledger_sb_alpha.snap(1.0);
-                                    }
-                                }
-                                if max_scroll > 0.5 {
-                                    LEDGER_SB_UNTIL
-                                        .set(Some(Instant::now() + Duration::from_millis(850)));
-                                }
+                                scroll_ledger(s, next);
                             }
                         }
                     });
@@ -2653,7 +2604,8 @@ impl View {
                     s.target_size_spring.snap(s.target_size_spring.target);
                     s.sparkline_flash.snap(0.0);
                     s.ledger_scroll.snap(s.ledger_scroll.target);
-                    s.ledger_sb_alpha.snap(s.ledger_sb_alpha.target);
+                    LEDGER_SB_UNTIL.set(None);
+                    s.ledger_sb_alpha.snap(0.0);
                     s.ledger_sb_hover.snap(s.ledger_sb_hover.target);
                     for c in &mut s.card_hover {
                         c.snap(c.target);
@@ -3452,9 +3404,9 @@ impl View {
                 } else {
                     scene.charging.snap(charging_target);
                     accent_tip_dirty = true;
+                    stage_visual_dirty = true;
                 }
             }
-            let charge_changed = (scene.charging.value - charging_target).abs() > 0.01;
             let charge_settling = !scene.charging.settled();
             let charge_pulsing = scene.motion && s.is_charging() && !charge_settling;
             if charge_settling {
@@ -3477,7 +3429,6 @@ impl View {
                 dirty_diagram = Some(scene.layout.diagram_pixels());
             } else if changed
                 || charge_settling
-                || (!scene.motion && charge_changed)
                 || stage_visual_dirty
                 || (scene.motion && previous < end)
             {
@@ -3709,16 +3660,9 @@ impl View {
 
             if scene.ledger_sb_dragging || scene.ledger_sb_hover.target >= 0.5 {
                 LEDGER_SB_UNTIL.set(None);
-            } else if let Some(until) = LEDGER_SB_UNTIL.get() {
-                if now >= until {
-                    LEDGER_SB_UNTIL.set(None);
-                    if scene.motion {
-                        scene.ledger_sb_alpha.set_target(0.0);
-                    } else {
-                        scene.ledger_sb_alpha.snap(0.0);
-                        ledger_dirty = true;
-                    }
-                }
+            } else if LEDGER_SB_UNTIL.get().is_some_and(|until| now >= until) {
+                LEDGER_SB_UNTIL.set(None);
+                scene.ledger_sb_alpha.set_target(0.0);
             }
             for spring in [&mut scene.ledger_scroll, &mut scene.ledger_sb_alpha, &mut scene.ledger_sb_hover] {
                 if !spring.settled() {
@@ -4384,7 +4328,21 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                             v.apply_theme();
                         }
                     }
-                    v.motion = system_motion();
+                    let motion = system_motion();
+                    if motion && !v.motion {
+                        // The static view already showed the landing and the entire stage.
+                        // Resume with the next jump instead of replaying this one.
+                        SCENE.with_borrow_mut(|slot| {
+                            let scene = slot.as_mut().unwrap();
+                            v.transition = scene.frame_time - painting::ENTRY_DURATION;
+                            if let Some(jump) = &mut host.ui.landed {
+                                jump.started = scene.frame_time - crate::console::Jump::TOTAL_DURATION;
+                                jump.bullseye_at = None;
+                            }
+                            scene.landing = host.ui.landed;
+                        });
+                    }
+                    v.motion = motion;
                     if !v.motion {
                         v.end_fade();
                         v.sync_caption_colors(if v.dark { 1.0 } else { 0.0 });
