@@ -79,7 +79,6 @@ struct Game<'a> {
     vision: &'a mut Vision,
     capturer: crate::platform::Capturer,
     raw_scratch: Frame,
-    clean_scratch: Frame,
     frame_scratch: Frame,
     mode: CaptureMode,
     frame_period: Duration,
@@ -265,10 +264,7 @@ impl Game<'_> {
         if !read(&mut self.raw_scratch)? {
             return Ok(None);
         }
-        let (_, rows) =
-            self.raw_scratch
-                .resized_for_recognition_into(self.c, &mut self.clean_scratch, out)?;
-        Ok(Some(rows))
+        self.raw_scratch.resize_capture_into(self.c, out).map(Some)
     }
     // Only consult the window's own pixels after repeated failed screen reads.
     // They can explain a missing pawn, but must never supply a jump target.
@@ -751,7 +747,7 @@ fn hidden_piece_in_frames(
         game.width as f64 / reference.width as f64,
         rows,
     );
-    let [x, y, width, height] = detection.piece?.bbox;
+    let [x, y, width, height] = detection.piece.take()?.bbox;
     let owner = covering([x, y, x + width, y + height])?;
     let x0 = x.clamp(0, game.width as i32) as usize;
     let y0 = y.clamp(0, game.height as i32) as usize;
@@ -768,16 +764,15 @@ fn hidden_piece_in_frames(
         return None;
     }
     vision.reset_prior();
-    let (normalized, vis_rows) = visible.resized_for_recognition(cfg).ok()?;
+    let mut scaled = normalized.unwrap_or_default();
+    let (resized, vis_rows) = visible
+        .resized_for_recognition_into(cfg, &mut Frame::default(), &mut scaled)
+        .ok()?;
+    let screen = if resized { &scaled } else { visible };
     vision
-        .detect_piece_only_with_outline_cleaned(
-            normalized.as_ref().unwrap_or(visible),
-            vis_rows.outline_cleaned(),
-        )
-        .ok()?
-        .piece
-        .is_none()
-        .then_some(owner)
+        .detect_frame_into(screen, false, vis_rows.outline_cleaned(), &mut detection)
+        .ok()?;
+    detection.piece.is_none().then_some(owner)
 }
 
 fn same_window(a: &Window, b: &Window) -> bool {
@@ -2089,7 +2084,6 @@ pub(crate) fn run(
         vision,
         capturer: Default::default(),
         raw_scratch: Frame::default(),
-        clean_scratch: Frame::default(),
         frame_scratch: Frame::default(),
         mode,
         frame_period: refresh_period(),

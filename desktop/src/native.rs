@@ -465,17 +465,11 @@ unsafe fn post_coalesced_wake(parent: HWND) {
 }
 
 unsafe fn dismiss_fade_surface() {
-    let surf = FADE_SURFACE.with_borrow_mut(Option::take);
-    if let Some(surf) = surf {
-        SetWindowPos(
-            surf.overlay,
-            null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
-        );
+    if let Some(surf) = FADE_SURFACE.with_borrow_mut(Option::take) {
+        // Keep the owned window stable for UI Automation. Release the bitmap between fades.
+        ShowWindow(surf.overlay, SW_HIDE);
+        let style = GetWindowLongW(surf.overlay, GWL_EXSTYLE);
+        SetWindowLongW(surf.overlay, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
     }
 }
 
@@ -2417,7 +2411,7 @@ impl View {
         ClientToScreen(self.hwnd, &mut pt);
         if self.fade_overlay.is_null() {
             self.fade_overlay = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("JumpBotFade"),
                 w!(""),
                 WS_POPUP,
@@ -2435,7 +2429,10 @@ impl View {
         if overlay.is_null() {
             return;
         }
+        let style = GetWindowLongW(overlay, GWL_EXSTYLE);
+        SetWindowLongW(overlay, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
         if !present_fade(overlay, image.dc, SIZE { cx: w, cy: h }, &pt) {
+            SetWindowLongW(overlay, GWL_EXSTYLE, style);
             return;
         }
         let sc = scale.clamp(0.85, 2.0);
