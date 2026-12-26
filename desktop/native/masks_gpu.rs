@@ -1,4 +1,4 @@
-use super::{cpu, Frame, Pair, Tables};
+use super::{cpu_with_pool, Frame, Pair, Tables};
 use std::{
     env,
     ffi::{c_char, c_void},
@@ -201,7 +201,7 @@ pub(super) fn probe(selector: &str, table: &Tables) -> bool {
     };
     let bg = super::background(&frame);
     let rows = [2, h - 1];
-    let expected = cpu(&frame, &bg, table, rows, false);
+    let expected = cpu_with_pool(&frame, &bg, table, rows, false, None);
     list.into_iter().any(|c| {
         let mut pair = Pair::default();
         c.open(table)
