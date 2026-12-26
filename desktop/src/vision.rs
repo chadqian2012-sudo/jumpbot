@@ -4112,7 +4112,7 @@ impl BottleView {
             let radius = (width / 2.).ceil() as usize + 3;
             let pixels = frame.bgr.as_chunks::<3>().0;
             let mut edges = [0.; BOTTLE_ROWS * 2];
-            for (i, pair) in edges.chunks_exact_mut(2).enumerate() {
+            for (i, pair) in edges.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let y = cy.checked_sub(BOTTLE_ROWS / 2)? + i;
                 let start = y * frame.width;
                 let row = pixels.get(start..start + frame.width)?;
@@ -5489,7 +5489,7 @@ mod tests {
             vision.reset_prior();
             let aim = vision.detect(&joined).unwrap().target.expect("second apex");
             assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, 539.), 1.));
-            for row in joined.bgr.chunks_exact_mut(553 * 3).skip(546).take(5) {
+            for row in joined.bgr.chunks_exact_mut(joined.width * 3).skip(546).take(5) {
                 row.as_chunks_mut::<3>().0[x as usize - 8..=x as usize + 8].fill(bg);
             }
             vision.reset_prior();

@@ -244,12 +244,12 @@ pub(crate) fn bg_dist(p: [u8; 3], bg: [u8; 3]) -> i32 {
         .max(p[2].abs_diff(bg[2])) as i32
 }
 
-fn scale_factors(frame: &Frame, cfg: &Config) -> (f64, f64, f64) {
+fn scale_factors(frame: &Frame, cfg: &Config) -> (f64, f64) {
     let rw = cfg.f("window_ref_width");
     let rh = cfg.f("window_ref_height");
     let sx = frame.width as f64 / if rw > 1.0 { rw } else { 553.0 };
     let sy = frame.height as f64 / if rh > 1.0 { rh } else { 1050.0 };
-    (sx, sy, 0.5 * (sx + sy))
+    (sx, sy)
 }
 
 fn score_bounds(frame: &Frame, cfg: &Config) -> [i32; 4] {
@@ -303,7 +303,7 @@ fn detect_silver_pillar(
     cfg: &Config,
 ) -> Option<(Surface, bool)> {
     let [rx0, ry0, rw, rh] = roi;
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
     let mut mask = vec![0u8; rw * rh];
     let mut fg_count = 0usize;
@@ -352,7 +352,7 @@ fn detect_silver_pillar(
     }
 
     let match_rings = |mask: &[u8], highlights_only| {
-        silver_ring_pair(frame, roi, face_x, sx, sy, min_area, mask, highlights_only)
+        silver_ring_pair(frame, roi, face_x, (sx, sy), min_area, mask, highlights_only)
     };
     match_rings(&mask, false).or_else(|| {
         // A pale glow or a light grey groove can join both rings at the first level.
@@ -390,8 +390,7 @@ fn silver_ring_pair(
     frame: &Frame,
     roi: [usize; 4],
     face_x: Option<f64>,
-    sx: f64,
-    sy: f64,
+    (sx, sy): (f64, f64),
     min_area: usize,
     mask: &[u8],
     highlights_only: bool,
@@ -654,7 +653,7 @@ fn detect_vinyl_record(
     if bw_i < 16 || bh_i < 10 {
         return None;
     }
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
     let x0 = bx_i.max(0) as usize;
     let y0 = by_i.max(0) as usize;
@@ -804,7 +803,7 @@ fn detect_rubiks_cube(
 ) -> Option<Surface> {
     let profile = &CATALOG.rubiks_cube;
     let [rx, ry, rw, search_height] = roi;
-    let (sx, _, _) = scale_factors(frame, cfg);
+    let (sx, _) = scale_factors(frame, cfg);
     let slope = cfg.f("axis_slope");
     // The target-center search may end at the pawn's feet. Its side
     // stickers can extend below that line even for a valid short jump.
@@ -1012,7 +1011,7 @@ fn detect_convenience_store(
 ) -> Option<Surface> {
     let profile = &CATALOG.convenience_store;
     let [rx0, ry0, rw, rh] = roi;
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
 
     let mut red_mask = vec![0u8; rw * rh];
@@ -1205,7 +1204,7 @@ fn enhance_bottle_cap_in_bbox(
     if bw < 14 || bh <= 0 || (bh as f64) <= profile.min_body_height_to_width * (bw as f64) {
         return None;
     }
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
 
     let pad_x = (4.0 * sx).round() as i32;
@@ -1388,7 +1387,7 @@ fn recover_capped_target(
         return None;
     }
     let [rx0, ry0, rw, rh] = roi;
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let mut sub_mask = vec![0u8; rw * rh];
     for ly in 0..rh {
         let src_off = (ry0 + ly) * frame.width + rx0;
@@ -1464,7 +1463,7 @@ pub(crate) fn detect_wechat_pay(
     if bw_i < 16 || bh_i < 12 {
         return None;
     }
-    let (sx, sy, _) = scale_factors(frame, cfg);
+    let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
     let x0 = bx_i.max(0) as usize;
     let y0 = by_i.max(0) as usize;
@@ -1840,7 +1839,7 @@ pub fn refine_and_classify_target(
 
     // Build padded upper-face ROI for structural/bonus recognizers.
     let [bx, by, bw, bh] = chosen.bbox;
-    let (sx, _, _) = scale_factors(frame, cfg);
+    let (sx, _) = scale_factors(frame, cfg);
     let pad = (6.0 * sx).round() as i32;
     let upper_h = ((0.78 * bw as f64).ceil() as i32).min(bh.max(1));
     if let Some(roi) = clamp_roi(frame, [bx - pad, by - pad, bw + 2 * pad, upper_h + 2 * pad]) {
@@ -2257,7 +2256,7 @@ mod tests {
 
             let roof = bgr_at(&frame, x, y - 9);
             for row in frame.bgr.chunks_exact_mut(frame.width * 3).skip(y - 8).take(17) {
-                for pixel in row[(x - 12) * 3..(x + 13) * 3].chunks_exact_mut(3) {
+                for pixel in &mut row.as_chunks_mut::<3>().0[x - 12..x + 13] {
                     if pixel.iter().any(|value| *value > 227) {
                         pixel.copy_from_slice(&roof);
                     }

@@ -917,10 +917,10 @@ fn try_background_zncc(
         }
         ready = stop;
 
-        let mut patch = [0f64; SIDE * SIDE];
+        let mut patch = [[0f64; SIDE]; SIDE];
         let mut sum = 0.;
         let mut squares = 0.;
-        for (y, row) in patch.chunks_exact_mut(SIDE).enumerate() {
+        for (y, row) in patch.iter_mut().enumerate() {
             let start = (cand.cy - HALF + y) * w + cand.cx - HALF;
             for (v, p) in row.iter_mut().zip(&pixels[start..]) {
                 *v = f64::from(gray(p));
@@ -930,7 +930,7 @@ fn try_background_zncc(
         }
         let mean = sum / PATCH_N;
         let norm = 1. / (squares - sum * mean).sqrt();
-        for v in &mut patch {
+        for v in patch.as_flattened_mut() {
             *v -= mean;
         }
         // Process offsets together without changing the order of any dot product.
@@ -968,7 +968,7 @@ fn try_background_zncc(
             // At least one patch fits, so the batch can overhang by at most PAD.
             let first = (start_x - HALF as isize + PAD as isize) as usize;
             let mut dot = [0.; LANES];
-            for (j, row) in patch.chunks_exact(SIDE).enumerate() {
+            for (j, row) in patch.iter().enumerate() {
                 let start = (top + j) % WINDOW * w + first;
                 let values = &gray_rows[start..][..SIDE + PAD];
                 // Offsets are two pixels apart. Pair the columns in order, then add the odd tail.

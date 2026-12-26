@@ -3250,7 +3250,7 @@ impl ButtonWorkspace {
                     }
                 }
                 for (d, &c) in band.low.iter_mut().zip(&combined[band.first * fh..]) {
-                    *d = *d * c;
+                    *d *= c;
                 }
                 col_fft_inv.process_with_scratch(band.low, band.scratch);
                 if !band.high.is_empty() {
