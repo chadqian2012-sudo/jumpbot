@@ -751,21 +751,24 @@ impl Frame {
         Ok(Self { width, height, bgr })
     }
     pub fn write(&self, path: &Path) -> Result<()> {
-        if !self.valid() {
+        Self::write_png(std::borrow::Cow::Borrowed(self), path)
+    }
+
+    pub(crate) fn write_owned(self, path: &Path) -> Result<()> {
+        Self::write_png(std::borrow::Cow::Owned(self), path)
+    }
+
+    fn write_png(frame: std::borrow::Cow<'_, Self>, path: &Path) -> Result<()> {
+        if !frame.valid() {
             return Err("PNG 编码失败".into());
         }
-        let mut rgb = self.bgr.clone();
+        let Self { width, height, bgr: mut rgb } = frame.into_owned();
         for p in rgb.as_chunks_mut::<3>().0 {
             p.swap(0, 2)
         }
         fs::write(
             path,
-            encode_png(
-                &rgb,
-                self.width as u32,
-                self.height as u32,
-                ExtendedColorType::Rgb8,
-            )?,
+            encode_png(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)?,
         )
         .map_err(|e| e.to_string())
     }

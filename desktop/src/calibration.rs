@@ -135,7 +135,7 @@ pub(crate) fn finish(
         label(8, h / 2, "jump distance (px)");
         Ok(())
     })?
-    .write(&plot)?;
+    .write_owned(&plot)?;
     eprintln!(
         "标定数据 {}\n标定散点图 {}",
         csv_path.display(),
