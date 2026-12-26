@@ -436,12 +436,7 @@ impl UiPrefs {
 
 struct FadeSurface {
     overlay: HWND,
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u32,
-    w: i32,
-    h: i32,
+    image: painting::Surface,
     saved: Vec<u32>,
     bands: Vec<std::ops::Range<usize>>,
 }
@@ -469,20 +464,15 @@ unsafe fn post_coalesced_wake(parent: HWND) {
 unsafe fn dismiss_fade_surface() {
     let surf = FADE_SURFACE.with_borrow_mut(Option::take);
     if let Some(surf) = surf {
-        if !surf.overlay.is_null() {
-            SetWindowPos(
-                surf.overlay,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-        SelectObject(surf.dc, surf.old);
-        DeleteObject(surf.bmp);
-        DeleteDC(surf.dc);
+        SetWindowPos(
+            surf.overlay,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
 }
 
@@ -1454,17 +1444,17 @@ impl Fade {
             let Some(surf) = slot.as_mut() else {
                 return false;
             };
-            if surf.w != self.w || surf.h != self.h || surf.bits.is_null() {
+            if surf.image.w != self.w || surf.image.h != self.h {
                 return false;
             }
-            let count = (surf.w as usize).saturating_mul(surf.h as usize);
-            let dst = std::slice::from_raw_parts_mut(surf.bits, count);
+            let count = (surf.image.w as usize).saturating_mul(surf.image.h as usize);
+            let dst = std::slice::from_raw_parts_mut(surf.image.bits, count);
             render_reveal_band(
                 dst,
                 &mut surf.saved,
                 &mut surf.bands,
-                surf.w,
-                surf.h,
+                surf.image.w,
+                surf.image.h,
                 self.center.x,
                 self.center.y,
                 self.prev_r,
@@ -1475,8 +1465,8 @@ impl Fade {
             );
             if upload {
                 let size = SIZE {
-                    cx: surf.w,
-                    cy: surf.h,
+                    cx: surf.image.w,
+                    cy: surf.image.h,
                 };
                 let src_pt = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
@@ -1490,7 +1480,7 @@ impl Fade {
                     null_mut(),
                     &self.screen_pt,
                     &size,
-                    surf.dc,
+                    surf.image.dc,
                     &src_pt,
                     0,
                     &blend,
@@ -1952,51 +1942,15 @@ impl View {
         if win_dc.is_null() {
             return;
         }
-        let mem_dc = CreateCompatibleDC(win_dc);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_raw: *mut std::ffi::c_void = null_mut();
-        let bmp = if mem_dc.is_null() {
-            null_mut()
-        } else {
-            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_raw, null_mut(), 0)
-        };
+        let mut image = painting::Surface::default();
+        let ready = image.ensure(win_dc, w, h);
         ReleaseDC(self.hwnd, win_dc);
-        if mem_dc.is_null() || bmp.is_null() || bits_raw.is_null() {
-            if !bmp.is_null() {
-                DeleteObject(bmp);
-            }
-            if !mem_dc.is_null() {
-                DeleteDC(mem_dc);
-            }
-            return;
-        }
-        let old = SelectObject(mem_dc, bmp);
-        if old.is_null() || old as isize == -1 {
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            return;
-        }
-        if PrintWindow(self.hwnd, mem_dc, 3) == 0 {
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
+        if !ready || PrintWindow(self.hwnd, image.dc, 3) == 0 {
             return;
         }
         GdiFlush();
         let count = (w as usize).saturating_mul(h as usize);
-        let bits = bits_raw as *mut u32;
-        let dst_slice = std::slice::from_raw_parts_mut(bits, count);
+        let dst_slice = std::slice::from_raw_parts_mut(image.bits, count);
         for px in dst_slice {
             *px |= 0xFF00_0000;
         }
@@ -2021,9 +1975,6 @@ impl View {
         }
         let overlay = self.fade_overlay;
         if overlay.is_null() {
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
             return;
         }
         let size = SIZE { cx: w, cy: h };
@@ -2039,29 +1990,26 @@ impl View {
             null_mut(),
             &pt,
             &size,
-            mem_dc,
+            image.dc,
             &src_pt,
             0,
             &blend,
             ULW_ALPHA,
         ) == 0
         {
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
             return;
         }
+        let sc = scale.clamp(0.85, 2.0);
+        let feather_half = 16.0 * sc;
+        let ring_half = 12.0 * sc;
+        // Reserve the perimeter strip once instead of growing it on every wave.
+        let strip = (w as usize + h as usize) * 2 * (2.0 * feather_half).ceil() as usize;
         FADE_SURFACE.with_borrow_mut(|slot| {
             *slot = Some(FadeSurface {
                 overlay,
-                dc: mem_dc,
-                bmp,
-                old,
-                bits,
-                w,
-                h,
-                saved: Vec::new(),
-                bands: Vec::new(),
+                image,
+                saved: Vec::with_capacity(strip.min(count)),
+                bands: Vec::with_capacity(2 * h as usize),
             });
         });
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
@@ -2074,9 +2022,6 @@ impl View {
                 (dx * dx + dy * dy).sqrt()
             })
             .fold(1.0_f32, f32::max);
-        let sc = scale.clamp(0.85, 2.0);
-        let feather_half = (16.0 * sc).max(10.0);
-        let ring_half = (12.0 * sc).max(8.0);
         let start_r = -feather_half - ring_half;
         self.fade = Some(Fade {
             overlay,
@@ -4312,8 +4257,8 @@ mod tests {
                 if composite_fade {
                     FADE_SURFACE.with_borrow(|slot| {
                         if let Some(surf) = slot.as_ref() {
-                            if surf.w == w && surf.h == h && !surf.bits.is_null() {
-                                let fg = std::slice::from_raw_parts(surf.bits, count);
+                            if surf.image.w == w && surf.image.h == h {
+                                let fg = std::slice::from_raw_parts(surf.image.bits, count);
                                 for (i, &fpx) in fg.iter().enumerate() {
                                     let fa = (fpx >> 24) & 0xff;
                                     if fa == 0 {

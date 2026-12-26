@@ -3278,13 +3278,13 @@ unsafe fn label(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &str, align: u
 
 // Own the bitmap and its selection in the memory DC as a single resource.
 #[derive(Default)]
-struct Surface {
-    dc: HDC,
+pub(crate) struct Surface {
+    pub(crate) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    bits: *mut u32,
-    w: i32,
-    h: i32,
+    pub(crate) bits: *mut u32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Drop for Surface {
@@ -3344,7 +3344,7 @@ impl Surface {
         (!self.dc.is_null()).then_some(self.dc)
     }
 
-    unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> bool {
+    pub(crate) unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> bool {
         if (self.w, self.h) == (w, h) {
             return true;
         }
