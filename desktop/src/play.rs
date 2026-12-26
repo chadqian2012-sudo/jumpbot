@@ -79,7 +79,6 @@ struct Game<'a> {
     vision: &'a mut Vision,
     capturer: crate::platform::Capturer,
     raw_scratch: Frame,
-    clean_scratch: Frame,
     frame_scratch: Frame,
     mode: CaptureMode,
     frame_period: Duration,
@@ -265,10 +264,7 @@ impl Game<'_> {
         if !read(&mut self.raw_scratch)? {
             return Ok(None);
         }
-        let (_, rows) =
-            self.raw_scratch
-                .resized_for_recognition_into(self.c, &mut self.clean_scratch, out)?;
-        Ok(Some(rows))
+        self.raw_scratch.resize_capture_into(self.c, out).map(Some)
     }
     // Only consult the window's own pixels after repeated failed screen reads.
     // They can explain a missing pawn, but must never supply a jump target.
@@ -2088,7 +2084,6 @@ pub(crate) fn run(
         vision,
         capturer: Default::default(),
         raw_scratch: Frame::default(),
-        clean_scratch: Frame::default(),
         frame_scratch: Frame::default(),
         mode,
         frame_period: refresh_period(),
