@@ -3856,26 +3856,22 @@ fn find_target(
                 }
             }
         }
-        // A disconnected neck may be masked shut, while the cap and its
-        // grey mark stay intact. Check for sky across the narrowed stem.
+        // Locate the narrow neck once. The stem widens into its own shadow,
+        // so check for sky between solid rows down to the base of the block.
         let x = chosen.x.round() as usize;
         let r = gap / 2;
         if model == "ellipse" && bh > bw && wb.is_white_block && x > pad && x + pad + 1 < frame.width
             && bottom >= r && bottom + pad + r <= by + bh
         {
-            let exposed = |y, d: usize| [x - d, x + d].into_iter().all(|u| background(median(u, y), y));
-            let split = |y| [x - gap, x, x + gap].into_iter().all(|u| {
-                through_stem(median(u, y), y)
-                    && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
+            let neck = (bottom..bottom + pad).find(|&y| {
+                [x - pad, x + pad].into_iter().all(|u| background(median(u, y), y))
             });
-            // Check the neck row by row. From its foot follow the flaring
-            // stem only until a side merges with the neighbouring platform.
-            let foot = bottom + pad;
-            let side = (pad + r).min(x - 1).min(frame.width - x - 2);
-            if (bottom..foot).any(|y| exposed(y, pad) && split(y))
-                || exposed(foot - 1, pad)
-                    && (foot..by + bh - r).take_while(|&y| exposed(y, side)).any(split)
-            {
+            if neck.is_some_and(|start| (start..by + bh - r).any(|y| {
+                [x - gap, x, x + gap].into_iter().all(|u| {
+                    through_stem(median(u, y), y)
+                        && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
+                })
+            })) {
                 return Ok(TargetSelection::Ambiguous);
             }
         }
