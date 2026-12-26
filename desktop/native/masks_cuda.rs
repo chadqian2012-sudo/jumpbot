@@ -99,12 +99,14 @@ impl Cuda {
         Ok((cuda, name))
     }
 
-    pub(super) fn compute(
+    pub(super) fn compute_into(
         &mut self,
         f: &Frame,
         bg: &[u8],
         rows: [usize; 2],
-    ) -> Result<Pair, String> {
+        piece: &mut Vec<u8>,
+        block: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let _current = Current::push(&self.api, self.ctx)?;
         let api = &self.api;
         let n = f
@@ -173,16 +175,14 @@ impl Cuda {
                 ),
                 "cuLaunchKernel",
             )?;
-            let mut pair = (vec![0; n], vec![0; n]);
             check(
-                (api.cuMemcpyDtoH_v2)(pair.0.as_mut_ptr().cast(), output, n),
+                (api.cuMemcpyDtoH_v2)(host_mask(piece, n), output, n),
                 "cuMemcpyDtoH piece",
             )?;
             check(
-                (api.cuMemcpyDtoH_v2)(pair.1.as_mut_ptr().cast(), output + n as u64, n),
+                (api.cuMemcpyDtoH_v2)(host_mask(block, n), output + n as u64, n),
                 "cuMemcpyDtoH block",
-            )?;
-            Ok(pair)
+            )
         }
     }
 }
