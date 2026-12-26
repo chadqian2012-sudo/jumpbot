@@ -1967,8 +1967,8 @@ impl View {
         let sc = scale.clamp(0.85, 2.0);
         let feather_half = 16.0 * sc;
         let ring_half = 12.0 * sc;
-        // Reserve the perimeter strip once instead of growing it on every wave.
-        let strip = (w as usize + h as usize) * 2 * (2.0 * feather_half).ceil() as usize;
+        // The wave starts near the top right. Reserve one width and height of feathering.
+        let strip = (w as usize + h as usize) * (2.0 * feather_half).ceil() as usize;
         FADE_SURFACE.with_borrow_mut(|slot| {
             *slot = Some(FadeSurface {
                 overlay,
