@@ -4414,7 +4414,13 @@ impl DiagramBuffer {
     fn build_static_backdrop_1x(&mut self, px_w: i32, px_h: i32, c: Colors, stage_alert: bool) {
         let w_u = px_w as usize;
         let h_u = px_h as usize;
-        self.backdrop_1x.resize(w_u * h_u, 0);
+        self.backdrop_1x.clear();
+        // A notice animates the height by a few rows. Leave room for that motion
+        // on growth without doubling a full backdrop or zeroing pixels we replace.
+        let capacity = self.backdrop_1x.capacity();
+        if w_u * h_u > capacity {
+            self.backdrop_1x.reserve_exact((w_u * h_u).max(capacity + capacity / 8));
+        }
 
         let is_dark = is_dark_colors(c);
         // Studio cyclorama: recessed warm obsidian in dark mode, warm vellum-to-alabaster in light mode.
@@ -4468,7 +4474,6 @@ impl DiagramBuffer {
         for y in 0..h_u {
             let yi = y as i64;
             let row_bayer = (y & 3) * 4;
-            let row = &mut self.backdrop_1x[y * w_u..(y + 1) * w_u];
 
             let dy_s = yi - spot_cy;
             let sy_term = dy_s * dy_s * spot_inv_ry2;
@@ -4499,7 +4504,7 @@ impl DiagramBuffer {
             let base_g = (bg << 8) + (hg - bg) * upper_w;
             let base_b = (bb << 8) + (hb - bb) * upper_w;
 
-            for (x, dst) in row.iter_mut().enumerate() {
+            self.backdrop_1x.extend((0..w_u).map(|x| {
                 let xi = x as i64;
                 let mut r_q8 = base_r;
                 let mut g_q8 = base_g;
@@ -4544,8 +4549,8 @@ impl DiagramBuffer {
                 let rr = ((r_q8 + dither) >> 8).clamp(0, 255) as u32;
                 let gg = ((g_q8 + dither) >> 8).clamp(0, 255) as u32;
                 let bb_u = ((b_q8 + dither) >> 8).clamp(0, 255) as u32;
-                *dst = (rr << 16) | (gg << 8) | bb_u;
-            }
+                (rr << 16) | (gg << 8) | bb_u
+            }));
         }
 
         self.backdrop_key = Some(BackdropKey {
@@ -4603,8 +4608,8 @@ impl DiagramBuffer {
         let bloom_cy = (pawn_fy * px_h as f32).round() as i32;
         let bloom_rx = (px_w as f32 * 0.18).max(6.0);
         let bloom_ry = (px_h as f32 * 0.20).max(6.0);
-        let bloom_inv_rx2 = ((256.0 * 65536.0) / (bloom_rx * bloom_rx)).round().max(1.0) as i32;
-        let bloom_inv_ry2 = ((256.0 * 65536.0) / (bloom_ry * bloom_ry)).round().max(1.0) as i32;
+        let bloom_inv_rx2 = ((256.0 * 65536.0) / (bloom_rx * bloom_rx)).round() as i32;
+        let bloom_inv_ry2 = ((256.0 * 65536.0) / (bloom_ry * bloom_ry)).round() as i32;
         let bloom_rx_i = bloom_rx.ceil() as i32;
         let bloom_ry_i = bloom_ry.ceil() as i32;
 
