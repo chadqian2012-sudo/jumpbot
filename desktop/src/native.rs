@@ -465,9 +465,11 @@ unsafe fn post_coalesced_wake(parent: HWND) {
 }
 
 unsafe fn dismiss_fade_surface() {
-    // A hidden layered window keeps its last full-size bitmap.
     if let Some(surf) = FADE_SURFACE.with_borrow_mut(Option::take) {
-        DestroyWindow(surf.overlay);
+        // Keep the owned window stable for UI Automation. Release the bitmap between fades.
+        ShowWindow(surf.overlay, SW_HIDE);
+        let style = GetWindowLongW(surf.overlay, GWL_EXSTYLE);
+        SetWindowLongW(surf.overlay, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
     }
 }
 
@@ -1973,6 +1975,7 @@ fn sync_target_tile_size(
 
 struct View {
     hwnd: HWND,
+    fade_overlay: HWND,
     annotations: IAccPropServices,
     text: HashMap<Id, String>,
     log_sequence: u64,
@@ -2029,6 +2032,7 @@ impl View {
         };
         let v = Self {
             hwnd,
+            fade_overlay: null_mut(),
             annotations,
             text: HashMap::new(),
             log_sequence: 0,
@@ -2405,25 +2409,30 @@ impl View {
 
         let mut pt = POINT { x: 0, y: 0 };
         ClientToScreen(self.hwnd, &mut pt);
-        let overlay = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            w!("JumpBotFade"),
-            w!(""),
-            WS_POPUP,
-            pt.x,
-            pt.y,
-            w,
-            h,
-            self.hwnd,
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        if self.fade_overlay.is_null() {
+            self.fade_overlay = CreateWindowExW(
+                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("JumpBotFade"),
+                w!(""),
+                WS_POPUP,
+                pt.x,
+                pt.y,
+                w,
+                h,
+                self.hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+        }
+        let overlay = self.fade_overlay;
         if overlay.is_null() {
             return;
         }
+        let style = GetWindowLongW(overlay, GWL_EXSTYLE);
+        SetWindowLongW(overlay, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
         if !present_fade(overlay, image.dc, SIZE { cx: w, cy: h }, &pt) {
-            DestroyWindow(overlay);
+            SetWindowLongW(overlay, GWL_EXSTYLE, style);
             return;
         }
         let sc = scale.clamp(0.85, 2.0);
@@ -4060,6 +4069,10 @@ impl Drop for View {
     fn drop(&mut self) {
         unsafe {
             self.end_fade();
+            if !self.fade_overlay.is_null() {
+                DestroyWindow(self.fade_overlay);
+                self.fade_overlay = null_mut();
+            }
             for &(id, _) in IDS {
                 let h = self.child(id);
                 if !h.is_null() {
@@ -5231,9 +5244,8 @@ mod tests {
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
             v.start_fade(None);
-            let overlay = FADE_SURFACE.with_borrow(|s| s.as_ref().map(|s| s.overlay));
-            if let Some(overlay) = overlay {
-                ShowWindow(overlay, SW_HIDE);
+            if !v.fade_overlay.is_null() {
+                ShowWindow(v.fade_overlay, SW_HIDE);
             }
             v.dark = true;
             v.apply_theme();
