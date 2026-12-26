@@ -1879,11 +1879,13 @@ fn find_dot_on_mask(
             if a == b || (y + 1..y + bh - 1).any(|v| (v - 1..=v + 1).all(|j| hit(edge, j))) {
                 continue;
             }
-            // A second half-pixel needs a lone spur and balanced polar chords.
+            // A second half-pixel needs a lone spur and both end rows filled
+            // across half the corrected diameter, balanced to a raster pixel.
             if !marker_size(rx - 0.5, ry, scale, slope) {
                 let chord = |v| (l..=r).filter(|&u| hit(u, v)).count();
+                let (top, bottom) = (chord(y), chord(y + bh - 1));
                 if a.min(b) != 1 || height(if a < b { l + 1 } else { r - 1 }) >= a.max(b)
-                    || chord(y) != chord(y + bh - 1)
+                    || (top.min(bottom) as f64) < rx - 1. || top.abs_diff(bottom) > 1
                 {
                     continue;
                 }
@@ -2768,6 +2770,7 @@ fn find_target(
     let (w, h) = (frame.width as f64, frame.height as f64);
     let scale_x = w / 553.0;
     let scale_y = h / 1050.0;
+    let neutral = |[b, g, r]: [u8; 3]| b.max(g).max(r) - b.min(g).min(r) <= 2;
     let mut block_mask_packed =
         Mask::from_pixels_into(block_mask, frame.width, frame.height, scratch.block_bits);
     let mut piece_mask_packed =
@@ -3132,8 +3135,7 @@ fn find_target(
                 for row in top..top + rows {
                     for x in left..left + cols {
                         let p = pixel(x as usize, row as usize);
-                        let lo = *p.iter().min().unwrap();
-                        mask.push(u8::from(lo >= 245 && p.iter().all(|&v| v - lo <= 2)));
+                        mask.push(u8::from(neutral(p) && p.into_iter().all(|v| v >= 245)));
                     }
                 }
                 let disc = Mask::from_pixels_into(mask, cols as usize, rows as usize, scratch.block_bits);
@@ -3155,11 +3157,12 @@ fn find_target(
                     && filled_ellipse(regions.labels, cols as usize, id, [l, t, w, h], mx, my)
                     // Follow the neutral material from the face into the stem.
                     // Sampling only below the fitted rim misses a sliced-off rim.
+                    && x as usize > gap && (x as usize) + gap + 1 < frame.width
                     && bottom + 2 * gap <= frame.height && (y as usize..bottom + 2 * gap).all(|row| {
                         let bg = row_bg_bgr_at(frame, row_bg, row);
                         let supported = |xx| {
                             let p = median_pixel(frame, xx, row);
-                            bg_dist(p, bg) > 6 && p.iter().max().unwrap() - p.iter().min().unwrap() <= 2
+                            neutral(p) && bg_dist(p, bg) > 6
                         };
                         let x = x as usize;
                         supported(x) && (supported(x - gap) || supported(x + gap))
