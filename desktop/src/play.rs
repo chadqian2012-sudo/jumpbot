@@ -91,6 +91,14 @@ impl Game<'_> {
     fn report(&mut self, phase: &str, fields: Value) {
         merge(&mut self.status, fields);
         merge(&mut self.status, self.ctl.status(self.round_start, phase));
+        // A pause can supersede "landing" after the press was sent. Keep that
+        // one destination, never a preview interrupted before the press.
+        if phase != "landing"
+            && (self.status["state"] != "acquiring" || self.status["game_state"] != "playing")
+        {
+            self.status["target_shape"] = Value::Null;
+            self.status["target_size_ratio"] = Value::Null;
+        }
         self.status["mask_backend"] = json!(self.vision.backend());
         self.status["updated_at"] = json!(chrono::Local::now().timestamp_millis() as f64 / 1000.);
         self.status["updated_monotonic_s"] = json!(monotonic_seconds());
@@ -1435,11 +1443,30 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             "playing"
         };
-        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":game_state,"stop_reason":"","score":records.prev,"streak":records.streak}));
+        let pair = pair.filter(|_| !stale);
+        let shape = pair.map(|_| {
+            use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
+            if game.vision.last_target_diag().is_some_and(|diag| {
+                diag.top_face_model == "ellipse"
+                    || matches!(diag.special_kind, Some(SilverPillar | MedicineBottle))
+            }) {
+                "round"
+            } else {
+                "square"
+            }
+        });
+        let size = pair
+            .map(|(_, t)| t.top_width / f.width as f64)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.);
+        game.report("acquiring", json!({
+            "piece_source": d.piece.as_ref().map(|p| p.source),
+            "piece_shape_score": d.piece.as_ref().map(|p| p.shape_score),
+            "game_state": game_state, "stop_reason": "", "score": records.prev, "streak": records.streak,
+            "target_shape": shape, "target_size_ratio": size
+        }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
-        let pair = pair.filter(|_| !stale);
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
