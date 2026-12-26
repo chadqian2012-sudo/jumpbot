@@ -91,6 +91,14 @@ impl Game<'_> {
     fn report(&mut self, phase: &str, fields: Value) {
         merge(&mut self.status, fields);
         merge(&mut self.status, self.ctl.status(self.round_start, phase));
+        // A pause can supersede "landing" after the press was sent. Keep that
+        // one destination, never a preview interrupted before the press.
+        if phase != "landing"
+            && (self.status["state"] != "acquiring" || self.status["game_state"] != "playing")
+        {
+            self.status["target_shape"] = Value::Null;
+            self.status["target_size_ratio"] = Value::Null;
+        }
         self.status["mask_backend"] = json!(self.vision.backend());
         self.status["updated_at"] = json!(chrono::Local::now().timestamp_millis() as f64 / 1000.);
         self.status["updated_monotonic_s"] = json!(monotonic_seconds());
@@ -166,6 +174,10 @@ impl Game<'_> {
                 let foreground = self.o.background
                     || w.is_foreground()
                     || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
+                if same.is_none() {
+                    self.status["score"] = Value::Null;
+                    self.status["streak"] = 0.into();
+                }
                 if arrived || (foreground && same.is_none()) {
                     self.observed_window = Some((g, w.clone()));
                 }
@@ -227,11 +239,30 @@ impl Game<'_> {
         &mut self,
         w: &Window,
         out: &mut Frame,
+        current: impl Fn(&Controls) -> bool,
     ) -> Result<Option<CaptureRows>> {
+        let mut read = |dst: &mut Frame| {
+            if self.mode == CaptureMode::Screen {
+                return self.capturer.capture_into(w, self.mode, dst);
+            }
+            if !current(&self.ctl) {
+                return Ok(false);
+            }
+            let Some(frame) = self
+                .capturer
+                .print_frame(w, Some(std::mem::take(dst)), || {
+                    current(&self.ctl) && (self.o.background || w.is_foreground())
+                })?
+            else {
+                return Ok(false);
+            };
+            *dst = frame;
+            Ok(true)
+        };
         if let Some(rows) = CaptureRows::native(self.c, w.width(), w.height()) {
-            return Ok(self.capturer.capture_into(w, self.mode, out)?.then_some(rows));
+            return Ok(read(out)?.then_some(rows));
         }
-        if !self.capturer.capture_into(w, self.mode, &mut self.raw_scratch)? {
+        if !read(&mut self.raw_scratch)? {
             return Ok(None);
         }
         let (_, rows) =
@@ -363,8 +394,12 @@ impl Game<'_> {
         w: &Window,
         frame: &mut Frame,
         previous: Option<i32>,
+        g: u64,
+        in_time: impl Fn() -> bool,
     ) -> Option<LandingReadout> {
-        let readout = match self.recognition_frame_into(w, frame) {
+        let readout = match self
+            .recognition_frame_into(w, frame, |ctl| in_time() && ctl.guard(g, true).is_ok())
+        {
             Ok(Some(rows)) => self
                 .landing_readout(frame, rows.outline_cleaned(), previous, None)
                 .unwrap_or(LandingReadout::Unclear),
@@ -398,6 +433,9 @@ impl Game<'_> {
                 .max(self.frame_period)
                 .min(until.saturating_duration_since(start));
         }
+        // A pause may still finish the first foreground observation of a sent jump.
+        let can_finish =
+            || reference_deadline.is_none() && start.elapsed() < timeout && w.is_foreground();
         let mut last_score = None;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
@@ -409,7 +447,7 @@ impl Game<'_> {
                 if self.status["state"] != "pausing" {
                     self.report("pausing", json!({}))
                 }
-                if reference_deadline.is_some() || retry || !w.is_foreground() {
+                if !can_finish() {
                     return Ok(Some(outcome));
                 }
             }
@@ -421,10 +459,18 @@ impl Game<'_> {
             if let Some(prior) = outcome.detect.take() {
                 *scratch = prior;
             }
-            let rows = match self.recognition_frame_into(w, &mut frame) {
+            let rows = match self.recognition_frame_into(w, &mut frame, |ctl| {
+                start.elapsed() < deadline
+                    && (ctl.generation() == g || can_finish())
+                    && !ctl.state().stopped
+            }) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
                     self.frame_scratch = frame;
+                    // A cancelled print need not mean a changed window. Check it below.
+                    if self.mode == CaptureMode::PrintWindow {
+                        break;
+                    }
                     return Ok(None);
                 }
                 Err(reason) => {
@@ -525,7 +571,7 @@ impl Game<'_> {
                     break;
                 }
                 // The landing is already confirmed. A missing HUD sample cannot undo it.
-                match self.reread_landing(w, &mut reread, floor) {
+                match self.reread_landing(w, &mut reread, floor, g, || start.elapsed() < deadline) {
                     None => {
                         outcome.settled = false;
                         break;
@@ -772,9 +818,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     };
     let g = game.ctl.generation();
     let mut w = find()?;
-    let raw_frame = |w: &Window| {
-        w.capture(game.mode)?
-            .ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
+    let raw_frame = |game: &mut Game<'_>, w: &Window| {
+        let raw = if game.mode == CaptureMode::PrintWindow {
+            game.capturer
+                .print_frame(w, None, || game.ctl.guard(g, true).is_ok())?
+        } else {
+            w.capture(game.mode)?
+        };
+        raw.ok_or_else(|| "客户区已变化，取消本次诊断".to_string())
     };
     let activate = !o.dry_run && !o.no_activate && !o.background;
     if activate {
@@ -787,7 +838,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
     if let Some(xy) = &o.click_xy {
         let (x, y) = xy.split_once(',').ok_or("click-xy 需要两个比例")?;
         drop(game.ctl.guard(g, true)?);
-        let frame = raw_frame(&w)?.for_recognition(cfg)?;
+        let frame = raw_frame(game, &w)?.for_recognition(cfg)?;
         if frame.is_solid_color()
             || frame.has_dark_center(cfg)
             || matches!(
@@ -831,7 +882,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
             }
             w = fresh;
         }
-        let raw = raw_frame(&w)?;
+        let raw = raw_frame(game, &w)?;
         if o.dry_run || jump {
             let (mut f, f_rows) = raw.mapped_for_recognition(cfg)?;
             let mut d = game
@@ -851,7 +902,7 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
                 game.ctl
                     .sleep(g, ms(cfg.f("acquire_poll_ms")).max(game.frame_period));
                 drop(game.ctl.guard(g, true)?);
-                let (next_f, next_rows) = raw_frame(&w)?.mapped_for_recognition(cfg)?;
+                let (next_f, next_rows) = raw_frame(game, &w)?.mapped_for_recognition(cfg)?;
                 f = next_f;
                 d = game
                     .vision
@@ -1283,7 +1334,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             eprintln!("已有 90 秒未完成一跳，请查看当前状态。");
             warned = true;
         }
-        let rows = match game.recognition_frame_into(&w, &mut f) {
+        let rows = match game.recognition_frame_into(&w, &mut f, |ctl| {
+            ctl.clock() < active_until && ctl.guard(g, true).is_ok()
+        }) {
             Ok(Some(rows)) => rows,
             Ok(None) => continue,
             Err(reason) => {
@@ -1435,11 +1488,31 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         } else {
             "playing"
         };
-        game.report("acquiring",json!({"piece_source":d.piece.as_ref().map(|p|p.source),"piece_shape_score":d.piece.as_ref().map(|p|p.shape_score),"game_state":game_state,"stop_reason":"","score":records.prev,"streak":records.streak}));
+        let pair = pair.filter(|_| !stale);
+        let shape = pair.map(|_| {
+            use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
+            if game.vision.last_target_diag().is_some_and(|diag| {
+                // Only recovered caps use "center-dot". Other marked tiles retain their face model.
+                matches!(diag.top_face_model, "ellipse" | "center-dot")
+                    || matches!(diag.special_kind, Some(SilverPillar | MedicineBottle))
+            }) {
+                "round"
+            } else {
+                "square"
+            }
+        });
+        let size = pair
+            .map(|(_, t)| t.top_width / f.width as f64)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.);
+        game.report("acquiring", json!({
+            "piece_source": d.piece.as_ref().map(|p| p.source),
+            "piece_shape_score": d.piece.as_ref().map(|p| p.shape_score),
+            "game_state": game_state, "stop_reason": "", "score": records.prev, "streak": records.streak,
+            "target_shape": shape, "target_size_ratio": size
+        }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
         let k_before = k;
-        let pair = pair.filter(|_| !stale);
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
@@ -1744,6 +1817,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         let mut dwell_started = None;
         let mut dwell_reread = Frame::default();
+        let dwell_budget = ms(2800.).min(active_until.saturating_sub(game.ctl.clock()));
         let (intermediate_base_score, dead_dwell_frame) = run_bonus_dwell(
             expected_bonus,
             center_cap,
@@ -1751,18 +1825,20 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             &mut landed.settled,
             &mut landed.score,
             pre_score,
-            ms(2800.).min(active_until.saturating_sub(game.ctl.clock())),
+            dwell_budget,
             ms(150.),
             |step| {
                 if game.ctl.guard(g, true).is_err() {
                     return DwellPoll::Stop;
                 }
-                dwell_started.get_or_insert_with(Instant::now);
+                let start = *dwell_started.get_or_insert_with(Instant::now);
                 game.ctl.sleep(g, step);
                 if game.ctl.guard(g, true).is_err() {
                     return DwellPoll::Stop;
                 }
-                match game.reread_landing(&w, &mut dwell_reread, floor) {
+                match game.reread_landing(&w, &mut dwell_reread, floor, g, || {
+                    start.elapsed() < dwell_budget
+                }) {
                     Some(LandingReadout::Dead) => {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }

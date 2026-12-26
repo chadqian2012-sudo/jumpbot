@@ -566,10 +566,7 @@ fn candidate_box(cand: &DotCandidateDiag) -> [i32; 4] {
     [bx, by, bw, bh]
 }
 
-pub(crate) fn annotate_before_frame(before: &Frame, report: &JumpDiagReport) -> Result<Frame> {
-    if !before.valid() {
-        return Err("diag_bundle: invalid before frame".into());
-    }
+fn annotate_before_frame(before: &Frame, report: &JumpDiagReport) -> Frame {
     let mut out = before.clone();
     let (w, h) = (out.width, out.height);
     let buf = &mut out.bgr;
@@ -736,13 +733,10 @@ pub(crate) fn annotate_before_frame(before: &Frame, report: &JumpDiagReport) -> 
         draw_text_5x7(buf, w, h, (bx + 3, by + 2), &badge_text, badge_fg, 1);
     }
 
-    Ok(out)
+    out
 }
 
-pub(crate) fn annotate_after_frame(after: &Frame, report: &JumpDiagReport) -> Result<Frame> {
-    if !after.valid() {
-        return Err("diag_bundle: invalid after frame".into());
-    }
+fn annotate_after_frame(after: &Frame, report: &JumpDiagReport) -> Frame {
     let mut out = after.clone();
     let (w, h) = (out.width, out.height);
     let buf = &mut out.bgr;
@@ -799,7 +793,7 @@ pub(crate) fn annotate_after_frame(after: &Frame, report: &JumpDiagReport) -> Re
         draw_text_5x7(buf, w, h, (4, 4), &header, COL_WHITE, 1);
     }
 
-    Ok(out)
+    out
 }
 
 pub(crate) fn export_diag_bundle(
@@ -813,10 +807,8 @@ pub(crate) fn export_diag_bundle(
     if !before.valid() {
         return Err("diag_bundle: invalid before frame".into());
     }
-    if let Some(af) = after {
-        if !af.valid() {
-            return Err("diag_bundle: invalid after frame".into());
-        }
+    if after.is_some_and(|af| !af.valid()) {
+        return Err("diag_bundle: invalid after frame".into());
     }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
@@ -824,13 +816,11 @@ pub(crate) fn export_diag_bundle(
     let before_png = dir.join(format!("{stem}_diag_before.png"));
     let json_path = dir.join(format!("{stem}_diag.json"));
 
-    let annotated_before = annotate_before_frame(before, report)?;
-    annotated_before.write(&before_png)?;
+    annotate_before_frame(before, report).write_owned(&before_png)?;
 
     let after_png = if let Some(af) = after {
         let path = dir.join(format!("{stem}_diag_after.png"));
-        let annotated_after = annotate_after_frame(af, report)?;
-        annotated_after.write(&path)?;
+        annotate_after_frame(af, report).write_owned(&path)?;
         Some(path)
     } else {
         None

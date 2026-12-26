@@ -148,7 +148,7 @@ pub fn run() -> Result<()> {
                 println!("{row}");
                 if let Some(dir) = &o.out_dir {
                     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                    annotated(&capture, &d).write(&dir.join(format!(
+                    annotated(&capture, &d).write_owned(&dir.join(format!(
                         "{}_annotated.png",
                         path.file_stem().unwrap_or_default().to_string_lossy()
                     )))?;

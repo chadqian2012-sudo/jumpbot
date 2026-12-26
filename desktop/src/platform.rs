@@ -851,14 +851,67 @@ impl Drop for ReusableSurface {
 }
 
 pub(crate) type Reference = mpsc::Receiver<Option<Frame>>;
+type PrintJob = (Window, Option<Frame>, mpsc::Sender<Result<Option<Frame>>>);
 
 #[derive(Default)]
 pub(crate) struct Capturer {
     surface: Option<ReusableSurface>,
     reference: Option<Weak<mpsc::Sender<Option<Frame>>>>,
+    printer: Option<mpsc::SyncSender<PrintJob>>,
 }
 
 impl Capturer {
+    /// Explicit window capture may block in the owner. Keep the DC on one worker,
+    /// never queue behind a stale read, and let each caller own only its reply.
+    pub(crate) fn print_frame(
+        &mut self,
+        window: &Window,
+        buffer: Option<Frame>,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<Frame>> {
+        use mpsc::{RecvTimeoutError, TrySendError};
+        let (reply, receive) = mpsc::channel();
+        let request = (window.clone(), buffer, reply);
+        let mut waiting = if self.printer.is_some() {
+            Some(request)
+        } else {
+            let (send, jobs) = mpsc::sync_channel(0);
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut capture = Self::default();
+                    for (w, buffer, reply) in std::iter::once(request).chain(jobs) {
+                        let result = match buffer {
+                            Some(mut frame) => capture
+                                .capture_into(&w, CaptureMode::PrintWindow, &mut frame)
+                                .map(|ok| ok.then_some(frame)),
+                            None => w.capture(CaptureMode::PrintWindow),
+                        };
+                        let _ = reply.send(result);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            self.printer = Some(send);
+            None
+        };
+        loop {
+            if let Some(job) = waiting.take() {
+                match self.printer.as_ref().unwrap().try_send(job) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(job)) => waiting = Some(job),
+                    Err(TrySendError::Disconnected(_)) => break,
+                }
+            }
+            match receive.recv_timeout(Duration::from_millis(15)) {
+                _ if !current() || !window.still_current()? => return Ok(None),
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        self.printer = None;
+        Err("窗口截图线程已退出".into())
+    }
+
     /// PrintWindow runs synchronously inside the window owner. An unresponsive
     /// foreign window must not stall the foreground controls or pile up requests.
     pub(crate) fn reference_frame(

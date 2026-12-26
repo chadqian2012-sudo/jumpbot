@@ -1512,7 +1512,8 @@ fn filled_ellipse(
             })
         })
     };
-    matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
+    let (mx, my) = (f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5);
+    matches(mx, my) || ((cx, cy) != (mx, my) && matches(cx, cy))
 }
 
 // Recover the footprint lost when a neutral disc is resampled onto a colored face.
@@ -2757,6 +2758,7 @@ fn find_target(
         pixel(x, y).iter().zip(row_bg_bgr_at(frame, row_bg, y)).all(|(&v, bg)| v > bg)
     };
     let mut origin = None;
+    let mut bright_tip = None;
     let mut candidates = Vec::new();
     for (id, &stats) in parts.stats.iter().enumerate().skip(1) {
         let [mut bx, mut by, mut bw, mut bh, mut area] = stats;
@@ -2859,14 +2861,19 @@ fn find_target(
                         let inset = usize::from(r - l >= 2);
                         halo = halo && (l + inset..=r - inset).all(|x| brighter(x, y));
                         removed += (r - l + 1) as i32;
-                    } else if !near(l) && !near(r) && tip.is_none() && !brighter((l + r) / 2, y) {
+                    } else if !near(l) && !near(r) && tip.is_none() {
                         tip = Some((l, r));
                     } else {
                         break 'rows;
                     }
                 }
                 if let Some((l, r)) = tip {
-                    if removed > 0 && (i > 0 || halo) {
+                    let x = (l + r) / 2;
+                    if brighter(x, y) {
+                        // Never peel a possible halo. Revisit only a separate lower tip
+                        // if no ordinary target or isolated column can be found.
+                        bright_tip = (i > 0).then_some((x, y));
+                    } else if removed > 0 && (i > 0 || halo) {
                         mask = &mut mask[i * parts.width..];
                         mask[..l].fill(0);
                         mask[r + 1..parts.width].fill(0);
@@ -3054,9 +3061,11 @@ fn find_target(
             })
         });
         let mut pedestal = None;
-        if let Some(mut face) = faces.next().filter(|_| faces.next().is_none()) {
+        if let Some(mut face) = faces.next() {
             let radius = (0.5 * face.top_width).min(cfg.f("center_dot_max_offset_px") * scale_x);
-            if radius > 0.0 && !classify_white_block(frame, &face, row_bg, cfg).is_white_block {
+            if faces.next().is_none() && radius > 0.0
+                && !classify_white_block(frame, &face, row_bg, cfg).is_white_block
+            {
                 // A glare or an off-center decoration must not promote a sparse column.
                 // Confirm the ink disc and its local contrast at the fitted face center.
                 if let Some((bx, by, _)) = find_dot_near(frame, face.x, face.y, radius, cfg)? {
@@ -3070,6 +3079,54 @@ fn find_target(
                         (face.x, face.y, face.dot) = (dot.0, dot.1, Some(dot));
                         pedestal = Some(face);
                     }
+                }
+            }
+        } else if let Some((col, tip)) = bright_tip {
+            // The stem can touch the pawn's platform. Require a complete grey
+            // mark on the jump axis, enclosed by a separate solid white disc.
+            let cx = col as f64;
+            let cy = piece.y - (cx - piece.x).abs() * slope;
+            let radius = cfg.f("center_dot_max_offset_px") * scale_x;
+            let query = DotQuery {
+                cx, cy, radius: radius.min(18. * scale_x), ink: DotInk::OnFace { blend_floor: None },
+            };
+            if let Some((dot, [left, top, cols, rows])) = find_dot_if(
+                frame, query, cfg, scratch.region, scratch.dot_mask,
+                |x, y| (x - cx).hypot(y - cy) <= gap as f64 && reachable(x, y),
+            )?.zip(dot_roi_bounds(frame, cx, cy, radius)) {
+                let mask = &mut *scratch.dot_mask;
+                mask.clear();
+                for row in top..top + rows {
+                    for x in left..left + cols {
+                        let p = pixel(x as usize, row as usize);
+                        let lo = *p.iter().min().unwrap();
+                        mask.push(u8::from(lo >= 245 && p.iter().all(|&v| v - lo <= 2)));
+                    }
+                }
+                let disc = Mask::from_pixels_into(mask, cols as usize, rows as usize, scratch.block_bits);
+                let regions = disc.regions_with(scratch.region);
+                disc.recycle(scratch.block_bits);
+                let x = dot.0.round() as i32;
+                let y = dot.1.round() as i32;
+                let id = regions.labels[((y - top) * cols + x - left) as usize];
+                let [l, t, w, h, area] = regions.stats[id as usize];
+                let mx = f64::from(l) + f64::from(w - 1) * 0.5;
+                let my = f64::from(t) + f64::from(h - 1) * 0.5;
+                let bottom = (top + t + h) as usize;
+                if l > 0 && t > 0 && l + w < cols && t + h < rows
+                    && f64::from(w) >= cfg.f("center_dot_min_block_width") * scale_x
+                    && (f64::from(h) - f64::from(w) * slope).abs() <= 2.
+                    && tip.abs_diff((top + t) as usize) <= gap
+                    && (mx + f64::from(left) - dot.0).hypot(my + f64::from(top) - dot.1) <= 3. * scale_x
+                    && filled_ellipse(regions.labels, cols as usize, id, [l, t, w, h], mx, my)
+                    && bottom + gap < frame.height && (bottom..=bottom + gap).all(|row| {
+                        bg_dist(median_pixel(frame, x as usize, row), row_bg_bgr_at(frame, row_bg, row)) > 6
+                    })
+                {
+                    pedestal = Some(Block {
+                        x: dot.0, y: dot.1, dot: Some(dot), area, bbox: [left + l, top + t, w, h],
+                        top_y: f64::from(top + t), top_width: f64::from(w),
+                    });
                 }
             }
         }
@@ -4055,7 +4112,7 @@ impl BottleView {
             let radius = (width / 2.).ceil() as usize + 3;
             let pixels = frame.bgr.as_chunks::<3>().0;
             let mut edges = [0.; BOTTLE_ROWS * 2];
-            for (i, pair) in edges.chunks_exact_mut(2).enumerate() {
+            for (i, pair) in edges.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let y = cy.checked_sub(BOTTLE_ROWS / 2)? + i;
                 let start = y * frame.width;
                 let row = pixels.get(start..start + frame.width)?;
@@ -5432,7 +5489,7 @@ mod tests {
             vision.reset_prior();
             let aim = vision.detect(&joined).unwrap().target.expect("second apex");
             assert!(aim.dot.is_some() && points_close((aim.x, aim.y), (x, 539.), 1.));
-            for row in joined.bgr.chunks_exact_mut(553 * 3).skip(546).take(5) {
+            for row in joined.bgr.chunks_exact_mut(joined.width * 3).skip(546).take(5) {
                 row.as_chunks_mut::<3>().0[x as usize - 8..=x as usize + 8].fill(bg);
             }
             vision.reset_prior();

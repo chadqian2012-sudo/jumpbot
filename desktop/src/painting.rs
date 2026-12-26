@@ -1,13 +1,15 @@
 //! Parent surface and owner-drawn controls. All geometry is in logical pixels.
 use crate::{
     console::{
-        activity_header_layout, controls_layout, metrics_body_layout, parse_shortcuts,
-        status_header_layout, ActivityHeaderLayout, ControlsLayout, Jump, LogicalRect,
-        MetricsBodyLayout, NoticeTone, Pose, StatusHeaderLayout,
+        activity_header_layout, controls_layout, metrics_body_layout, parse_jump_log,
+        parse_shortcuts, status_header_layout, ActivityHeaderLayout, BlockShape, ControlsLayout,
+        Jump, JumpSample, LogicalRect, MetricsBodyLayout, NoticeTone, ParsedJumpLog, Pose, StatusHeaderLayout,
+        TileSpecs, CADENCE_HISTORY_CAP, MAX_BLOCK_REL_SIZE, MIN_BLOCK_REL_SIZE,
     },
     motion::{
-        breath_wave, charge_coil, ease_in_out_cubic, ease_out_cubic, impact_ring_curve,
-        rubber_band, safe_powf, smootherstep, spring_curve, Roller, Slot, Spring, Spring2D,
+        breath_wave, charge_coil, ease_out_cubic, impact_ring_curve, platform_rise_curve,
+        ribbon_retract_alpha, rubber_band, safe_powf, scroll_rubber_band, smootherstep,
+        spring_curve, volume_squash_scale, Roller, Slot, Spring, Spring2D,
     },
     native::{wide, Id},
 };
@@ -317,7 +319,94 @@ impl Layout {
         self.pixels(self.diagram())
     }
     pub fn top_stripe_pixels(self) -> RECT {
-        self.pixels(rect(0, 0, self.w + 2, 3))
+        self.pixels(rect(0, 0, self.w + 2, 4))
+    }
+    pub fn top_pill_pixels(self) -> RECT {
+        self.pixels(rect(192, 13, 98, 30))
+    }
+    fn card_logical_rect(self, idx: usize) -> RECT {
+        let left_split = self.position(Divider::LeftRow);
+        let right_split = self.position(Divider::RightRow);
+        let right_width = self.w - self.right() - 24;
+        match idx {
+            0 => rect(24, self.top, self.left(), left_split - self.top - 10),
+            1 => rect(
+                self.right(),
+                self.top,
+                right_width,
+                right_split - self.top - 10,
+            ),
+            2 => rect(24, left_split + 12, self.left(), self.h - left_split - 36),
+            3 => rect(
+                self.right(),
+                right_split + 12,
+                right_width,
+                self.h - right_split - 36,
+            ),
+            _ => RECT::default(),
+        }
+    }
+    pub fn card_index_at(self, x: i32, y: i32) -> Option<usize> {
+        (0..4).find(|&idx| {
+            let r = self.pixels(self.card_logical_rect(idx));
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        })
+    }
+    pub fn card_frame_dirty_rects(self, idx: usize) -> [RECT; 4] {
+        if idx >= 4 {
+            return [RECT::default(); 4];
+        }
+        let c = self.pixels(self.card_logical_rect(idx));
+        let t = self.px(3).max(3);
+        [
+            RECT {
+                left: c.left,
+                top: c.top,
+                right: c.right,
+                bottom: (c.top + t).min(c.bottom),
+            },
+            RECT {
+                left: c.left,
+                top: (c.bottom - t).max(c.top),
+                right: c.right,
+                bottom: c.bottom + 3,
+            },
+            RECT {
+                left: c.left,
+                top: c.top,
+                right: (c.left + t).min(c.right),
+                bottom: c.bottom,
+            },
+            RECT {
+                left: (c.right - t).max(c.left),
+                top: c.top,
+                right: c.right,
+                bottom: c.bottom,
+            },
+        ]
+    }
+    pub fn sparkline_pixels(self) -> RECT {
+        self.pixels_logical(self.metrics_layout().sparkline)
+    }
+    pub fn metric_row_pixels(self, row_idx: usize) -> RECT {
+        if row_idx >= 4 {
+            return RECT::default();
+        }
+        let ml = self.metrics_layout();
+        let right_width = self.w - self.right() - 24;
+        let row_top = ml.rows_top + row_idx as i32 * ml.row_step;
+        self.pixels(rect(
+            self.right() + 14,
+            row_top + 1,
+            (right_width - 28).max(4),
+            (ml.row_step - 2).max(16),
+        ))
+    }
+    pub fn metric_row_at(self, x: i32, y: i32) -> Option<usize> {
+        (0..4).find(|&idx| {
+            let r = self.metric_row_pixels(idx);
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        })
     }
     pub fn entry_bar_pixels(self) -> [RECT; 6] {
         let left_split = self.position(Divider::LeftRow);
@@ -383,7 +472,7 @@ impl Layout {
         use Id::*;
         let Self { w, .. } = self;
         let b = match id {
-            Theme => rect(w - 140, 11, 116, 32),
+            Theme => rect(w - 158, 11, 134, 32),
             Shortcuts => rect(w - 336, 91, 312, 32),
             Notice => rect(24, 138, w - 48, 32),
             Phase => logical_rect(self.status_layout().phase_badge),
@@ -671,6 +760,23 @@ impl LogTone {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CadenceBar {
+    pub height: Spring,
+    pub bullseye: bool,
+    pub dead: bool,
+}
+
+impl Default for CadenceBar {
+    fn default() -> Self {
+        Self {
+            height: Spring::pop(0.0),
+            bullseye: false,
+            dead: false,
+        }
+    }
+}
+
 pub struct Scene {
     pub layout: Layout,
     pub colors: Colors,
@@ -722,9 +828,29 @@ pub struct Scene {
     pub footer_telemetry: String,
     pub conn_pulse_active: bool,
     pub stage_alert: bool,
+    pub card_hover: [Spring; 4],
+    pub hovered_card: Option<usize>,
+    pub hovered_metric_row: Option<usize>,
+    pub metric_row_flash: [Spring; 4],
+    pub cadence_bars: [CadenceBar; CADENCE_HISTORY_CAP],
+    pub cadence_len: usize,
+    pub cadence_seq: u64,
+    pub last_sample: JumpSample,
+    pub sparkline_flash: Spring,
+    pub combo_sheen: Spring,
+    pub phase_pill_w: Spring,
+    pub phase_prev_text: String,
+    pub ledger_scroll: Spring,
+    pub ledger_sb_alpha: Spring,
+    pub ledger_sb_hover: Spring,
+    pub ledger_sb_dragging: bool,
+    pub tile_specs: TileSpecs,
+    pub target_spec_tile: i32,
+    pub target_size_spring: Spring,
 }
 thread_local! {pub static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};}
 pub const ENTRY_DURATION: Duration = Duration::from_millis(540);
+pub const LOG_ENTRY_DURATION: Duration = Duration::from_millis(300);
 fn animation_frame(
     motion: bool,
     now: Instant,
@@ -790,9 +916,42 @@ fn charge_kinetics(motion: bool, charge_t: f32, hold_s: f32, phase_s: f32) -> (f
     let pulse = breath_wave(phase_s, 1.25);
     let coil = charge_coil(hold_s);
     let crouch = charge_t * (0.17 * coil + 0.02 * pulse * coil);
-    let lean = charge_t * coil * 0.08;
-    let tile_comp = charge_t * coil * 1.5;
-    (pulse, crouch, lean, tile_comp)
+    let lean = charge_t * coil * 0.11;
+    let tile_comp_norm = charge_t * coil;
+    (pulse, crouch, lean, tile_comp_norm)
+}
+
+fn metric_row_bg_tint(s: &Scene, row_idx: usize) -> u32 {
+    if row_idx >= 4 {
+        return s.colors.panel;
+    }
+    let c = s.colors;
+    let is_dark = is_dark_colors(c);
+    let hov = if s.hovered_metric_row == Some(row_idx) {
+        1.0_f32
+    } else {
+        0.0
+    };
+    let flash = if s.motion {
+        s.metric_row_flash[row_idx].value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if hov <= 0.0 && flash <= 0.02 {
+        return c.panel;
+    }
+    let mut bg = c.panel;
+    if hov > 0.0 {
+        bg = lerp_color(bg, c.chip, if is_dark { 0.42 } else { 0.46 } * hov);
+    }
+    if flash > 0.02 {
+        bg = lerp_color(
+            bg,
+            accent_amber(c),
+            (if is_dark { 0.14 } else { 0.11 }) * flash,
+        );
+    }
+    bg
 }
 
 impl Scene {
@@ -815,29 +974,66 @@ impl Scene {
             lerp_color(t0, t1, t),
         )
     }
-    pub fn theme_thumb_center(&self) -> POINT {
+    fn resolve_tile_geometry(&self, k: i32, target_tile: i32) -> (BlockStyle, BlockShape, f32) {
+        if let Some(spec) = self.tile_specs.get(k) {
+            let style = match spec.shape {
+                BlockShape::Round => BlockStyle::MachinedDrum,
+                BlockShape::Square => {
+                    if k > 0 && k % 5 == 0 {
+                        BlockStyle::MilestonePillar
+                    } else if (k & 1) == 0 {
+                        BlockStyle::SteppedPlinth
+                    } else {
+                        BlockStyle::InlaidCourtyard
+                    }
+                }
+            };
+            let rel = if k == target_tile
+                && k == self.target_spec_tile
+                && self.motion
+                && self.target_size_spring.value.is_finite()
+            {
+                self.target_size_spring
+                    .value
+                    .clamp(MIN_BLOCK_REL_SIZE, MAX_BLOCK_REL_SIZE)
+            } else {
+                spec.rel_size
+            };
+            (style, spec.shape, rel)
+        } else {
+            let style = block_style(k);
+            let shape = if style == BlockStyle::MachinedDrum {
+                BlockShape::Round
+            } else {
+                BlockShape::Square
+            };
+            (style, shape, block_width_scale(k))
+        }
+    }
+    pub fn theme_segment_center(&self, dark_segment: bool) -> POINT {
         let r = self.layout.bounds(Id::Theme);
         let pad = self.layout.px(3);
         let inner_w = (r.right - r.left) - 2 * pad;
-        let cx0 = r.left + pad + inner_w / 4;
-        let cx1 = r.left + pad + 3 * inner_w / 4;
-        let cx = cx0 as f32 + (cx1 - cx0) as f32 * self.theme_thumb.value;
+        let cx = if dark_segment {
+            r.left + pad + 3 * inner_w / 4
+        } else {
+            r.left + pad + inner_w / 4
+        };
         POINT {
-            x: cx.round() as i32,
+            x: cx,
             y: (r.top + r.bottom) / 2,
         }
+    }
+    fn stage_frame(&self) -> (f32, f32, Pose) {
+        let (t, pose) = animation_frame(self.motion, self.frame_time, self.transition, self.landing);
+        let entry_s = t * ENTRY_DURATION.as_secs_f32();
+        let amount = if self.motion { spring_curve(entry_s, 0.36, 0.80) } else { 1.0 };
+        (entry_s, amount, pose)
     }
     unsafe fn draw(&self, dc: HDC, dirty: RECT) {
         let l = self.layout;
         let board = l.diagram_pixels();
-        let (t, pose) =
-            animation_frame(self.motion, self.frame_time, self.transition, self.landing);
-        let entry_s = t * ENTRY_DURATION.as_secs_f32();
-        let amount = if self.motion {
-            spring_curve(entry_s, 0.36, 0.80)
-        } else {
-            1.
-        };
+        let (entry_s, amount, pose) = self.stage_frame();
         if dirty.left >= board.left
             && dirty.top >= board.top
             && dirty.right <= board.right
@@ -848,7 +1044,7 @@ impl Scene {
             self.draw_panels(dc, dirty, entry_s);
         }
         if IntersectRect(&mut RECT::default(), &board, &dirty) != 0 {
-            self.draw_diagram_aa(dc, l.diagram(), amount, pose, self.frame_time);
+            self.draw_diagram_aa(dc, amount, pose, false);
         }
     }
     unsafe fn draw_panels(&self, dc: HDC, dirty: RECT, entry_s: f32) {
@@ -921,6 +1117,12 @@ impl Scene {
                 let sw = (l.w / 3 + 1).min((max_x - sx).max(0));
                 if sw > 0 {
                     box_at(sx, 0, sw, 3, rgb(hex));
+                    // 1px luminous underside chromatic glow onto top edge of header bar.
+                    fill(
+                        dc,
+                        rect(l.px(sx), l.px(3), l.px(sw), 1),
+                        lerp_color(c.header, rgb(hex), if is_dark { 0.22 } else { 0.26 }),
+                    );
                 }
             }
             if self.motion
@@ -960,12 +1162,17 @@ impl Scene {
         }
         if hits(l.pixels(rect(0, 3, l.w + 2, 134))) {
             box_at(0, 3, l.w, 50, c.header);
-            // Delicate 1px top highlight and crisp bottom divider on the header bar.
-            fill(
-                dc,
-                rect(0, l.px(3), l.px(l.w + 2), 1),
-                lerp_color(c.header, rgb(0xfffefa), if is_dark { 0.04 } else { 0.55 }),
-            );
+            // Re-apply subtle 1px chromatic underside glow below the 3-segment top stripe.
+            let segs_glow = [0xe2a4bc_u32, 0xffb31f, 0xa2c7af];
+            for (i, hex) in segs_glow.into_iter().enumerate() {
+                let sx = i as i32 * l.w / 3;
+                let sw = l.w / 3 + 1;
+                fill(
+                    dc,
+                    rect(l.px(sx), l.px(3), l.px(sw), 1),
+                    lerp_color(c.header, rgb(hex), if is_dark { 0.22 } else { 0.26 }),
+                );
+            }
             fill(dc, rect(0, l.px(52), l.px(l.w + 2), 1), c.rule);
             fill(
                 dc,
@@ -1006,32 +1213,83 @@ impl Scene {
 
             text(59, 11, 132, 33, f.latin, c.ink, "J U M P B O T");
 
-            // Tactile chamfered "运行控制" pill with specular top edge & grounded shadow lip.
-            let pill_r = l.pixels(rect(192, 13, 91, 29));
+            // Sculpted chamfered "运行控制" pill with 2-stop studio bevel, top specular & active beacon.
+            let pill_r = l.pixels(rect(192, 13, 98, 29));
             let pill_cut = l.px(6).max(3);
+            let pill_w = (pill_r.right - pill_r.left).max(1);
+            let pill_h = (pill_r.bottom - pill_r.top).max(1);
             fill(
                 dc,
                 rect(
                     pill_r.left + 1,
                     pill_r.bottom,
-                    (pill_r.right - pill_r.left - pill_cut).max(2),
+                    (pill_w - pill_cut).max(2),
                     1,
                 ),
                 hdr_shadow,
             );
+            let pill_bot = lerp_color(AMBER, rgb(0xd98700), 0.22);
+            let pill_top = lerp_color(AMBER, rgb(0xffcf66), 0.28);
             chamfered_polygon(
                 dc,
                 pill_r,
                 pill_cut,
-                AMBER,
-                lerp_color(AMBER, rgb(0xb87300), 0.26),
+                pill_bot,
+                lerp_color(AMBER, rgb(0xb87300), 0.28),
             );
-            fill(
-                dc,
-                rect(pill_r.left + 1, pill_r.top + 1, (pill_r.right - pill_r.left - 3).max(1), 1),
-                lerp_color(AMBER, rgb(0xfffefa), 0.40),
+            if pill_w > 4 && pill_h > 6 {
+                let half_h = (pill_h / 2).max(2);
+                fill(
+                    dc,
+                    rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 2).max(1), half_h),
+                    pill_top,
+                );
+                fill(
+                    dc,
+                    rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 3).max(1), 1),
+                    lerp_color(AMBER, rgb(0xfffefa), 0.50),
+                );
+            }
+            // Subtle active breathing beacon dot inside the "运行控制" pill.
+            let bx = pill_r.left + l.px(11);
+            let by = (pill_r.top + pill_r.bottom) / 2;
+            let bd_r = l.px(2).max(2);
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            if self.primary_live {
+                let elapsed = self
+                    .frame_time
+                    .saturating_duration_since(self.transition)
+                    .as_secs_f32();
+                let pulse = if self.motion {
+                    breath_wave(elapsed, 1.55)
+                } else {
+                    0.75
+                };
+                let ring_r = bd_r + l.px(2).max(1);
+                let ring_col = lerp_color(AMBER, rgb(0x171714), 0.26 + 0.34 * pulse);
+                SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                SetDCPenColor(dc, ring_col);
+                Ellipse(dc, bx - ring_r, by - ring_r, bx + ring_r + 1, by + ring_r + 1);
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+                let dot_col = lerp_color(rgb(0x171714), rgb(0x20683c), 0.35 + 0.30 * pulse);
+                SetDCPenColor(dc, dot_col);
+                SetDCBrushColor(dc, dot_col);
+                Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
+            } else {
+                let rest_dot = lerp_color(AMBER, rgb(0x171714), 0.52);
+                SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                SetDCPenColor(dc, rest_dot);
+                Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+            }
+            let pill_tr = rect(
+                pill_r.left + l.px(17),
+                pill_r.top,
+                (pill_w - l.px(21)).max(1),
+                pill_h,
             );
-            label(dc, pill_r, f.strong, rgb(0x171714), "运行控制", DT_CENTER);
+            label(dc, pill_tr, f.strong, rgb(0x171714), "运行控制", DT_CENTER);
 
             draw_eyebrow(24, 60, 310, 24, "//  JUMP CONSOLE");
             text(22, 82, 430, 48, f.title, c.ink, "跳一跳控制台");
@@ -1116,8 +1374,6 @@ impl Scene {
                 fill(dc, pill, lerp_color(c.muted, amber, t));
             }
         }
-        let left_split = l.position(Divider::LeftRow);
-        let right_split = l.position(Divider::RightRow);
         let right_width = l.w - l.right() - 24;
         // True layered obsidian / warm-stone ambient drop shadows & 1px top specular highlights.
         let card_shadow_near = if is_dark {
@@ -1168,76 +1424,74 @@ impl Scene {
                 .value
                 .clamp(0.0, 1.0)
         };
-        for (idx, (x, y, w, h, en, cn)) in [
-            (
-                24,
-                l.top,
-                l.left(),
-                left_split - l.top - 10,
-                "//  RUN STATUS",
-                "当前状态",
-            ),
-            (
-                l.right(),
-                l.top,
-                right_width,
-                right_split - l.top - 10,
-                "//  LIVE METRICS",
-                "本轮读数",
-            ),
-            (
-                24,
-                left_split + 12,
-                l.left(),
-                l.h - left_split - 36,
-                "//  CONTROLS",
-                "运行设置",
-            ),
-            (
-                l.right(),
-                right_split + 12,
-                right_width,
-                l.h - right_split - 36,
-                "//  ACTIVITY",
-                "运行日志",
-            ),
+        for (idx, (en, cn)) in [
+            ("//  RUN STATUS", "当前状态"),
+            ("//  LIVE METRICS", "本轮读数"),
+            ("//  CONTROLS", "运行设置"),
+            ("//  ACTIVITY", "运行日志"),
         ]
         .into_iter()
         .enumerate()
         {
-            let card_px = l.pixels(rect(x, y, w, h));
+            let card_log = l.card_logical_rect(idx);
+            let (x, y, w) = (
+                card_log.left,
+                card_log.top,
+                card_log.right - card_log.left,
+            );
+            let card_px = l.pixels(card_log);
             let mut with_shadow = card_px;
             with_shadow.bottom += 3;
             let mut visible = RECT::default();
             if IntersectRect(&mut visible, &with_shadow, &dirty) == 0 {
                 continue;
             }
+            let chov = if self.motion {
+                self.card_hover[idx].value.clamp(0.0, 1.0)
+            } else if self.hovered_card == Some(idx) {
+                1.0
+            } else {
+                0.0
+            };
+            let cw = (card_px.right - card_px.left).max(1);
+            let ch = (card_px.bottom - card_px.top).max(1);
             if visible.top < card_px.bottom {
                 visible.bottom = visible.bottom.min(card_px.bottom);
                 fill(dc, visible, c.panel);
             }
+            fill_card_softbox_apron(dc, card_px, dirty, l, c, idx == 3);
+            let hov_top = lerp_color(
+                lerp_color(card_top_base, rgb(0xfffefa), if is_dark { 0.10 } else { 0.25 }),
+                amber,
+                if is_dark { 0.30 } else { 0.24 },
+            );
+            let hov_edge = lerp_color(
+                card_edge_base,
+                if is_dark { rgb(0x61594b) } else { rgb(0xb8ad98) },
+                0.55,
+            );
+            let top_with_hov = lerp_color(card_top_base, hov_top, chov);
+            let edge_with_hov = lerp_color(card_edge_base, hov_edge, chov);
             let top_col = match idx {
-                2 => lerp_color(card_top_base, amber, 0.40 * lrow_hover),
-                3 => lerp_color(card_top_base, amber, 0.40 * rrow_hover),
-                _ => card_top_base,
+                2 => lerp_color(top_with_hov, amber, 0.40 * lrow_hover),
+                3 => lerp_color(top_with_hov, amber, 0.40 * rrow_hover),
+                _ => top_with_hov,
             };
             let bot_col = match idx {
-                0 => lerp_color(card_edge_base, amber, 0.40 * lrow_hover),
-                1 => lerp_color(card_edge_base, amber, 0.40 * rrow_hover),
-                _ => card_edge_base,
+                0 => lerp_color(edge_with_hov, amber, 0.40 * lrow_hover),
+                1 => lerp_color(edge_with_hov, amber, 0.40 * rrow_hover),
+                _ => edge_with_hov,
             };
             let left_col = if idx == 1 || idx == 3 {
-                lerp_color(card_edge_base, amber, 0.40 * col_hover)
+                lerp_color(edge_with_hov, amber, 0.40 * col_hover)
             } else {
-                card_edge_base
+                edge_with_hov
             };
             let right_col = if idx == 0 || idx == 2 {
-                lerp_color(card_edge_base, amber, 0.40 * col_hover)
+                lerp_color(edge_with_hov, amber, 0.40 * col_hover)
             } else {
-                card_edge_base
+                edge_with_hov
             };
-            let cw = (card_px.right - card_px.left).max(1);
-            let ch = (card_px.bottom - card_px.top).max(1);
             // Crisp 1px outer frame.
             fill(dc, rect(card_px.left, card_px.top, cw, 1), top_col);
             fill(dc, rect(card_px.left, card_px.bottom - 1, cw, 1), bot_col);
@@ -1251,12 +1505,17 @@ impl Scene {
                 rect(card_px.right - 1, card_px.top + 1, 1, (ch - 2).max(1)),
                 right_col,
             );
-            // 1px top inner specular highlight & subtle inner bottom grounding edge.
+            // 1px top inner specular highlight (brightens subtly on hover) & subtle bottom grounding edge.
             if cw > 4 && ch > 4 {
+                let spec_col = lerp_color(
+                    card_inner_spec,
+                    rgb(0xfffefa),
+                    (if is_dark { 0.08 } else { 0.30 }) * chov,
+                );
                 fill(
                     dc,
                     rect(card_px.left + 1, card_px.top + 1, cw - 2, 1),
-                    card_inner_spec,
+                    spec_col,
                 );
                 fill(
                     dc,
@@ -1264,17 +1523,23 @@ impl Scene {
                     card_inner_shade,
                 );
             }
-            // Soft 2px ambient drop shadow beneath every card.
+            // Soft 2px ambient drop shadow beneath every card (deepens subtly on hover lift).
             if cw > 3 {
-                fill(
-                    dc,
-                    rect(card_px.left + 1, card_px.bottom, cw - 2, 1),
-                    card_shadow_near,
-                );
+                let sh_near = if is_dark {
+                    lerp_color(card_shadow_near, rgb(0x050404), 0.35 * chov)
+                } else {
+                    lerp_color(card_shadow_near, rgb(0x524b3f), 0.14 * chov)
+                };
+                let sh_far = if is_dark {
+                    lerp_color(card_shadow_far, rgb(0x050404), 0.35 * chov)
+                } else {
+                    lerp_color(card_shadow_far, rgb(0x524b3f), 0.10 * chov)
+                };
+                fill(dc, rect(card_px.left + 1, card_px.bottom, cw - 2, 1), sh_near);
                 fill(
                     dc,
                     rect(card_px.left + 2, card_px.bottom + 1, (cw - 4).max(1), 1),
-                    card_shadow_far,
+                    sh_far,
                 );
             }
 
@@ -1453,41 +1718,224 @@ impl Scene {
                     if hits(cap_px) {
                         label(dc, cap_px, f.small, c.muted, "当前分数", DT_LEFT);
                     }
+                    // Recent Jump Cadence Sparkline occupying the right half of the hero score stage.
+                    if ml.sparkline.w >= 48 {
+                        let sp_px = l.pixels_logical(ml.sparkline);
+                        if hits(sp_px) {
+                            let sp_w = (sp_px.right - sp_px.left).max(1);
+                            let sp_h = (sp_px.bottom - sp_px.top).max(1);
+                            let hdr_h = l.px(16).min(sp_h / 2).max(12);
+                            let sflash = if self.motion {
+                                self.sparkline_flash.value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            // Header row: "节奏" eyebrow + right-aligned delta/streak/hold mini-tag.
+                            let lbl_w = l.px(32).min(sp_w / 2);
+                            label(
+                                dc,
+                                rect(sp_px.left, sp_px.top, lbl_w, hdr_h),
+                                f.small,
+                                c.muted,
+                                "节奏",
+                                DT_LEFT,
+                            );
+                            let JumpSample { score_delta, hold_ms, .. } = self.last_sample;
+                            let (tag_text, tag_col) = if score_delta > 0 && self.combo_streak >= 2 {
+                                (
+                                    format!("+{score_delta} · ×{}", self.combo_streak),
+                                    lerp_color(amber, rgb(0xfff6dc), 0.30 * sflash),
+                                )
+                            } else if score_delta > 0 {
+                                let text = if hold_ms > 0.0 && sp_w >= l.px(130) {
+                                    format!("+{score_delta} · {hold_ms:.0}ms")
+                                } else {
+                                    format!("+{score_delta}")
+                                };
+                                (text, lerp_color(amber, rgb(0xfff6dc), 0.25 * sflash))
+                            } else if hold_ms > 0.0 {
+                                (format!("{hold_ms:.0} ms"), c.muted)
+                            } else {
+                                ("等待首跳".to_owned(), lerp_color(c.panel, c.muted, 0.72))
+                            };
+                            if sp_w > lbl_w + 8 {
+                                label(
+                                    dc,
+                                    rect(sp_px.left + lbl_w, sp_px.top, sp_w - lbl_w, hdr_h),
+                                    f.small,
+                                    tag_col,
+                                    &tag_text,
+                                    DT_RIGHT,
+                                );
+                            }
+                            // Recessed sparkline well with 12 right-aligned spring-popping cadence bars.
+                            let well_top = sp_px.top + hdr_h + l.px(5).max(3);
+                            let well_h = (sp_px.bottom - well_top).max(8);
+                            let well_r = rect(sp_px.left, well_top, sp_w, well_h);
+                            let well_bg = if is_dark {
+                                lerp_color(c.panel, c.track, 0.72)
+                            } else {
+                                lerp_color(c.panel, c.paper, 0.62)
+                            };
+                            let well_border = lerp_color(c.panel, c.rule, if is_dark { 0.72 } else { 0.80 });
+                            fill(dc, well_r, well_bg);
+                            fill(dc, rect(well_r.left, well_r.top, sp_w, 1), well_border);
+                            fill(dc, rect(well_r.left, well_r.bottom - 1, sp_w, 1), well_border);
+                            fill(
+                                dc,
+                                rect(well_r.left, well_r.top + 1, 1, (well_h - 2).max(1)),
+                                well_border,
+                            );
+                            fill(
+                                dc,
+                                rect(well_r.right - 1, well_r.top + 1, 1, (well_h - 2).max(1)),
+                                well_border,
+                            );
+                            let pad_x = l.px(6).max(4);
+                            let pad_y = l.px(5).max(3);
+                            let inner_w = (sp_w - 2 * pad_x).max(12);
+                            let inner_h = (well_h - 2 * pad_y).max(4);
+                            let base_y = well_r.bottom - pad_y;
+                            // Whisper-subtle 50% mid-reference hairline inside sparkline well.
+                            if inner_h >= 14 {
+                                let mid_y = well_r.top + pad_y + inner_h / 2;
+                                fill(
+                                    dc,
+                                    rect(well_r.left + pad_x, mid_y, inner_w, 1),
+                                    lerp_color(well_bg, c.rule, 0.35),
+                                );
+                            }
+                            let n_slots = CADENCE_HISTORY_CAP;
+                            let gap = l.px(3).max(2);
+                            let bar_w =
+                                ((inner_w - gap * (n_slots as i32 - 1)) / n_slots as i32).max(2);
+                            let total_bars_w =
+                                bar_w * n_slots as i32 + gap * (n_slots as i32 - 1);
+                            let start_x = well_r.left + pad_x + (inner_w - total_bars_w) / 2;
+                            let count = self.cadence_len.min(n_slots);
+                            let offset = n_slots - count;
+                            let pip_h = l.px(2).max(2);
+                            let pip_col = lerp_color(well_bg, c.rule, if is_dark { 0.72 } else { 0.85 });
+                            for slot in 0..n_slots {
+                                let bx = start_x + slot as i32 * (bar_w + gap);
+                                if slot < offset {
+                                    fill(dc, rect(bx, base_y - pip_h, bar_w, pip_h), pip_col);
+                                } else {
+                                    let idx_bar = slot - offset;
+                                    let bar = self.cadence_bars[idx_bar];
+                                    let hv = if self.motion && bar.height.value.is_finite() {
+                                        bar.height.value.clamp(0.0, 1.16)
+                                    } else {
+                                        bar.height.target.clamp(0.0, 1.0)
+                                    };
+                                    let bh = ((inner_h as f32) * hv)
+                                        .round()
+                                        .clamp(pip_h as f32, inner_h as f32)
+                                        as i32;
+                                    let recency = (idx_bar as f32 + 1.0) / (count.max(1) as f32);
+                                    let is_latest = idx_bar + 1 == count;
+                                    let mut bar_col = if bar.dead {
+                                        alert_col
+                                    } else if bar.bullseye {
+                                        AMBER
+                                    } else {
+                                        lerp_color(
+                                            lerp_color(c.rule, c.muted, 0.72),
+                                            amber,
+                                            0.18 + 0.42 * recency,
+                                        )
+                                    };
+                                    if is_latest && sflash > 0.02 {
+                                        bar_col = lerp_color(bar_col, rgb(0xfff6dc), 0.34 * sflash);
+                                    }
+                                    let by = base_y - bh;
+                                    fill(dc, rect(bx, by, bar_w, bh), bar_col);
+                                    if bh >= 3 {
+                                        let cap_col = lerp_color(
+                                            bar_col,
+                                            rgb(0xfffefa),
+                                            if bar.bullseye {
+                                                0.55
+                                            } else if is_dark {
+                                                0.24
+                                            } else {
+                                                0.32
+                                            },
+                                        );
+                                        fill(dc, rect(bx, by, bar_w, 1), cap_col);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let full_rule_w = l.px((right_width - 36).max(4));
                     let row_left = l.px(l.right() + 18);
                     let row_label_w = l.px(ml.row_label_w);
-                    for (i, s) in [
-                        (0, "跳跃次数"),
+                    for (i, s_lbl) in [
+                        (0usize, "跳跃次数"),
                         (1, "中心命中"),
                         (2, "落地率"),
                         (3, "有效运行"),
                     ] {
-                        let ry = l.px(ml.rows_top + i * ml.row_step);
+                        let ry = l.px(ml.rows_top + i as i32 * ml.row_step);
                         let rule_r = rect(row_left, ry, full_rule_w, 1);
                         if hits(rule_r) {
                             fill(dc, rule_r, c.rule);
                         }
+                        let row_bg_r = l.metric_row_pixels(i);
+                        let row_tint = metric_row_bg_tint(self, i);
+                        if row_tint != c.panel && hits(row_bg_r) {
+                            fill(dc, row_bg_r, row_tint);
+                            let pip_h = (row_bg_r.bottom - row_bg_r.top - l.px(8)).max(4);
+                            let pip_y = row_bg_r.top + (row_bg_r.bottom - row_bg_r.top - pip_h) / 2;
+                            let rf = if self.motion {
+                                self.metric_row_flash[i].value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let pip_alpha =
+                                (if self.hovered_metric_row == Some(i) { 0.55 } else { 0.0_f32 })
+                                    .max(0.85 * rf);
+                            fill(
+                                dc,
+                                rect(row_bg_r.left, pip_y, l.px(2).max(2), pip_h),
+                                lerp_color(row_tint, amber, pip_alpha),
+                            );
+                        }
                         let row_r = rect(
                             row_left,
-                            l.px(ml.rows_top + i * ml.row_step + 3),
+                            l.px(ml.rows_top + i as i32 * ml.row_step + 3),
                             row_label_w,
                             l.px((ml.row_step - 5).max(16)),
                         );
                         if hits(row_r) {
-                            label(dc, row_r, f.small, c.muted, s, DT_LEFT);
+                            let lbl_col = if self.hovered_metric_row == Some(i) {
+                                lerp_color(c.muted, c.ink, 0.45)
+                            } else {
+                                c.muted
+                            };
+                            label(dc, row_r, f.small, lbl_col, s_lbl, DT_LEFT);
                         }
                     }
-                    // Precision recessed 3px micro-progress gauge tracks with bright leading tip cap.
-                    let draw_gauge = |row_idx: i32, val: f32, bar_col: u32| {
+                    // Precision recessed 3-4px micro-progress gauges with 25/50/75% notches,
+                    // 6-stop tonal horizontal gradient, luminous tip cap & soft trailing glow.
+                    let draw_gauge = |row_idx: i32, val: f32, bar_col: u32, start_col: u32| {
                         let val = val.clamp(0.0, 1.0);
-                        if val <= 0.004 {
-                            return;
-                        }
                         let ry = l.px(ml.rows_top + row_idx * ml.row_step);
-                        let gh = l.px(3).max(3);
+                        let gh = l.px(4).clamp(3, 5);
                         let top_y = ry - gh / 2;
                         let track_r = rect(row_left, top_y, full_rule_w, gh);
                         if !hits(track_r) {
+                            return;
+                        }
+                        if val <= 0.004 {
+                            // Subtle 25/50/75% micro-notches on resting rule.
+                            let notch_col = lerp_color(c.rule, c.muted, 0.32);
+                            for q in 1..=3 {
+                                let nx = row_left + full_rule_w * q / 4;
+                                fill(dc, rect(nx, ry - 1, 1, 3), notch_col);
+                            }
                             return;
                         }
                         let track_bg = if is_dark {
@@ -1499,27 +1947,67 @@ impl Scene {
                         fill(
                             dc,
                             rect(row_left, top_y, full_rule_w, 1),
-                            lerp_color(track_bg, c.rule, if is_dark { 0.45 } else { 0.55 }),
+                            lerp_color(track_bg, c.rule, if is_dark { 0.48 } else { 0.56 }),
                         );
                         let gw = ((full_rule_w as f32) * val)
                             .round()
                             .clamp(3.0, full_rule_w as f32) as i32;
-                        fill(dc, rect(row_left, top_y, gw, gh), bar_col);
-                        let top_hi = lerp_color(
+                        // 6-stop tonal horizontal gradient across the active gauge fill.
+                        const STOPS: i32 = 6;
+                        let end_hi = lerp_color(
                             bar_col,
-                            rgb(0xfffefa),
+                            rgb(0xfff4d0),
                             if is_dark { 0.28 } else { 0.22 },
                         );
-                        fill(dc, rect(row_left, top_y, gw, 1), top_hi);
+                        for st_i in 0..STOPS {
+                            let sx0 = row_left + gw * st_i / STOPS;
+                            let sx1 = row_left + gw * (st_i + 1) / STOPS;
+                            if sx1 > sx0 {
+                                let t = (st_i as f32 + 0.5) / STOPS as f32;
+                                let seg_col = if t < 0.65 {
+                                    lerp_color(start_col, bar_col, t / 0.65)
+                                } else {
+                                    lerp_color(bar_col, end_hi, (t - 0.65) / 0.35)
+                                };
+                                fill(dc, rect(sx0, top_y, sx1 - sx0, gh), seg_col);
+                                let top_hi = lerp_color(
+                                    seg_col,
+                                    rgb(0xfffefa),
+                                    if is_dark { 0.26 } else { 0.22 },
+                                );
+                                fill(dc, rect(sx0, top_y, sx1 - sx0, 1), top_hi);
+                            }
+                        }
+                        // Subtle trailing luminous glow + bright leading tip cap.
+                        let glow_w = l.px(8).max(4).min(gw);
+                        if glow_w > 3 {
+                            fill(
+                                dc,
+                                rect(row_left + gw - glow_w, top_y, glow_w, gh),
+                                lerp_color(bar_col, rgb(0xfff6dc), if is_dark { 0.32 } else { 0.24 }),
+                            );
+                        }
                         let cap_w = l.px(3).max(2).min(gw);
                         let cap_col = lerp_color(
                             bar_col,
                             rgb(0xfffefa),
-                            if is_dark { 0.62 } else { 0.45 },
+                            if is_dark { 0.68 } else { 0.52 },
                         );
                         fill(dc, rect(row_left + gw - cap_w, top_y, cap_w, gh), cap_col);
+                        // Delicate 25/50/75% micro-notches etched cleanly across the gauge track.
+                        for q in 1..=3 {
+                            let nx = row_left + full_rule_w * q / 4;
+                            let inside = nx < row_left + gw - cap_w;
+                            let notch_col = if inside {
+                                lerp_color(bar_col, c.panel, if is_dark { 0.42 } else { 0.32 })
+                            } else {
+                                lerp_color(track_bg, c.muted, 0.38)
+                            };
+                            fill(dc, rect(nx, top_y + 1, 1, (gh - 1).max(1)), notch_col);
+                        }
                     };
-                    draw_gauge(2, self.hit_gauge.value, amber);
+                    let amber_deep = lerp_color(amber, rgb(0x8a5200), if is_dark { 0.36 } else { 0.22 });
+                    draw_gauge(2, self.hit_gauge.value, amber, amber_deep);
                     let land_v = self.land_gauge.value.clamp(0.0, 1.0);
                     let land_col = if land_v >= 0.70 {
                         sage
@@ -1527,7 +2015,8 @@ impl Scene {
                         let warn = ((0.70 - land_v) / 0.35).clamp(0.0, 1.0);
                         lerp_color(sage, alert_col, warn)
                     };
-                    draw_gauge(3, land_v, land_col);
+                    let land_deep = lerp_color(land_col, c.panel, if is_dark { 0.28 } else { 0.18 });
+                    draw_gauge(3, land_v, land_col, land_deep);
 
                     let mf = ml.footer;
                     let f_rule = rect(row_left, l.px(mf.rule_y), full_rule_w, 1);
@@ -1554,14 +2043,9 @@ impl Scene {
             }
         }
     }
-    unsafe fn draw_diagram_aa(
-        &self,
-        dc: HDC,
-        bounds: RECT,
-        entry: f32,
-        pose: Pose,
-        now: Instant,
-    ) {
+    unsafe fn draw_diagram_aa(&self, dc: HDC, entry: f32, pose: Pose, prewarm_only: bool) {
+        let bounds = self.layout.diagram();
+        let now = self.frame_time;
         let clip = self.layout.pixels(bounds);
         let px_w = clip.right - clip.left;
         let px_h = clip.bottom - clip.top;
@@ -1579,7 +2063,10 @@ impl Scene {
         } else {
             (0.72 - 0.17 * pose.along + (1.0 - entry) * 0.025).clamp(0.10, 0.95)
         };
-        let spot_active = !self.stage_spot.settled() || !self.combo_badge.settled();
+        let spot_active = !self.stage_spot.settled()
+            || !self.combo_badge.settled()
+            || !self.combo_sheen.settled()
+            || !self.target_size_spring.settled();
         let is_dark_theme = is_dark_colors(self.colors);
         if self.fast_resize {
             let mut stretched = false;
@@ -1619,8 +2106,9 @@ impl Scene {
             }
         }
         if !self.fast_resize && px_w <= 1600 && px_h <= 1200 {
-            let ripple_active = self.motion
-                && self.landing.is_some_and(|j| now < j.visual_end());
+            let ripple_active = self.motion && self.landing.is_some_and(|j| now < j.visual_end());
+            let tile_specs_fp = self.tile_specs.fingerprint();
+            let target_size_bits = self.target_size_spring.value.to_bits();
             let cache_key = build_diagram_cache_key(
                 px_w,
                 px_h,
@@ -1634,6 +2122,8 @@ impl Scene {
                 self.combo_badge.value,
                 self.charging.value,
                 (spot_fx, spot_fy),
+                tile_specs_fp,
+                self.target_size_spring.value,
                 ripple_active || spot_active,
             );
             let jump_age = self
@@ -1659,53 +2149,39 @@ impl Scene {
                 .unwrap_or(0.0);
             let landing_bloom = (pose.landing_energy.clamp(0.0, 1.0) * 0.45).clamp(0.0, 0.45);
             let bloom_strength = charge_t.max(bullseye_bloom).max(landing_bloom);
-            let mut copied = false;
-            DIAGRAM_BUF.with(|cell| {
-                if let Ok(mut buf) = cell.try_borrow_mut() {
-                    if cache_key.is_none() || buf.cache != cache_key {
-                        let Some((ss_dc, out_dc)) = buf.ensure(dc, px_w, px_h) else {
-                            return;
-                        };
-                        buf.shade_backdrop(
-                            px_w,
-                            px_h,
-                            self.colors,
-                            spot_fx,
-                            spot_fy,
-                            bloom_strength,
-                            self.stage_alert,
-                        );
-                        let local =
-                            rect(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top);
-                        self.diagram_scaled(
-                            ss_dc,
-                            local,
-                            self.layout.scale * 2.0,
-                            entry,
-                            pose,
-                            now,
-                        );
-                        buf.downsample_2x();
-                        self.draw_stage_frame(out_dc, rect(0, 0, px_w, px_h));
-                        self.draw_stage_overlays(
-                            out_dc,
-                            local,
-                            self.layout.scale,
-                            entry,
-                            pose,
-                            now,
-                        );
-                        buf.cache = cache_key;
-                        buf.last_dark = is_dark_theme;
-                    }
-                    copied = BitBlt(
-                        dc, clip.left, clip.top, px_w, px_h, buf.out.dc, 0, 0, SRCCOPY,
-                    ) != 0;
+            let prewarm_tag = (now, px_w, px_h, is_dark_theme, tile_specs_fp, target_size_bits);
+            let ready = DIAGRAM_BUF.with(|cell| {
+                let Ok(mut buf) = cell.try_borrow_mut() else { return false };
+                let prewarmed = buf.prewarmed_frame == Some(prewarm_tag);
+                if !prewarmed && (cache_key.is_none() || buf.cache != cache_key) {
+                    let Some((ss_dc, out_dc)) = buf.ensure(dc, px_w, px_h) else {
+                        return false;
+                    };
+                    buf.shade_backdrop(
+                        px_w, px_h, self.colors, spot_fx, spot_fy, bloom_strength, self.stage_alert,
+                    );
+                    let local = rect(0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top);
+                    self.diagram_scaled(ss_dc, local, self.layout.scale * 2.0, entry, pose, now);
+                    buf.downsample_2x();
+                    self.draw_stage_frame(out_dc, rect(0, 0, px_w, px_h));
+                    self.draw_stage_overlays(out_dc, local, self.layout.scale, entry, pose, now);
+                    buf.cache = cache_key;
+                    buf.last_dark = is_dark_theme;
+                }
+                if prewarm_only {
+                    GdiFlush();
+                    buf.prewarmed_frame = Some(prewarm_tag);
+                    true
+                } else {
+                    BitBlt(dc, clip.left, clip.top, px_w, px_h, buf.out.dc, 0, 0, SRCCOPY) != 0
                 }
             });
-            if copied {
+            if ready {
                 return;
             }
+        }
+        if prewarm_only {
+            return;
         }
         let saved_clip = SaveDC(dc);
         IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
@@ -1826,6 +2302,23 @@ impl Scene {
                 rect(pr.left + 1, pr.top + 1, pw - 3, 1),
                 lerp_color(pill_bg, rgb(0xfffefa), if is_dark { 0.18 } else { 0.65 } * alpha),
             );
+            // Sweeping metallic gold sheen across COMBO pill when combo increments.
+            let sheen_v = self.combo_sheen.value;
+            if self.motion && sheen_v.is_finite() && sheen_v > 0.01 && sheen_v < 0.99 {
+                let sweep_w = (pw as f32 * 0.34).round().max(8.0) as i32;
+                let sx = pr.left + 1 + ((pw + sweep_w) as f32 * sheen_v - sweep_w as f32).round() as i32;
+                let cl = sx.max(pr.left + 1);
+                let cr = (sx + sweep_w).min(pr.right - cut.min(pw / 2) - 1);
+                if cr > cl {
+                    let bell = (std::f32::consts::PI * sheen_v).sin().clamp(0.0, 1.0);
+                    let sheen_col = lerp_color(
+                        pill_bg,
+                        rgb(0xfff6dc),
+                        (if is_dark { 0.32 } else { 0.45 }) * bell * alpha,
+                    );
+                    fill(dc, rect(cl, pr.top + 1, cr - cl, (ph - 2).max(1)), sheen_col);
+                }
+            }
         }
         let bar_w = (3.0 * scale).round().max(2.0) as i32;
         fill(
@@ -2041,6 +2534,26 @@ impl Scene {
             }
             SelectObject(dc, GetStockObject(DC_BRUSH));
         };
+        let stroke_ellipse = |cx: f32, cy: f32, rx: f32, color: u32, thick: i32| {
+            let ry = rx * 0.36;
+            let tl = pt(cx - rx, cy - ry);
+            let br = pt(cx + rx, cy + ry);
+            SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            if thick > 1 {
+                if let Some(_guard) = PenGuard::round_solid(dc, thick, color) {
+                    Ellipse(dc, tl.x, tl.y, br.x + 1, br.y + 1);
+                }
+            } else {
+                SetDCPenColor(dc, color);
+                Ellipse(dc, tl.x, tl.y, br.x + 1, br.y + 1);
+            }
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+        };
+        let stroke_shape_ring =
+            |shape: BlockShape, cx: f32, cy: f32, r: f32, color: u32, thick: i32| match shape {
+                BlockShape::Round => stroke_ellipse(cx, cy, r, color, thick),
+                BlockShape::Square => stroke_diamond(cx, cy, r, color, thick),
+            };
         let oval = |a: POINT, b: POINT, color| {
             SetDCPenColor(dc, color);
             SetDCBrushColor(dc, color);
@@ -2201,8 +2714,9 @@ impl Scene {
         } else {
             0.0
         };
-        let (charge_pulse, charge_crouch, charge_lean, charge_tile_comp) =
+        let (charge_pulse, charge_crouch, charge_lean, charge_comp_norm) =
             charge_kinetics(self.motion, charge_t, hold_s, phase_s);
+        let charge_tile_comp = charge_comp_norm * depth * 0.14;
 
         let dip_px = if self.motion {
             pose.tile_dip * depth * 0.56
@@ -2225,32 +2739,37 @@ impl Scene {
                 continue;
             }
             let fade = if side < 0.0 {
-                (-side * 1.15).clamp(0.0, 1.0)
+                smootherstep(0.0, 0.92, -side)
             } else if side > 1.35 {
-                ease_in_out_cubic(((side - 1.35) / 1.15).clamp(0.0, 1.0))
+                smootherstep(1.35, 2.40, side)
             } else {
                 0.0
             };
             if fade >= 0.985 {
                 continue;
             }
-            let style = block_style(k);
-            let w_scale = block_width_scale(k);
+            let (style, shape, w_scale) = self.resolve_tile_geometry(k, pose.target_tile);
             let tw = tile * w_scale;
             let trim = tw * 0.36;
+            let base_depth = depth * (0.86 + 0.14 * w_scale);
             let b_depth = if style == BlockStyle::MilestonePillar {
-                depth * 1.28
+                base_depth * 1.24
             } else {
-                depth
+                base_depth
             };
 
-            let drop_y = if k == pose.target_tile && side > 1.0 && side <= 2.05 && self.motion {
-                let enter_p = (2.0 - side).clamp(0.0, 1.0);
-                let settle = spring_curve(enter_p * 0.44, 0.32, 0.70);
-                -(1.0 - settle) * h * 0.14
-            } else {
-                0.0
-            };
+            let (rise_y, rise_opacity) =
+                if k == pose.target_tile && side > 1.0 && side <= 2.05 && self.motion {
+                    let enter_p = (2.0 - side).clamp(0.0, 1.0);
+                    let (elev_off, op) = platform_rise_curve(enter_p);
+                    (elev_off * h * 0.16, op)
+                } else {
+                    (0.0, 1.0)
+                };
+            let fade = (1.0 - (1.0 - fade) * rise_opacity).clamp(0.0, 1.0);
+            if fade >= 0.985 {
+                continue;
+            }
             let standing_comp = if side.abs() < 0.18 {
                 charge_tile_comp
             } else {
@@ -2262,80 +2781,62 @@ impl Scene {
                 0.0
             } + standing_comp;
             let (x, base_y) = ground(side);
-            if drop_y < -1.0 {
-                let drop_frac = (-drop_y / (h * 0.14)).clamp(0.0, 1.0);
-                let sr = tw * (0.88 - 0.24 * drop_frac);
-                let s_col = lerp_color(
-                    stage_floor,
-                    shadow_ink,
-                    (if is_dark { 0.38 } else { 0.16 }) * (1.0 - fade) * drop_frac,
-                );
-                face(
-                    &[
-                        pt(x - sr, base_y + b_depth * 0.45),
-                        pt(x, base_y + b_depth * 0.45 - sr * 0.36),
-                        pt(x + sr, base_y + b_depth * 0.45),
-                        pt(x, base_y + b_depth * 0.45 + sr * 0.36),
-                    ],
-                    s_col,
-                );
-            } else {
-                // Grounded two-tier dark ambient occlusion contact shadow under every seated block.
-                let ao_y = base_y + tile_dip + b_depth + 2.4;
-                let ao1_col = lerp_color(
-                    stage_floor,
-                    shadow_ink,
-                    (if is_dark { 0.36 } else { 0.10 }) * (1.0 - fade),
-                );
-                let ao2_col = lerp_color(
-                    stage_floor,
-                    shadow_ink,
-                    (if is_dark { 0.68 } else { 0.22 }) * (1.0 - fade),
-                );
-                if style == BlockStyle::MachinedDrum {
-                    let r2x = tw * 0.95;
-                    let r2y = trim * 0.95;
-                    if !self.fast_resize {
-                        let r1x = tw * 1.07;
-                        let r1y = trim * 1.07;
-                        oval(
-                            pt(x - r1x + 1.5, ao_y + 1.2 - r1y),
-                            pt(x + r1x + 1.5, ao_y + 1.2 + r1y),
-                            ao1_col,
-                        );
-                    }
+            // Deeper two-tier directional soft floor contact AO shadow beneath every tile.
+            let ao_scale = (0.78 + 0.22 * rise_opacity).clamp(0.75, 1.0);
+            let ao_y = base_y + tile_dip + rise_y.max(0.0) * 0.30 + b_depth + 2.6;
+            let ao1_col = lerp_color(
+                stage_floor,
+                shadow_ink,
+                (if is_dark { 0.44 } else { 0.13 }) * (1.0 - fade),
+            );
+            let ao2_col = lerp_color(
+                stage_floor,
+                shadow_ink,
+                (if is_dark { 0.76 } else { 0.27 }) * (1.0 - fade),
+            );
+            if style == BlockStyle::MachinedDrum {
+                let r2x = tw * 0.96 * ao_scale;
+                let r2y = trim * 0.96 * ao_scale;
+                if !self.fast_resize {
+                    let r1x = tw * 1.12 * ao_scale;
+                    let r1y = trim * 1.12 * ao_scale;
                     oval(
-                        pt(x - r2x, ao_y - 0.6 - r2y),
-                        pt(x + r2x, ao_y - 0.6 + r2y),
-                        ao2_col,
-                    );
-                } else {
-                    let r2 = tw * 1.00;
-                    if !self.fast_resize {
-                        let r1 = tw * 1.12;
-                        face(
-                            &[
-                                pt(x + 1.8 - r1, ao_y + 1.2),
-                                pt(x + 1.8, ao_y + 1.2 - r1 * 0.36),
-                                pt(x + 1.8 + r1, ao_y + 1.2),
-                                pt(x + 1.8, ao_y + 1.2 + r1 * 0.36),
-                            ],
-                            ao1_col,
-                        );
-                    }
-                    face(
-                        &[
-                            pt(x - r2, ao_y - 0.6),
-                            pt(x, ao_y - 0.6 - r2 * 0.36),
-                            pt(x + r2, ao_y - 0.6),
-                            pt(x, ao_y - 0.6 + r2 * 0.36),
-                        ],
-                        ao2_col,
+                        pt(x - r1x + 2.4, ao_y + 1.5 - r1y),
+                        pt(x + r1x + 2.4, ao_y + 1.5 + r1y),
+                        ao1_col,
                     );
                 }
+                oval(
+                    pt(x - r2x + 0.6, ao_y - 0.5 - r2y),
+                    pt(x + r2x + 0.6, ao_y - 0.5 + r2y),
+                    ao2_col,
+                );
+            } else {
+                let r2 = tw * 1.02 * ao_scale;
+                if !self.fast_resize {
+                    let r1 = tw * 1.16 * ao_scale;
+                    face(
+                        &[
+                            pt(x + 2.6 - r1, ao_y + 1.5),
+                            pt(x + 2.6, ao_y + 1.5 - r1 * 0.36),
+                            pt(x + 2.6 + r1, ao_y + 1.5),
+                            pt(x + 2.6, ao_y + 1.5 + r1 * 0.36),
+                        ],
+                        ao1_col,
+                    );
+                }
+                face(
+                    &[
+                        pt(x + 0.6 - r2, ao_y - 0.5),
+                        pt(x + 0.6, ao_y - 0.5 - r2 * 0.36),
+                        pt(x + 0.6 + r2, ao_y - 0.5),
+                        pt(x + 0.6, ao_y - 0.5 + r2 * 0.36),
+                    ],
+                    ao2_col,
+                );
             }
 
-            let y = base_y + drop_y + tile_dip;
+            let y = base_y + rise_y + tile_dip;
             // Rich studio 3-face ceramic/architectural stone contrast (distinct light & dark materials).
             let (base_top, base_left, base_right) = if is_dark {
                 (rgb(0x3a362e), rgb(0x2a2721), rgb(0x181613))
@@ -2354,11 +2855,13 @@ impl Scene {
                     0.13 * charge_t * (0.72 + 0.28 * charge_pulse),
                 );
             }
+            let mut land_flash = 0.0_f32;
             if let Some((j, age)) = jump_age {
                 if k == j.to && age >= j.flight_duration() {
                     let post_s = (age - j.flight_duration()).as_secs_f32();
                     if post_s < 0.34 {
                         let k_flash = (1.0 - post_s / 0.34).powi(2);
+                        land_flash = k_flash;
                         let boost = if j.bullseye { 0.28 } else { 0.11 };
                         col_top = lerp_color(col_top, AMBER, boost * k_flash);
                     }
@@ -2367,6 +2870,7 @@ impl Scene {
                             let bs = now.saturating_duration_since(b_start).as_secs_f32();
                             if bs < 0.38 {
                                 let bf = (1.0 - bs / 0.38).powi(2);
+                                land_flash = land_flash.max(bf);
                                 col_top = lerp_color(col_top, AMBER, 0.24 * bf);
                             }
                         }
@@ -2374,11 +2878,16 @@ impl Scene {
                 }
             }
 
-            let bevel_col = lerp_color(
+            let base_bevel = lerp_color(
                 col_top,
                 rgb(0xfffdf8),
                 (if is_dark { 0.28 } else { 0.85 }) * (1.0 - fade),
             );
+            let bevel_col = if land_flash > 0.01 {
+                lerp_color(base_bevel, rgb(0xfff6dc), 0.42 * land_flash * (1.0 - fade))
+            } else {
+                base_bevel
+            };
             let back_bevel = lerp_color(
                 col_top,
                 rgb(0xfffdf8),
@@ -2392,7 +2901,7 @@ impl Scene {
 
             match style {
                 BlockStyle::MachinedDrum => {
-                    let dr = tw * 0.92;
+                    let dr = tw * 0.96;
                     let dr_y = dr * 0.36;
                     let base_ring_col = lerp_color(col_right, shadow_ink, if is_dark { 0.35 } else { 0.16 });
                     oval(
@@ -2518,10 +3027,19 @@ impl Scene {
                     MoveToEx(dc, u_left.x, u_left.y, null_mut());
                     LineTo(dc, u_front.x, u_front.y);
                     LineTo(dc, u_right.x, u_right.y);
-                    if !self.fast_resize && is_dark {
-                        SetDCPenColor(dc, back_bevel);
-                        MoveToEx(dc, u_left.x, u_left.y, null_mut());
-                        LineTo(dc, u_back.x, u_back.y);
+                    if !self.fast_resize {
+                        let key_col = lerp_color(
+                            col_top,
+                            rgb(0xffffff),
+                            (if is_dark { 0.56 } else { 0.96 }) * (1.0 - fade),
+                        );
+                        let kr = (scale * 1.1).round().max(1.0) as i32;
+                        fill(dc, rect(u_front.x - kr, u_front.y - kr, kr * 2, kr * 2), key_col);
+                        if is_dark {
+                            SetDCPenColor(dc, back_bevel);
+                            MoveToEx(dc, u_left.x, u_left.y, null_mut());
+                            LineTo(dc, u_back.x, u_back.y);
+                        }
                     }
                 }
                 _ => {
@@ -2633,10 +3151,22 @@ impl Scene {
                     MoveToEx(dc, left.x, left.y, null_mut());
                     LineTo(dc, front.x, front.y);
                     LineTo(dc, right.x, right.y);
-                    if !self.fast_resize && is_dark {
-                        SetDCPenColor(dc, back_bevel);
-                        MoveToEx(dc, left.x, left.y, null_mut());
-                        LineTo(dc, back.x, back.y);
+                    if !self.fast_resize {
+                        // Crisp 2px front-corner specular keystone catchlight (flashes warmly on landing).
+                        let key_col = lerp_color(
+                            col_top,
+                            if land_flash > 0.02 { rgb(0xfff6dc) } else { rgb(0xffffff) },
+                            ((if is_dark { 0.56 } else { 0.96 }) + 0.24 * land_flash)
+                                .clamp(0.0, 1.0)
+                                * (1.0 - fade),
+                        );
+                        let kr = (scale * (1.1 + 0.35 * land_flash)).round().max(1.0) as i32;
+                        fill(dc, rect(front.x - kr, front.y - kr, kr * 2, kr * 2), key_col);
+                        if is_dark {
+                            SetDCPenColor(dc, back_bevel);
+                            MoveToEx(dc, left.x, left.y, null_mut());
+                            LineTo(dc, back.x, back.y);
+                        }
                     }
                 }
             }
@@ -2648,67 +3178,188 @@ impl Scene {
                 } else {
                     0.0
                 };
-                let mark = tw * 0.135 * (1.0 + 0.28 * seat_ping);
-                let col_mark = lerp_color(AMBER, stage_floor, fade);
-                face(
-                    &[
-                        pt(x - mark, y),
-                        pt(x, y - mark * 0.36),
-                        pt(x + mark, y),
-                        pt(x, y + mark * 0.36),
-                    ],
-                    col_mark,
-                );
                 let ret_pulse = if self.motion && charge_t > 0.04 {
                     1.0 + 0.16 * charge_pulse
                 } else {
                     1.0
                 };
-                let ret_r = tw * 0.31 * ret_pulse;
+                let col_mark = lerp_color(AMBER, stage_floor, fade);
                 let ret_col = lerp_color(
                     col_top,
                     amber_accent,
                     (0.38 + 0.38 * charge_t) * (1.0 - fade),
                 );
-                SetDCPenColor(dc, ret_col);
-                let seg = ret_r * 0.28;
-                for (vx, vy, dx1, dy1, dx2, dy2) in [
-                    (x - ret_r, y, seg, -seg * 0.36, seg, seg * 0.36),
-                    (x + ret_r, y, -seg, -seg * 0.36, -seg, seg * 0.36),
-                    (x, y - ret_r * 0.36, -seg, seg * 0.36, seg, seg * 0.36),
-                    (x, y + ret_r * 0.36, -seg, -seg * 0.36, seg, -seg * 0.36),
-                ] {
-                    let pv = pt(vx, vy);
-                    let p1 = pt(vx + dx1, vy + dy1);
-                    let p2 = pt(vx + dx2, vy + dy2);
-                    MoveToEx(dc, p1.x, p1.y, null_mut());
-                    LineTo(dc, pv.x, pv.y);
-                    LineTo(dc, p2.x, p2.y);
-                }
-                if charge_t > 0.04 && fade < 0.2 {
-                    let target_ring = mark * (1.55 + 0.55 * charge_pulse);
-                    stroke_diamond(
-                        x,
-                        y,
-                        target_ring,
-                        lerp_color(
-                            col_top,
-                            amber_accent,
-                            0.62 * charge_t * (1.0 - 0.35 * charge_pulse),
-                        ),
-                        1,
-                    );
+                match shape {
+                    BlockShape::Round => {
+                        let dr = tw * 0.96;
+                        // Machined recessed elliptical inlay cradling the circular target dot.
+                        if !self.fast_resize && fade < 0.72 {
+                            let inlay_rx = dr * 0.58;
+                            let inlay_ry = inlay_rx * 0.36;
+                            let well_col = lerp_color(
+                                col_top,
+                                if is_dark { shadow_ink } else { col_left },
+                                (if is_dark { 0.24 } else { 0.32 }) * (1.0 - fade),
+                            );
+                            oval(
+                                pt(x - inlay_rx, y - inlay_ry),
+                                pt(x + inlay_rx, y + inlay_ry),
+                                well_col,
+                            );
+                            stroke_ellipse(
+                                x,
+                                y,
+                                inlay_rx,
+                                lerp_color(
+                                    col_top,
+                                    if is_dark { shadow_ink } else { rim_outline },
+                                    (if is_dark { 0.44 } else { 0.45 }) * (1.0 - fade),
+                                ),
+                                1,
+                            );
+                        }
+                        let mark = dr * 0.14 * (1.0 + 0.28 * seat_ping);
+                        oval(
+                            pt(x - mark, y - mark * 0.36),
+                            pt(x + mark, y + mark * 0.36),
+                            col_mark,
+                        );
+                        // 4 radial reticle ticks at cardinal ellipse axes.
+                        let ret_r = dr * 0.34 * ret_pulse;
+                        let tick_in = ret_r * 0.68;
+                        SetDCPenColor(dc, ret_col);
+                        for (ox, oy, ix, iy) in [
+                            (x - ret_r, y, x - tick_in, y),
+                            (x + ret_r, y, x + tick_in, y),
+                            (x, y - ret_r * 0.36, x, y - tick_in * 0.36),
+                            (x, y + ret_r * 0.36, x, y + tick_in * 0.36),
+                        ] {
+                            let p0 = pt(ox, oy);
+                            let p1 = pt(ix, iy);
+                            MoveToEx(dc, p0.x, p0.y, null_mut());
+                            LineTo(dc, p1.x, p1.y);
+                        }
+                        if charge_t > 0.04 && fade < 0.2 {
+                            let target_ring = mark * (1.60 + 0.55 * charge_pulse);
+                            stroke_ellipse(
+                                x,
+                                y,
+                                target_ring,
+                                lerp_color(
+                                    col_top,
+                                    amber_accent,
+                                    0.62 * charge_t * (1.0 - 0.35 * charge_pulse),
+                                ),
+                                1,
+                            );
+                        }
+                    }
+                    BlockShape::Square => {
+                        // Subtle CNC-machined recessed diamond inlay cradling the target reticle.
+                        if !self.fast_resize && fade < 0.72 {
+                            let inlay_r = tw * 0.56;
+                            let i_l = pt(x - inlay_r, y);
+                            let i_b = pt(x, y - inlay_r * 0.36);
+                            let i_r = pt(x + inlay_r, y);
+                            let i_f = pt(x, y + inlay_r * 0.36);
+                            let well_col = lerp_color(
+                                col_top,
+                                if is_dark { shadow_ink } else { col_left },
+                                (if is_dark { 0.24 } else { 0.32 }) * (1.0 - fade),
+                            );
+                            face(&[i_l, i_b, i_r, i_f], well_col);
+                            // Top-left recessed inner shadow + bottom-right inner catchlight bevel.
+                            SetDCPenColor(
+                                dc,
+                                lerp_color(
+                                    col_top,
+                                    shadow_ink,
+                                    (if is_dark { 0.42 } else { 0.26 }) * (1.0 - fade),
+                                ),
+                            );
+                            MoveToEx(dc, i_l.x, i_l.y, null_mut());
+                            LineTo(dc, i_b.x, i_b.y);
+                            LineTo(dc, i_r.x, i_r.y);
+                            SetDCPenColor(
+                                dc,
+                                lerp_color(
+                                    col_top,
+                                    rgb(0xffffff),
+                                    (if is_dark { 0.26 } else { 0.72 }) * (1.0 - fade),
+                                ),
+                            );
+                            MoveToEx(dc, i_l.x, i_l.y, null_mut());
+                            LineTo(dc, i_f.x, i_f.y);
+                            LineTo(dc, i_r.x, i_r.y);
+                        }
+                        let mark = tw * 0.135 * (1.0 + 0.28 * seat_ping);
+                        face(
+                            &[
+                                pt(x - mark, y),
+                                pt(x, y - mark * 0.36),
+                                pt(x + mark, y),
+                                pt(x, y + mark * 0.36),
+                            ],
+                            col_mark,
+                        );
+                        let ret_r = tw * 0.31 * ret_pulse;
+                        SetDCPenColor(dc, ret_col);
+                        let seg = ret_r * 0.28;
+                        for (vx, vy, dx1, dy1, dx2, dy2) in [
+                            (x - ret_r, y, seg, -seg * 0.36, seg, seg * 0.36),
+                            (x + ret_r, y, -seg, -seg * 0.36, -seg, seg * 0.36),
+                            (x, y - ret_r * 0.36, -seg, seg * 0.36, seg, seg * 0.36),
+                            (x, y + ret_r * 0.36, -seg, -seg * 0.36, seg, -seg * 0.36),
+                        ] {
+                            let pv = pt(vx, vy);
+                            let p1 = pt(vx + dx1, vy + dy1);
+                            let p2 = pt(vx + dx2, vy + dy2);
+                            MoveToEx(dc, p1.x, p1.y, null_mut());
+                            LineTo(dc, pv.x, pv.y);
+                            LineTo(dc, p2.x, p2.y);
+                        }
+                        if charge_t > 0.04 && fade < 0.2 {
+                            let target_ring = mark * (1.55 + 0.55 * charge_pulse);
+                            stroke_diamond(
+                                x,
+                                y,
+                                target_ring,
+                                lerp_color(
+                                    col_top,
+                                    amber_accent,
+                                    0.62 * charge_t * (1.0 - 0.35 * charge_pulse),
+                                ),
+                                1,
+                            );
+                        }
+                    }
                 }
             }
         }
 
         let k_size = (tile * 0.155).min(h * 0.064).min(15.);
 
-        // 9-pearl parabolic luminous aim trajectory arc while charging.
+        // 9-pearl progressive parabolic luminous aim trajectory arc while charging.
         if charge_t > 0.04 {
             const AIM_PEARLS: usize = 9;
+            let coil_arc = if self.motion {
+                charge_coil(hold_s)
+            } else {
+                1.0
+            };
             for i in 0..AIM_PEARLS {
                 let frac = i as f32 / (AIM_PEARLS - 1) as f32;
+                let pearl_pos = (i as f32 + 0.45) / AIM_PEARLS as f32;
+                let prog_reveal = smootherstep(
+                    pearl_pos - 0.22,
+                    pearl_pos + 0.06,
+                    0.18 + coil_arc * 1.04,
+                );
+                if prog_reveal <= 0.04 {
+                    continue;
+                }
+                let wavefront = (1.0 - ((coil_arc * 1.05 - pearl_pos).abs() / 0.18).clamp(0.0, 1.0))
+                    * if self.motion { 0.45 } else { 0.0 };
                 let u = 0.14 + frac * 0.72;
                 let (dx, dy) = ground(u);
                 let arc_lift = 4.0 * u * (1.0 - u) * h * 0.16 * (0.35 + 0.65 * charge_t);
@@ -2718,11 +3369,12 @@ impl Scene {
                     0.68
                 };
                 let arch_env = 0.62 + 0.38 * (1.0 - (frac - 0.5).abs() * 2.0);
-                let strength = (charge_t * (0.28 + 0.44 * wave) * arch_env).clamp(0.0, 1.0);
+                let strength = (charge_t * prog_reveal * (0.30 + 0.42 * wave + wavefront) * arch_env)
+                    .clamp(0.0, 1.0);
                 let p = pt(dx, dy - arc_lift);
-                let halo_r = ((scale * (2.2 + 0.6 * wave)).round().max(2.0)) as i32;
-                let core_r = ((scale * (1.25 + 0.35 * wave)).round().max(1.0)) as i32;
-                let halo_col = lerp_color(stage_floor, amber_accent, strength * 0.36);
+                let halo_r = ((scale * (2.2 + 0.65 * wave + 0.5 * wavefront)).round().max(2.0)) as i32;
+                let core_r = ((scale * (1.25 + 0.35 * wave + 0.3 * wavefront)).round().max(1.0)) as i32;
+                let halo_col = lerp_color(stage_floor, amber_accent, strength * 0.38);
                 let core_col = lerp_color(stage_floor, amber_accent, strength);
                 oval(
                     POINT { x: p.x - halo_r, y: p.y - halo_r },
@@ -2734,8 +3386,8 @@ impl Scene {
                     POINT { x: p.x + core_r, y: p.y + core_r },
                     core_col,
                 );
-                if core_r >= 2 && wave > 0.55 {
-                    let spec_col = lerp_color(core_col, rgb(0xfffefa), 0.55 * wave);
+                if core_r >= 2 && (wave > 0.50 || wavefront > 0.15) {
+                    let spec_col = lerp_color(core_col, rgb(0xfffefa), (0.55 * wave + wavefront).clamp(0.0, 0.92));
                     oval(
                         POINT { x: p.x - 1, y: p.y - 1 },
                         POINT { x: p.x, y: p.y },
@@ -2826,6 +3478,50 @@ impl Scene {
                         }
                     }
                 }
+                // 5 lightweight anti-aliased spark motes trailing gently along the flight arc.
+                if !self.fast_resize && pose.flight_progress > 0.06 {
+                    for (m_idx, (ms_off, perp_y, drift_x)) in [
+                        (26u64, -3.2_f32, -1.2_f32),
+                        (52, 2.8, 0.8),
+                        (78, -4.0, -0.6),
+                        (104, 3.6, 1.4),
+                        (132, -2.4, -1.0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if age.as_millis() < ms_off as u128 {
+                            continue;
+                        }
+                        let past = jump.pose(jump.started + age.saturating_sub(Duration::from_millis(ms_off)));
+                        if past.lift < 0.02 {
+                            continue;
+                        }
+                        let m_along = past.camera + past.along - pose.camera;
+                        let (mx0, my0) = ground(m_along);
+                        let life = 1.0 - (m_idx as f32 / 5.0);
+                        let mp = pt(
+                            mx0 + drift_x * (1.2 - life * 0.5),
+                            my0 - past.lift * h + perp_y * (1.15 - life * 0.35),
+                        );
+                        let mr_h = (scale * (1.9 * life + 0.9)).round().max(2.0) as i32;
+                        let mr_c = (scale * (0.95 * life + 0.55)).round().max(1.0) as i32;
+                        oval(
+                            POINT { x: mp.x - mr_h, y: mp.y - mr_h },
+                            POINT { x: mp.x + mr_h, y: mp.y + mr_h },
+                            lerp_color(stage_floor, amber_accent, (0.34 * life * life).clamp(0.0, 1.0)),
+                        );
+                        oval(
+                            POINT { x: mp.x - mr_c, y: mp.y - mr_c },
+                            POINT { x: mp.x + mr_c, y: mp.y + mr_c },
+                            lerp_color(
+                                stage_floor,
+                                lerp_color(amber_accent, rgb(0xfff6dc), 0.50 * life),
+                                (0.78 * life).clamp(0.0, 1.0),
+                            ),
+                        );
+                    }
+                }
                 // Warm radial glow + luminous leading spark beneath the airborne pawn.
                 if pose.flight_progress > 0.04 && pose.flight_progress < 0.96 {
                     let lead = pts_ribbon[RIBBON_N - 1];
@@ -2853,7 +3549,69 @@ impl Scene {
                 let ly = base_ly + if depressed_tile == Some(jump.to) { dip_px } else { 0.0 };
                 let post_s = (age - flight).as_secs_f32();
                 let impact_boost = 1.0 + 0.16 * pose.landing_energy.clamp(0.0, 1.5);
-                // Outward touchdown dust motes.
+                let (_, land_shape, land_rel) = self.resolve_tile_geometry(jump.to, pose.target_tile);
+                let land_tw = tile * land_rel;
+                // Graceful 0.14s post-touchdown flight ribbon tail retraction into (lx, ly).
+                let retract_a = ribbon_retract_alpha(post_s, 0.14);
+                if retract_a > 0.02 {
+                    const RETRACT_N: usize = 12;
+                    let rp = (post_s / 0.14).clamp(0.0, 1.0);
+                    let tail_span = (150.0 * (1.0 - 0.65 * rp)).max(24.0);
+                    let mut pts_ret = [POINT::default(); RETRACT_N];
+                    for (idx, dst) in pts_ret.iter_mut().enumerate() {
+                        if idx == RETRACT_N - 1 {
+                            *dst = pt(lx, ly);
+                        } else {
+                            let u = 1.0 - idx as f32 / (RETRACT_N - 1) as f32;
+                            let ms_back = (u * tail_span).round() as u64;
+                            let past = jump.pose(
+                                jump.started + flight.saturating_sub(Duration::from_millis(ms_back)),
+                            );
+                            let past_along = past.camera + past.along - pose.camera;
+                            let (px, py) = ground(past_along);
+                            *dst = pt(px, py - past.lift * h);
+                        }
+                    }
+                    let thick_scale = 0.55 + 0.45 * retract_a;
+                    for pass in 0..2 {
+                        for idx in 1..RETRACT_N {
+                            let prev = pts_ret[idx - 1];
+                            let p = pts_ret[idx];
+                            let frac = idx as f32 / (RETRACT_N - 1) as f32;
+                            let f2 = safe_powf(frac, 1.80) * retract_a;
+                            let (col, thick) = if pass == 0 {
+                                (
+                                    lerp_color(stage_floor, amber_accent, 0.40 * f2),
+                                    ((aa_stroke as f32) * (1.50 + 2.40 * frac) * thick_scale)
+                                        .round()
+                                        .max(1.0) as i32,
+                                )
+                            } else {
+                                let core_target = lerp_color(
+                                    amber_accent,
+                                    rgb(0xfff6dc),
+                                    0.32 * frac * frac,
+                                );
+                                (
+                                    lerp_color(stage_floor, core_target, (0.14 + 0.78 * f2).clamp(0.0, 1.0)),
+                                    ((aa_stroke as f32) * (0.85 + 1.35 * frac) * thick_scale)
+                                        .round()
+                                        .max(1.0) as i32,
+                                )
+                            };
+                            if thick <= 1 {
+                                SelectObject(dc, GetStockObject(DC_PEN));
+                                SetDCPenColor(dc, col);
+                                MoveToEx(dc, prev.x, prev.y, null_mut());
+                                LineTo(dc, p.x, p.y);
+                            } else if let Some(_guard) = PenGuard::round_solid(dc, thick, col) {
+                                MoveToEx(dc, prev.x, prev.y, null_mut());
+                                LineTo(dc, p.x, p.y);
+                            }
+                        }
+                    }
+                }
+                // Outward touchdown dust motes scaled to landed block width.
                 if post_s < 0.26 {
                     let mp = (post_s / 0.26).clamp(0.0, 1.0);
                     let mease = ease_out_cubic(mp);
@@ -2864,8 +3622,8 @@ impl Scene {
                         (-0.85, -0.31),
                         (0.85, -0.31),
                     ] {
-                        let mx = lx + dx_dir * tile * (0.18 + 0.26 * mease) * impact_boost;
-                        let my = ly + dy_dir * tile * (0.18 + 0.26 * mease) - (1.0 - mp) * 1.8;
+                        let mx = lx + dx_dir * land_tw * (0.18 + 0.26 * mease) * impact_boost;
+                        let my = ly + dy_dir * land_tw * (0.18 + 0.26 * mease) - (1.0 - mp) * 1.8;
                         let mr = ((1.0 - 0.55 * mp) * scale * 1.2).max(1.0).round() as i32;
                         let mp_pt = pt(mx, my);
                         oval(
@@ -2878,10 +3636,11 @@ impl Scene {
                 if jump.bullseye_ripple_start().is_none_or(|t| now < t) {
                     let (r_ease, alpha) = impact_ring_curve(post_s, 0.46);
                     if alpha > 0.01 {
-                        stroke_diamond(
+                        stroke_shape_ring(
+                            land_shape,
                             lx,
                             ly,
-                            tile * (0.16 + 0.76 * r_ease) * impact_boost,
+                            land_tw * (0.16 + 0.76 * r_ease) * impact_boost,
                             lerp_color(c.chip, c.muted, alpha),
                             aa_stroke,
                         );
@@ -2891,7 +3650,7 @@ impl Scene {
                     if now >= b_start {
                         let bs = now.saturating_duration_since(b_start).as_secs_f32();
                         let b_dur = Jump::BULLSEYE_DURATION.as_secs_f32();
-                        // Staggered multi-wave bullseye rings.
+                        // Staggered multi-wave bullseye rings matching landed block shape & width.
                         let waves: &[(f32, f32, f32, i32, f32)] = if jump.combo >= 2 {
                             &[
                                 (0.00, 0.16, 0.84, (aa_stroke + 1).min(3), 1.00),
@@ -2911,10 +3670,11 @@ impl Scene {
                             }
                             let (r_ease, alpha) = impact_ring_curve(ws, (b_dur - delay).max(0.15));
                             if alpha > 0.01 {
-                                stroke_diamond(
+                                stroke_shape_ring(
+                                    land_shape,
                                     lx,
                                     ly,
-                                    tile * (r0 + r_span * r_ease),
+                                    land_tw * (r0 + r_span * r_ease),
                                     lerp_color(
                                         c.chip,
                                         amber_accent,
@@ -2930,8 +3690,8 @@ impl Scene {
                             let se = ease_out_cubic(sp);
                             let spark_col = lerp_color(amber_accent, stage_floor, sp * sp);
                             let spark_count = if jump.combo >= 2 { 8 } else { 6 };
-                            let r_in = tile * (0.24 + 0.58 * se);
-                            let r_out = tile * (0.36 + 0.72 * se - 0.14 * sp);
+                            let r_in = land_tw * (0.24 + 0.58 * se);
+                            let r_out = land_tw * (0.36 + 0.72 * se - 0.14 * sp);
                             if let Some(_guard) = PenGuard::round_solid(dc, aa_stroke, spark_col) {
                                 for i in 0..spark_count {
                                     let ang = i as f32
@@ -2961,7 +3721,7 @@ impl Scene {
                                 for i in 0..count {
                                     let fi = i as f32;
                                     let ang = fi * (std::f32::consts::TAU / count as f32) + 0.6;
-                                    let drift_x = ang.cos() * tile * (0.14 + 0.22 * ee);
+                                    let drift_x = ang.cos() * land_tw * (0.14 + 0.22 * ee);
                                     let rise_y = (10.0 + (i % 3) as f32 * 7.0) * ee;
                                     let wobble = (bs * 8.0 + fi * 1.7).sin() * 1.4;
                                     let ep_pt = pt(lx + drift_x + wobble, ly - rise_y - 4.0);
@@ -2991,16 +3751,38 @@ impl Scene {
         };
         let gy = base_gy + standing_dip + charge_tile_comp;
         if charge_t > 0.02 {
-            let ring_r = tile * (0.26 + 0.11 * charge_t + 0.048 * charge_pulse * charge_t);
-            stroke_diamond(
+            let stand_k = (cam + pose.along).round() as i32;
+            let (_, stand_shape, stand_rel) = self.resolve_tile_geometry(stand_k, pose.target_tile);
+            let stand_tw = tile * stand_rel;
+            let ring_r = stand_tw * (0.26 + 0.11 * charge_t + 0.048 * charge_pulse * charge_t);
+            stroke_shape_ring(
+                stand_shape,
                 gx,
                 gy,
                 ring_r,
                 lerp_color(c.chip, amber_accent, 0.84 * charge_t),
                 aa_stroke,
             );
-            if charge_t > 0.22 {
-                stroke_diamond(
+            // Two staggered contracting concentric energy rings pulling inward while coiling.
+            if self.motion && charge_t > 0.12 {
+                for r_i in 0..2 {
+                    let cyc = (phase_s * 1.45 + r_i as f32 * 0.50).fract();
+                    let env = smootherstep(0.0, 0.22, cyc) * (1.0 - smootherstep(0.68, 1.0, cyc));
+                    if env > 0.04 {
+                        let c_rad = stand_tw * (0.56 - 0.38 * ease_out_cubic(cyc));
+                        stroke_shape_ring(
+                            stand_shape,
+                            gx,
+                            gy,
+                            c_rad,
+                            lerp_color(c.chip, amber_accent, (0.62 * charge_t * env).clamp(0.0, 1.0)),
+                            1,
+                        );
+                    }
+                }
+            } else if charge_t > 0.22 {
+                stroke_shape_ring(
+                    stand_shape,
                     gx,
                     gy,
                     ring_r * (0.66 + 0.09 * (1.0 - charge_pulse)),
@@ -3010,12 +3792,14 @@ impl Scene {
             }
         }
 
-        // Organic pre-jump charge crouch + flight stretch + damped touchdown squash.
+        // Organic pre-jump charge crouch + flight stretch + damped touchdown squash (volume-preserving).
         let eff_squash = (pose.squash + charge_crouch).clamp(-0.32, 0.95);
+        let (sq_x, sq_y) = volume_squash_scale(eff_squash);
 
-        // Velocity-coupled directional ground shadow beneath the pawn (true dark shadow in both themes).
-        let shadow_fade = (pose.lift / 0.35).clamp(0.0, 0.85);
-        let sr = k_size * 0.96 * (1.0 - 0.36 * shadow_fade) * (1.0 + 0.10 * eff_squash);
+        // Velocity-coupled altitude-responsive soft ground shadow beneath the pawn (boosted on impact).
+        let impact_shadow = 1.0 + 0.16 * pose.landing_energy.clamp(0.0, 1.5);
+        let shadow_fade = (pose.lift / 0.35).clamp(0.0, 0.88);
+        let sr = k_size * 0.96 * (1.0 - 0.38 * shadow_fade) * sq_x;
         let on_tile = pose.along.abs() < 0.35 || (pose.along - 1.0).abs() < 0.35;
         let shadow_surface = if on_tile {
             if is_dark { rgb(0x3a362e) } else { rgb(0xfefcf8) }
@@ -3038,22 +3822,25 @@ impl Scene {
         let cast_dx = sr * (0.20 + 0.24 * shadow_fade) + vel_shift;
         let cast_dy = sr * (0.09 + 0.09 * shadow_fade);
         let cast_alpha = (if is_dark { 0.42 } else { 0.20 }) * (1.0 - 0.72 * shadow_fade);
-        let contact_alpha = (if is_dark { 0.72 } else { 0.36 }) * (1.0 - 0.78 * shadow_fade);
+        let contact_alpha = (if is_dark { 0.72 } else { 0.36 })
+            * (1.0 - 0.78 * shadow_fade)
+            * impact_shadow;
+        let contact_rx = sr * 0.92 * (1.0 + 0.06 * pose.landing_energy.clamp(0.0, 1.5));
         oval(
             pt(gx + cast_dx - sr * 1.14, gy + cast_dy - sr * 0.38),
             pt(gx + cast_dx + sr * 1.14, gy + cast_dy + sr * 0.38),
             lerp_color(shadow_surface, shadow_ink, cast_alpha.clamp(0.0, 1.0)),
         );
         oval(
-            pt(gx - sr * 0.92, gy - sr * 0.32),
-            pt(gx + sr * 0.92, gy + sr * 0.32),
-            lerp_color(shadow_surface, shadow_ink, contact_alpha.clamp(0.0, 1.0)),
+            pt(gx - contact_rx, gy - contact_rx * 0.35),
+            pt(gx + contact_rx, gy + contact_rx * 0.35),
+            lerp_color(shadow_surface, shadow_ink, contact_alpha.clamp(0.0, 0.92)),
         );
 
         let (x, raw_y) = feet(pose);
         let y = raw_y + standing_dip + charge_tile_comp;
-        let width = k_size * (1.0 + 0.14 * eff_squash);
-        let height = k_size * (1.0 - 0.18 * eff_squash);
+        let width = k_size * sq_x;
+        let height = k_size * sq_y;
         let lean = if self.motion && pose.lean.is_finite() {
             pose.lean + charge_lean
         } else {
@@ -3164,6 +3951,23 @@ impl Scene {
         EndPath(dc);
         SetDCBrushColor(dc, shadow_cres);
         FillPath(dc);
+
+        // Warm lower-skirt ambient amber bounce reflection while charging or on a combo streak.
+        let bounce_t = charge_t.max(if self.combo_streak >= 2 { 0.45 } else { 0.0 });
+        if bounce_t > 0.04 {
+            let bounce_col = lerp_color(
+                pawn_body,
+                AMBER,
+                (if is_dark { 0.34 } else { 0.42 }) * bounce_t,
+            );
+            let b_pts = [
+                pawn(-0.74, 0.02),
+                pawn(0.74, 0.02),
+                pawn(0.64, 0.22),
+                pawn(-0.64, 0.22),
+            ];
+            face(&b_pts, bounce_col);
+        }
 
         // Precision metallic neck collar ring with specular highlight.
         let collar_col = if charge_t > 0.05 || self.combo_streak >= 2 {
@@ -3399,6 +4203,8 @@ struct DiagramCacheKey {
     charging: u32,
     spot_x: u32,
     spot_y: u32,
+    tile_specs_fp: u64,
+    target_size_bits: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3415,6 +4221,8 @@ fn build_diagram_cache_key(
     combo_badge: f32,
     charging: f32,
     stage_spot: (f32, f32),
+    tile_specs_fp: u64,
+    target_size: f32,
     ripple_active: bool,
 ) -> Option<DiagramCacheKey> {
     let charge_active = charging > 0.02;
@@ -3443,6 +4251,8 @@ fn build_diagram_cache_key(
         charging: charging.to_bits(),
         spot_x: stage_spot.0.to_bits(),
         spot_y: stage_spot.1.to_bits(),
+        tile_specs_fp,
+        target_size_bits: target_size.to_bits(),
     })
 }
 
@@ -3469,6 +4279,7 @@ struct DiagramBuffer {
     ss: Surface,
     out: Surface,
     cache: Option<DiagramCacheKey>,
+    prewarmed_frame: Option<(Instant, i32, i32, bool, u64, u32)>,
     last_dark: bool,
     backdrop_key: Option<BackdropKey>,
     backdrop_1x: Vec<u32>,
@@ -3609,6 +4420,7 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
 impl DiagramBuffer {
     unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
+        self.prewarmed_frame = None;
         (self.ss.ensure(dc, w * 2, h * 2) && self.out.ensure(dc, w, h))
             .then_some((self.ss.dc, self.out.dc))
     }
@@ -3897,6 +4709,59 @@ pub fn idle() {
     });
 }
 
+/// Render the animated stage before waiting for the next compositor tick.
+pub unsafe fn prewarm_diagram(hwnd: HWND) {
+    SCENE.with_borrow(|s| {
+        let Some(s) = s else { return };
+        if s.fast_resize {
+            return;
+        }
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return;
+        }
+        let (_, amount, pose) = s.stage_frame();
+        s.draw_diagram_aa(dc, amount, pose, true);
+        ReleaseDC(hwnd, dc);
+    });
+}
+
+unsafe fn fill_card_softbox_apron(
+    dc: HDC,
+    card_px: RECT,
+    clip_r: RECT,
+    layout: Layout,
+    c: Colors,
+    is_activity: bool,
+) {
+    let cw = (card_px.right - card_px.left).max(1);
+    let ch = (card_px.bottom - card_px.top).max(1);
+    if cw <= 8 || ch <= 24 {
+        return;
+    }
+    let is_dark = is_dark_colors(c);
+    let apron_h = layout.px(if is_activity { 32 } else { 48 }).min((ch - 6).max(4));
+    let band_h = (apron_h / 4).max(1);
+    let top_lift = if is_dark { 0.032 } else { 0.50 };
+    for b in 0..4 {
+        let frac = (4 - b) as f32 / 4.0;
+        let by = card_px.top + 2 + b * band_h;
+        let bh = if b == 3 {
+            (card_px.top + 2 + apron_h - by).max(0)
+        } else {
+            band_h
+        };
+        if bh > 0 {
+            let band_r = rect(card_px.left + 1, by, (cw - 2).max(1), bh);
+            let mut clipped = RECT::default();
+            if IntersectRect(&mut clipped, &band_r, &clip_r) != 0 {
+                let col = lerp_color(c.panel, rgb(0xfffefa), top_lift * frac * frac);
+                fill(dc, clipped, col);
+            }
+        }
+    }
+}
+
 unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 {
@@ -3932,20 +4797,10 @@ unsafe fn paint_region(scene: &Scene, dc: HDC, dirty: RECT) {
     if diagram_only {
         // DiagramBuffer already renders into its own offscreen DIB and BitBlts atomically;
         // avoid a redundant BACKBUF clear + double BitBlt on every jump/charging frame.
-        let (t, pose) = animation_frame(
-            scene.motion,
-            scene.frame_time,
-            scene.transition,
-            scene.landing,
-        );
-        let amount = if scene.motion {
-            spring_curve(t * ENTRY_DURATION.as_secs_f32(), 0.36, 0.80)
-        } else {
-            1.
-        };
+        let (_, amount, pose) = scene.stage_frame();
         let saved = SaveDC(dc);
         IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
-        scene.draw_diagram_aa(dc, scene.layout.diagram(), amount, pose, scene.frame_time);
+        scene.draw_diagram_aa(dc, amount, pose, false);
         RestoreDC(dc, saved);
         return;
     }
@@ -3982,20 +4837,27 @@ pub unsafe fn paint(hwnd: HWND) {
     let dc = BeginPaint(hwnd, &mut ps);
     SCENE.with_borrow(|s| {
         if let Some(s) = s {
-            if disjoint.is_empty() {
-                paint_region(s, dc, ps.rcPaint);
-            } else {
-                for &r in disjoint {
-                    let mut clipped = RECT::default();
-                    if IntersectRect(&mut clipped, &r, &ps.rcPaint) != 0 {
-                        paint_region(s, dc, clipped);
-                    }
-                }
-            }
+            paint_regions(s, dc, ps.rcPaint, disjoint);
         }
     });
     EndPaint(hwnd, &ps);
 }
+
+// All rectangles in one paint share the same prepared animation frame.
+unsafe fn paint_regions(scene: &Scene, dc: HDC, dirty: RECT, disjoint: &[RECT]) {
+    if disjoint.is_empty() {
+        paint_region(scene, dc, dirty);
+    } else {
+        for &r in disjoint {
+            let mut clipped = RECT::default();
+            if IntersectRect(&mut clipped, &r, &dirty) != 0 {
+                paint_region(scene, dc, clipped);
+            }
+        }
+    }
+    DIAGRAM_BUF.with_borrow_mut(|buf| buf.prewarmed_frame = None);
+}
+
 unsafe fn chamfered_polygon(dc: HDC, r: RECT, cut: i32, fill_color: u32, stroke_color: u32) {
     let pts = [
         POINT {
@@ -4091,9 +4953,66 @@ unsafe fn draw_top_specular(
             if x1 > x0 {
                 let col = lerp_color(top_hi, peak_tint, peak_strength * bell);
                 fill(dc, rect(x0, r.top + 1, x1 - x0, 1), col);
+                // Soft cursor-tracking upper glass sheen directly beneath the 1px specular edge.
+                if r.bottom - r.top >= 14 {
+                    let glass_a = (strength * hover * bell * if is_dark { 0.14 } else { 0.22 })
+                        .clamp(0.0, 0.36);
+                    if glass_a > 0.02 {
+                        let gcol = lerp_color(base, peak_tint, glass_a);
+                        fill(dc, rect(x0, r.top + 2, x1 - x0, 2), gcol);
+                    }
+                }
             }
         }
     }
+}
+
+unsafe fn draw_sun_icon(dc: HDC, cx: i32, cy: i32, scale: f32, fg: u32) {
+    let core_r = (2.3 * scale).round().max(2.0) as i32;
+    let r_in = 3.4 * scale;
+    let r_out = 5.0 * scale;
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCPenColor(dc, fg);
+    SetDCBrushColor(dc, fg);
+    Ellipse(
+        dc,
+        cx - core_r,
+        cy - core_r,
+        cx + core_r + 1,
+        cy + core_r + 1,
+    );
+    for i in 0..8 {
+        let ang = i as f32 * (std::f32::consts::FRAC_PI_4);
+        let (sa, ca) = ang.sin_cos();
+        let x0 = cx + (ca * r_in).round() as i32;
+        let y0 = cy + (sa * r_in).round() as i32;
+        let x1 = cx + (ca * r_out).round() as i32;
+        let y1 = cy + (sa * r_out).round() as i32;
+        MoveToEx(dc, x0, y0, null_mut());
+        LineTo(dc, x1, y1);
+    }
+}
+
+unsafe fn draw_moon_icon(dc: HDC, cx: i32, cy: i32, scale: f32, fg: u32, bg_cut: u32) {
+    let mr = (4.2 * scale).round().max(3.0) as i32;
+    let cut_r = (3.6 * scale).round().max(2.0) as i32;
+    let ox = (2.2 * scale).round().max(2.0) as i32;
+    let oy = -(1.4 * scale).round().max(1.0) as i32;
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCPenColor(dc, fg);
+    SetDCBrushColor(dc, fg);
+    Ellipse(dc, cx - mr, cy - mr, cx + mr + 1, cy + mr + 1);
+    SetDCPenColor(dc, bg_cut);
+    SetDCBrushColor(dc, bg_cut);
+    Ellipse(
+        dc,
+        cx + ox - cut_r,
+        cy + oy - cut_r,
+        cx + ox + cut_r + 1,
+        cy + oy + cut_r + 1,
+    );
 }
 
 unsafe fn draw_theme_slider(
@@ -4244,8 +5163,35 @@ unsafe fn draw_theme_slider(
     } else {
         lerp_color(c.muted, c.ink, 0.58)
     };
-    label(dc, left_rect, s.fonts.small, base_text, "浅色", DT_CENTER);
-    label(dc, right_rect, s.fonts.small, base_text, "深色", DT_CENTER);
+    let draw_segment = |seg_r: RECT, is_moon: bool, fg: u32, cut_bg: u32, text_s: &str| {
+        let seg_w = seg_r.right - seg_r.left;
+        let show_icon = seg_w >= s.layout.px(48);
+        if show_icon {
+            let icon_w = s.layout.px(11).max(9);
+            let gap = s.layout.px(4).max(3);
+            let text_w = s.layout.px(26).max(20);
+            let group_w = icon_w + gap + text_w;
+            let gx = seg_r.left + ((seg_w - group_w) / 2).max(2);
+            let icx = gx + icon_w / 2;
+            let icy = (seg_r.top + seg_r.bottom) / 2;
+            if is_moon {
+                draw_moon_icon(dc, icx, icy, s.layout.scale, fg, cut_bg);
+            } else {
+                draw_sun_icon(dc, icx, icy, s.layout.scale, fg);
+            }
+            let tr = rect(
+                gx + icon_w + gap,
+                seg_r.top,
+                (seg_r.right - (gx + icon_w + gap) - 1).max(1),
+                seg_r.bottom - seg_r.top,
+            );
+            label(dc, tr, s.fonts.small, fg, text_s, DT_LEFT);
+        } else {
+            label(dc, seg_r, s.fonts.small, fg, text_s, DT_CENTER);
+        }
+    };
+    draw_segment(left_rect, false, base_text, c.track, "浅色");
+    draw_segment(right_rect, true, base_text, c.track, "深色");
 
     let saved = SaveDC(dc);
     IntersectClipRect(
@@ -4256,8 +5202,8 @@ unsafe fn draw_theme_slider(
         thumb_rect.bottom,
     );
     let active_text = if off { c.muted } else { rgb(0x171714) };
-    label(dc, left_rect, s.fonts.small, active_text, "浅色", DT_CENTER);
-    label(dc, right_rect, s.fonts.small, active_text, "深色", DT_CENTER);
+    draw_segment(left_rect, false, active_text, thumb_color, "浅色");
+    draw_segment(right_rect, true, active_text, thumb_color, "深色");
     RestoreDC(dc, saved);
 }
 
@@ -4279,12 +5225,13 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
         let press = if off {
             0.0
         } else if s.motion {
-            anim.press.value.clamp(0.0, 1.15)
+            anim.press.value.clamp(-0.18, 1.25)
         } else if selected {
             1.0
         } else {
             0.0
         };
+        let press_pos = press.clamp(0.0, 1.0);
         let flash = if off || !s.motion {
             0.0
         } else {
@@ -4316,12 +5263,23 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let zoom = matches!(id, Id::LogSmaller | Id::LogLarger | Id::LogCopy);
             fill(dc, r, c.panel);
 
-            // Optical hover elevation lift & spring press depression.
+            // Optical hover elevation lift & spring press 1.5px compression dip + rebound.
+            let is_seg_left = id == Id::LogSmaller;
+            let is_seg_right = id == Id::LogLarger;
             let shadow_room = if zoom { 1 } else { s.layout.px(2).clamp(1, 2) };
-            let lift_f = (hover * (1.0 - press.clamp(0.0, 1.0))).clamp(0.0, 1.0);
-            let shrink = (press * s.layout.px(if zoom { 1 } else { 2 }) as f32)
-                .round()
-                .clamp(0.0, 3.0) as i32;
+            let lift_f = (hover * (1.0 - press_pos)).clamp(0.0, 1.0);
+            let dip_y = if zoom {
+                (press * s.layout.px(1) as f32).round().clamp(0.0, 1.0) as i32
+            } else {
+                (press * (1.5 * s.layout.scale)).round().clamp(-1.0, 2.0) as i32
+            };
+            let shrink_x = if is_seg_left || is_seg_right {
+                0
+            } else {
+                (press_pos * s.layout.px(1) as f32)
+                    .round()
+                    .clamp(0.0, 2.0) as i32
+            };
             let lift_px = if !zoom && en > 0.25 {
                 (lift_f * 1.0).round() as i32
             } else {
@@ -4329,17 +5287,24 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             };
             let rest_drop = if zoom { 0 } else { 1 };
             let br = RECT {
-                left: r.left + shrink,
-                top: r.top + rest_drop - lift_px + shrink,
-                right: (r.right - shrink).max(r.left + shrink + 4),
-                bottom: (r.bottom - shadow_room + rest_drop - lift_px - shrink)
-                    .max(r.top + rest_drop - lift_px + shrink + 4),
+                left: r.left + shrink_x,
+                top: (r.top + rest_drop - lift_px + dip_y).max(r.top),
+                right: (r.right - shrink_x).max(r.left + shrink_x + 4),
+                bottom: (r.bottom - shadow_room + rest_drop - lift_px + dip_y - if zoom { dip_y } else { 0 })
+                    .min(r.bottom)
+                    .max(r.top + 4),
             };
-            let cut = s.layout.px(if zoom { 4 } else { 10 });
+            let cut = if is_seg_left {
+                0
+            } else if is_seg_right {
+                s.layout.px(5).max(3)
+            } else {
+                s.layout.px(if zoom { 4 } else { 10 })
+            };
 
-            // Grounded shadow lip beneath enabled tactile buttons (expands subtly on hover lift).
-            if en > 0.15 && press < 0.75 && br.right - br.left > cut + 2 {
-                let sh_alpha = en * (1.0 - press.clamp(0.0, 1.0));
+            // Grounded shadow lip beneath enabled tactile buttons (compresses smoothly on dip).
+            if en > 0.15 && press_pos < 0.85 && br.right - br.left > cut + 2 && br.bottom < r.bottom {
+                let sh_alpha = en * (1.0 - press_pos);
                 let sh_col = if is_dark_theme {
                     lerp_color(c.panel, rgb(0x070605), (0.65 + 0.25 * lift_f) * sh_alpha)
                 } else {
@@ -4397,7 +5362,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let enabled_base = lerp_color(
                 lerp_color(active_rest_fill, hover_fill, hover),
                 press_target,
-                (press + 0.16 * flash).clamp(0.0, 1.0),
+                (press_pos + 0.16 * flash).clamp(0.0, 1.0),
             );
             let base = lerp_color(disabled_fill, enabled_base, en);
 
@@ -4423,10 +5388,25 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let enabled_border = lerp_color(
                 lerp_color(active_border, hover_border_target, hover_border_blend),
                 hover_border_target,
-                (press + flash).clamp(0.0, 1.0),
+                (press_pos + flash).clamp(0.0, 1.0),
             );
             let border = lerp_color(disabled_border, enabled_border, en);
-            chamfered_polygon(dc, br, cut, base, border);
+            if is_seg_left {
+                // Flush left segment of unified A-/A+ pill (clean square right seam).
+                fill(dc, br, base);
+                let bw = (br.right - br.left).max(1);
+                let bh = (br.bottom - br.top).max(1);
+                fill(dc, rect(br.left, br.top, bw, 1), border);
+                fill(dc, rect(br.left, br.bottom - 1, bw, 1), border);
+                fill(dc, rect(br.left, br.top + 1, 1, (bh - 2).max(1)), border);
+                fill(
+                    dc,
+                    rect(br.right - 1, br.top + 1, 1, (bh - 2).max(1)),
+                    lerp_color(c.rule, border, hover.max(press_pos)),
+                );
+            } else {
+                chamfered_polygon(dc, br, cut, base, border);
+            }
 
             // Cursor-tracking top inner specular highlight (boosted on hero Primary hover).
             if en > 0.05 {
@@ -4515,11 +5495,137 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let enabled_text = lerp_color(
                 enabled_text_rest,
                 press_text,
-                (press + 0.22 * flash).clamp(0.0, 1.0),
+                (press_pos + 0.22 * flash).clamp(0.0, 1.0),
             );
             let text_color = lerp_color(disabled_text, enabled_text, en);
             let font = if zoom { s.fonts.small } else { s.fonts.strong };
-            label(dc, br, font, text_color, &text, DT_CENTER);
+            let btn_w = br.right - br.left;
+            let btn_h = br.bottom - br.top;
+            let show_copy_check = id == Id::LogCopy && (copy_t > 0.08 || text == "已复制");
+            let has_vector_icon = matches!(id, Id::Primary | Id::Stop | Id::Check)
+                && btn_w >= s.layout.px(74)
+                || (show_copy_check && btn_w >= s.layout.px(44));
+            if has_vector_icon {
+                let old_f = SelectObject(dc, font);
+                let wtxt = wide(&text);
+                let mut sz = SIZE::default();
+                GetTextExtentPoint32W(dc, wtxt.as_ptr(), (wtxt.len() - 1) as i32, &mut sz);
+                SelectObject(dc, old_f);
+                let icon_w = if show_copy_check {
+                    s.layout.px(9).max(7)
+                } else {
+                    s.layout.px(11).max(8)
+                };
+                let gap = if show_copy_check {
+                    s.layout.px(4).max(3)
+                } else {
+                    s.layout.px(7).max(5)
+                };
+                let left_pad = if id == Id::Primary {
+                    s.layout.px(6)
+                } else {
+                    s.layout.px(2)
+                };
+                let group_w = icon_w + gap + sz.cx;
+                let gx = br.left + left_pad + ((btn_w - left_pad - group_w) / 2).max(2);
+                let icx = gx + icon_w / 2;
+                let icy = (br.top + br.bottom) / 2;
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+                match id {
+                    Id::Primary => {
+                        let icon_col = if press_pos > 0.45 {
+                            text_color
+                        } else if en > 0.5 {
+                            lerp_color(text_color, AMBER, 0.72)
+                        } else {
+                            text_color
+                        };
+                        SetDCPenColor(dc, icon_col);
+                        SetDCBrushColor(dc, icon_col);
+                        if text.contains("暂停") {
+                            let bw_bar = s.layout.px(2).max(2);
+                            let bh_bar = s.layout.px(9).max(7);
+                            let b_gap = s.layout.px(3).max(2);
+                            fill(
+                                dc,
+                                rect(icx - b_gap / 2 - bw_bar, icy - bh_bar / 2, bw_bar, bh_bar),
+                                icon_col,
+                            );
+                            fill(
+                                dc,
+                                rect(icx + (b_gap + 1) / 2, icy - bh_bar / 2, bw_bar, bh_bar),
+                                icon_col,
+                            );
+                        } else {
+                            let half_h = s.layout.px(5).max(4);
+                            let half_w = s.layout.px(4).max(3);
+                            let tri = [
+                                POINT { x: icx - half_w + 1, y: icy - half_h },
+                                POINT { x: icx + half_w + 1, y: icy },
+                                POINT { x: icx - half_w + 1, y: icy + half_h },
+                            ];
+                            Polygon(dc, tri.as_ptr(), 3);
+                        }
+                    }
+                    Id::Stop => {
+                        let sq = s.layout.px(8).max(6);
+                        let icon_col = if en > 0.5 && press_pos < 0.45 {
+                            lerp_color(text_color, stop_cue, 0.35 + 0.50 * hover)
+                        } else {
+                            text_color
+                        };
+                        fill(dc, rect(icx - sq / 2, icy - sq / 2, sq, sq), icon_col);
+                    }
+                    Id::Check => {
+                        let pw = s.layout.px(5).max(4);
+                        let ph = s.layout.px(4).max(3);
+                        let icon_col = if en > 0.5 && press_pos < 0.45 {
+                            lerp_color(text_color, amber, 0.25 + 0.55 * hover)
+                        } else {
+                            text_color
+                        };
+                        if let Some(_g) = PenGuard::round_solid(dc, s.layout.px(2).max(2), icon_col) {
+                            MoveToEx(dc, icx - pw, icy, null_mut());
+                            LineTo(dc, icx - pw / 2, icy);
+                            LineTo(dc, icx - pw / 6, icy - ph);
+                            LineTo(dc, icx + pw / 4, icy + ph);
+                            LineTo(dc, icx + pw / 2 + 1, icy);
+                            LineTo(dc, icx + pw, icy);
+                        }
+                    }
+                    Id::LogCopy => {
+                        let ck = copy_t.max(if text == "已复制" { 1.0 } else { 0.0 });
+                        let sz_c = s.layout.px(4).max(3);
+                        let p0 = POINT { x: icx - sz_c, y: icy };
+                        let p1 = POINT { x: icx - sz_c / 3, y: icy + sz_c * 2 / 3 };
+                        let p2 = POINT { x: icx + sz_c, y: icy - sz_c * 2 / 3 };
+                        if let Some(_g) = PenGuard::round_solid(dc, s.layout.px(2).max(2), text_color) {
+                            MoveToEx(dc, p0.x, p0.y, null_mut());
+                            let s1 = (ck * 2.0).clamp(0.0, 1.0);
+                            let mx = p0.x + ((p1.x - p0.x) as f32 * s1).round() as i32;
+                            let my = p0.y + ((p1.y - p0.y) as f32 * s1).round() as i32;
+                            LineTo(dc, mx, my);
+                            if ck > 0.5 {
+                                let s2 = ((ck - 0.5) * 2.0).clamp(0.0, 1.0);
+                                let ex = p1.x + ((p2.x - p1.x) as f32 * s2).round() as i32;
+                                let ey = p1.y + ((p2.y - p1.y) as f32 * s2).round() as i32;
+                                LineTo(dc, ex, ey);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let tr = rect(
+                    gx + icon_w + gap,
+                    br.top,
+                    (br.right - (gx + icon_w + gap) - s.layout.px(2)).max(1),
+                    btn_h.max(1),
+                );
+                label(dc, tr, font, text_color, &text, DT_LEFT);
+            } else {
+                label(dc, br, font, text_color, &text, DT_CENTER);
+            }
             if focus {
                 let inset = s.layout.px(if zoom { 2 } else { 3 });
                 let w = (br.right - br.left - 2 * inset).max(4);
@@ -4527,7 +5633,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                 chamfered_outline(
                     dc,
                     rect(br.left + inset, br.top + inset, w, h),
-                    (cut - inset).max(2),
+                    (cut - inset).max(if is_seg_left { 1 } else { 2 }),
                     amber,
                 );
             }
@@ -4679,7 +5785,13 @@ unsafe fn draw_idle_score_bar(dc: HDC, r: RECT, s: &Scene) {
 
 unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     let c = s.colors;
-    let bg = s.bg(Some(id));
+    let bg = match id {
+        Id::Jumps => metric_row_bg_tint(s, 0),
+        Id::Hit => metric_row_bg_tint(s, 1),
+        Id::Land => metric_row_bg_tint(s, 2),
+        Id::Elapsed => metric_row_bg_tint(s, 3),
+        _ => s.bg(Some(id)),
+    };
     fill(dc, r, bg);
     let font = s.fonts.control(id);
     let old_font = SelectObject(dc, font);
@@ -4772,11 +5884,19 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     };
     let box_h = (r.bottom - r.top).max(1);
     let base_y = r.top + (box_h - line_h) / 2;
-    let clip_top = r.top;
+    let clip_top = if id == Id::Score {
+        (r.top + s.layout.px(2)).min(r.bottom - 1)
+    } else {
+        r.top
+    };
     let clip_bottom = r.bottom;
     let cap_h = (tm.tmAscent - tm.tmInternalLeading).max(line_h * 2 / 3);
-    // Clean separation travel paired with mid-point dissolve eliminates digit stacking & clipping.
-    let travel = ((cap_h as f32) * 0.94).min((box_h as f32 * 0.56).max(8.0));
+    // Clean separation travel paired with mid-point dissolve eliminates digit stacking & caption crowding.
+    let travel = if id == Id::Score {
+        ((cap_h as f32) * 0.86).min((box_h as f32 * 0.48).max(8.0))
+    } else {
+        ((cap_h as f32) * 0.94).min((box_h as f32 * 0.56).max(8.0))
+    };
     let flash_t = if s.motion {
         match id {
             Id::Score => {
@@ -4827,7 +5947,31 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
         );
     }
 
-    for (slot, &slot_w) in roller.slots.iter().zip(widths) {
+    // Detect newly appearing leading digit (e.g. "0.0%" -> "100.0%" or "9" -> "10")
+    // so we suppress phantom leading zeros ("000.0%" / "00") while smoothly materializing.
+    let leading_materialize_vis: Option<f32> = if id != Id::Elapsed
+        && matches!(roller.slots.get(1), Some(Slot::Digit(_)))
+    {
+        if let Some(Slot::Digit(sp0)) = roller.slots.first() {
+            let v0 = if sp0.value.is_finite() { sp0.value } else { sp0.target };
+            if !sp0.settled()
+                && (v0 - v0.round()).abs() >= 0.002
+                && (v0.floor() as i32) == 0
+                && sp0.target >= 0.99
+            {
+                let frac0 = (v0 - v0.floor()).clamp(0.0, 1.0);
+                Some(smootherstep(0.0, 0.72, frac0))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    for (slot_idx, (slot, &slot_w)) in roller.slots.iter().zip(widths).enumerate() {
         match slot {
             Slot::Static(ch) => {
                 let mut utf16 = [0u16; 2];
@@ -4873,9 +6017,24 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                     spring.target
                 };
                 if spring.settled() || (v - v.round()).abs() < 0.002 {
-                    let d = char::from_digit((v.round() as i32).rem_euclid(10) as u32, 10)
-                        .unwrap_or('0');
-                    draw_digit(d, base_y, active_ink);
+                    let d_val = (v.round() as i32).rem_euclid(10);
+                    let d = char::from_digit(d_val as u32, 10).unwrap_or('0');
+                    // In jumps like "0.0%" -> "100.0%", materialize the newly inserted tens '0'
+                    // alongside the materializing leading '1' so "00.0%" never flashes.
+                    if let Some(vis) = leading_materialize_vis {
+                        if slot_idx == 1
+                            && d_val == 0
+                            && matches!(roller.slots.get(2), Some(Slot::Digit(_)))
+                        {
+                            if vis > 0.02 {
+                                draw_digit(d, base_y, lerp_color(bg, active_ink, vis));
+                            }
+                        } else {
+                            draw_digit(d, base_y, active_ink);
+                        }
+                    } else {
+                        draw_digit(d, base_y, active_ink);
+                    }
                 } else {
                     let lo = v.floor();
                     let frac = (v - lo).clamp(0.0, 1.0);
@@ -4884,17 +6043,25 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                     let d0 = char::from_digit(lo_i.rem_euclid(10) as u32, 10).unwrap_or('0');
                     let d1 = char::from_digit((lo_i + 1).rem_euclid(10) as u32, 10).unwrap_or('0');
 
-                    // Continuous crossfade handoff (~28% visible at midpoint) with zero collision or blank blink.
-                    let fade0 = safe_powf((frac / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
-                    let fade1 = safe_powf((rem / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
-
                     let y0 = base_y - (frac * travel).round() as i32;
                     let y1 = base_y + (rem * travel).round() as i32;
-                    if fade0 < 0.99 {
-                        draw_digit(d0, y0, lerp_color(active_ink, bg, fade0));
-                    }
-                    if fade1 < 0.99 {
-                        draw_digit(d1, y1, lerp_color(active_ink, bg, fade1));
+
+                    let suppress_leading_zero = slot_idx == 0 && leading_materialize_vis.is_some();
+                    if suppress_leading_zero {
+                        let in_vis = leading_materialize_vis.unwrap_or(1.0);
+                        if in_vis > 0.02 {
+                            draw_digit(d1, y1, lerp_color(bg, active_ink, in_vis));
+                        }
+                    } else {
+                        // Continuous crossfade handoff (~28% visible at midpoint) with zero collision or blank blink.
+                        let fade0 = safe_powf((frac / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
+                        let fade1 = safe_powf((rem / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
+                        if fade0 < 0.99 {
+                            draw_digit(d0, y0, lerp_color(active_ink, bg, fade0));
+                        }
+                        if fade1 < 0.99 {
+                            draw_digit(d1, y1, lerp_color(active_ink, bg, fade1));
+                        }
                     }
                 }
 
@@ -4918,6 +6085,21 @@ pub unsafe fn roller(d: &DRAWITEMSTRUCT) {
     });
 }
 
+pub unsafe fn measure_phase_pill_width(fonts: &Fonts, layout: Layout, text: &str) -> f32 {
+    let dc = GetDC(null_mut());
+    if dc.is_null() {
+        return 116.0;
+    }
+    let old = SelectObject(dc, fonts.strong);
+    let wtxt = wide(text);
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(dc, wtxt.as_ptr(), (wtxt.len() - 1) as i32, &mut sz);
+    SelectObject(dc, old);
+    ReleaseDC(null_mut(), dc);
+    let logical_text_w = sz.cx as f32 / layout.scale.max(0.25);
+    (logical_text_w + 52.0).clamp(88.0, 154.0)
+}
+
 pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
     SCENE.with_borrow(|s| {
         let Some(s) = s else { return };
@@ -4935,10 +6117,26 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
         let cut = s.layout.px(8);
         let is_dark = is_dark_colors(s.colors);
         let amber = accent_amber(s.colors);
+        let target_logical_w = s.phase_pill_w.value.clamp(88.0, 154.0);
+        let slot_w = (r.right - r.left).max(1);
+        let pill_w_px = s
+            .layout
+            .px(target_logical_w.round() as i32)
+            .clamp(s.layout.px(72).min(slot_w), slot_w);
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, s.colors.panel);
+            let card0 = s.layout.pixels(s.layout.card_logical_rect(0));
+            let phase_b = s.layout.bounds(Id::Phase);
+            let card0_local = RECT {
+                left: card0.left - phase_b.left,
+                top: card0.top - phase_b.top,
+                right: card0.right - phase_b.left,
+                bottom: card0.bottom - phase_b.top,
+            };
+            fill_card_softbox_apron(mem, card0_local, r, s.layout, s.colors, false);
+            // Dynamic-Island flush-right optical width morphing inside the 154px slot.
             let br = RECT {
-                left: r.left,
+                left: (r.right - pill_w_px).max(r.left),
                 top: r.top,
                 right: r.right,
                 bottom: (r.bottom - 1).max(r.top + 4),
@@ -4958,11 +6156,11 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
             chamfered_polygon(mem, br, cut, bg, border);
             if br.right - br.left > 6 && br.bottom - br.top > 6 {
                 let spec_alpha = if is_dark {
-                    0.16
+                    0.18
                 } else if matches!(s.phase_tone, PhaseTone::Active | PhaseTone::Alert) {
-                    0.34
+                    0.36
                 } else {
-                    0.62
+                    0.65
                 };
                 let top_hi = lerp_color(bg, rgb(0xfffefa), spec_alpha);
                 fill(
@@ -5000,12 +6198,12 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     );
                 }
             }
-            let show_beacon = (br.right - br.left) >= s.layout.px(110);
+            let show_beacon = (br.right - br.left) >= s.layout.px(74);
             if show_beacon {
-                let cx = br.left + s.layout.px(14);
+                let cx = br.left + s.layout.px(15);
                 let cy = (br.top + br.bottom) / 2;
                 let dot_r = s.layout.px(3).max(2);
-                let max_ring_r = ((br.bottom - br.top) / 2 - s.layout.px(3)).max(dot_r + 1);
+                let max_ring_r = ((br.bottom - br.top) / 2 - s.layout.px(2)).max(dot_r + 1);
                 let elapsed = s
                     .frame_time
                     .saturating_duration_since(s.transition)
@@ -5014,10 +6212,26 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                 SelectObject(mem, GetStockObject(DC_BRUSH));
                 match s.phase_tone {
                     PhaseTone::Active => {
+                        let breath = if s.phase_beacon_active && s.motion {
+                            breath_wave(elapsed, 1.45)
+                        } else {
+                            0.72
+                        };
+                        let halo_r = (dot_r + s.layout.px(2).max(1)).min(max_ring_r);
+                        let halo_col = lerp_color(bg, fg, 0.18 + 0.20 * breath);
+                        SetDCPenColor(mem, halo_col);
+                        SetDCBrushColor(mem, halo_col);
+                        Ellipse(
+                            mem,
+                            cx - halo_r,
+                            cy - halo_r,
+                            cx + halo_r + 1,
+                            cy + halo_r + 1,
+                        );
                         if s.phase_beacon_active && s.motion {
                             let (ease, alpha) = impact_ring_curve(elapsed % 1.45, 1.45);
                             if alpha > 0.02 {
-                                let ring_r = ((dot_r as f32 * (1.15 + 1.30 * ease)).round() as i32)
+                                let ring_r = ((dot_r as f32 * (1.20 + 1.35 * ease)).round() as i32)
                                     .min(max_ring_r);
                                 let ring_col = lerp_color(bg, fg, 0.72 * alpha);
                                 SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
@@ -5045,7 +6259,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                         let dot_col = lerp_color(bg, amber, breath);
                         let ring_r = (dot_r + s.layout.px(2).max(1)).min(max_ring_r);
                         SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
-                        SetDCPenColor(mem, lerp_color(bg, amber, 0.42 * breath));
+                        SetDCPenColor(mem, lerp_color(bg, amber, 0.45 * breath));
                         Ellipse(mem, cx - ring_r, cy - ring_r, cx + ring_r + 1, cy + ring_r + 1);
                         SelectObject(mem, GetStockObject(DC_BRUSH));
                         SetDCPenColor(mem, dot_col);
@@ -5055,7 +6269,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                     PhaseTone::Alert => {
                         let ring_r = (dot_r + s.layout.px(2).max(1)).min(max_ring_r);
                         SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
-                        SetDCPenColor(mem, lerp_color(bg, fg, 0.55));
+                        SetDCPenColor(mem, lerp_color(bg, fg, 0.58));
                         Ellipse(mem, cx - ring_r, cy - ring_r, cx + ring_r + 1, cy + ring_r + 1);
                         SelectObject(mem, GetStockObject(DC_BRUSH));
                         SetDCPenColor(mem, fg);
@@ -5063,16 +6277,21 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                         Ellipse(mem, cx - dot_r, cy - dot_r, cx + dot_r + 1, cy + dot_r + 1);
                     }
                     PhaseTone::Idle => {
+                        let ring_col = lerp_color(bg, s.colors.muted, 0.72);
                         SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
-                        SetDCPenColor(mem, lerp_color(bg, s.colors.muted, 0.72));
+                        SetDCPenColor(mem, ring_col);
                         Ellipse(mem, cx - dot_r, cy - dot_r, cx + dot_r + 1, cy + dot_r + 1);
                         SelectObject(mem, GetStockObject(DC_BRUSH));
+                        let pip_r = (dot_r / 2).max(1);
+                        let pip_col = lerp_color(bg, s.colors.muted, 0.48);
+                        SetDCPenColor(mem, pip_col);
+                        SetDCBrushColor(mem, pip_col);
+                        Ellipse(mem, cx - pip_r, cy - pip_r, cx + pip_r + 1, cy + pip_r + 1);
                     }
                 }
             }
-            let dy = ((1.0 - slide_t) * s.layout.px(3) as f32).round() as i32;
             let text_left = if show_beacon {
-                br.left + s.layout.px(20)
+                br.left + s.layout.px(22)
             } else {
                 br.left + s.layout.px(6)
             };
@@ -5081,14 +6300,52 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
             } else {
                 s.layout.px(6)
             };
-            let tr = rect(
-                text_left,
-                br.top + dy,
-                (br.right - text_left - text_pad_r).max(1),
-                (br.bottom - br.top).max(1),
-            );
-            let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
-            label_wide(mem, tr, s.fonts.strong, fg_fade, text, DT_CENTER);
+            let tw = (br.right - text_left - text_pad_r).max(1);
+            let th = (br.bottom - br.top).max(1);
+            let saved_txt = SaveDC(mem);
+            IntersectClipRect(mem, text_left, br.top + 1, br.right - text_pad_r, br.bottom - 1);
+            if s.motion
+                && slide_t < 0.98
+                && !s.phase_prev_text.is_empty()
+                && !s.phase_prev_text.encode_utf16().eq(text[..text.len() - 1].iter().copied())
+            {
+                let out_dy = -(slide_t * s.layout.px(7) as f32).round() as i32;
+                let out_alpha = (1.0 - slide_t).powi(2).clamp(0.0, 1.0);
+                if out_alpha > 0.03 {
+                    let prev_col = lerp_color(bg, fg, out_alpha);
+                    label(
+                        mem,
+                        rect(text_left, br.top + out_dy, tw, th),
+                        s.fonts.strong,
+                        prev_col,
+                        &s.phase_prev_text,
+                        DT_CENTER,
+                    );
+                }
+                let in_dy = ((1.0 - slide_t) * s.layout.px(7) as f32).round() as i32;
+                let in_alpha = smootherstep(0.12, 1.0, slide_t).clamp(0.0, 1.0);
+                let in_col = lerp_color(bg, fg, in_alpha);
+                label_wide(
+                    mem,
+                    rect(text_left, br.top + in_dy, tw, th),
+                    s.fonts.strong,
+                    in_col,
+                    text,
+                    DT_CENTER,
+                );
+            } else {
+                let dy = ((1.0 - slide_t) * s.layout.px(3) as f32).round() as i32;
+                let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
+                label_wide(
+                    mem,
+                    rect(text_left, br.top + dy, tw, th),
+                    s.fonts.strong,
+                    fg_fade,
+                    text,
+                    DT_CENTER,
+                );
+            }
+            RestoreDC(mem, saved_txt);
         });
     });
 }
@@ -5558,24 +6815,36 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
                     (hover * 0.72 + press * 0.35).max(open_t).clamp(0.0, 1.0),
                 )
             };
+            let lift_f = if disabled {
+                0.0
+            } else {
+                (hover.max(open_t) * (1.0 - press)).clamp(0.0, 1.0)
+            };
+            let lift_px = (lift_f * 1.0).round() as i32;
+            let rest_drop = 1;
             let br = RECT {
                 left: r.left,
-                top: r.top,
+                top: (r.top + rest_drop - lift_px).max(r.top),
                 right: r.right,
-                bottom: (r.bottom - 1).max(r.top + 4),
+                bottom: (r.bottom - 2 + rest_drop - lift_px).max(r.top + 4),
             };
             let cut = s.layout.px(8);
-            if !disabled && br.right - br.left > cut + 2 {
+            if !disabled && br.right - br.left > cut + 2 && br.bottom < r.bottom {
                 let sh = if is_dark {
-                    rgb(0x0b0a09)
+                    lerp_color(c.panel, rgb(0x070605), 0.70 + 0.25 * lift_f)
                 } else {
-                    lerp_color(c.panel, rgb(0x6e6658), 0.14)
+                    lerp_color(c.panel, rgb(0x6e6658), 0.14 + 0.08 * lift_f)
                 };
-                fill(
-                    mem,
-                    rect(br.left + 1, br.bottom, (br.right - br.left - cut).max(2), 1),
-                    sh,
-                );
+                let sh_w = (br.right - br.left - cut).max(2);
+                fill(mem, rect(br.left + 1, br.bottom, sh_w, 1), sh);
+                if lift_f > 0.35 && br.bottom + 1 < r.bottom {
+                    let sh2 = if is_dark {
+                        lerp_color(c.panel, rgb(0x070605), 0.35 * lift_f)
+                    } else {
+                        lerp_color(c.panel, rgb(0x6e6658), 0.07 * lift_f)
+                    };
+                    fill(mem, rect(br.left + 2, br.bottom + 1, (sh_w - 2).max(1), 1), sh2);
+                }
             }
             chamfered_polygon(mem, br, cut, bg, border);
             if !disabled {
@@ -5725,114 +6994,340 @@ pub unsafe fn combo_item(d: &DRAWITEMSTRUCT) {
     });
 }
 
-pub unsafe fn ledger_item(d: &DRAWITEMSTRUCT) {
-    if d.itemID == u32::MAX {
-        return;
+pub unsafe fn ledger_scrollbar_geometry(
+    hwnd: HWND,
+    layout: Layout,
+    scroll_val: f32,
+) -> Option<(i32, i32, i32, f32)> {
+    let count = SendMessageW(hwnd, LB_GETCOUNT, 0, 0).max(0) as i32;
+    let item_h = (SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0) as i32).max(1);
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    let view_h = (r.bottom - r.top).max(0);
+    let content_h = count.saturating_mul(item_h);
+    let max_scroll = (content_h - view_h).max(0) as f32;
+    let pad_y = layout.px(4).max(3);
+    let track_top = r.top + pad_y;
+    let track_h = view_h - 2 * pad_y;
+    if max_scroll <= 0.5 || track_h < 12 {
+        return None;
     }
+    let base_thumb = ((view_h as f32 / content_h as f32) * track_h as f32)
+        .round()
+        .max(layout.px(24).max(18) as f32)
+        .min(track_h as f32);
+    let eff = scroll_rubber_band(scroll_val, max_scroll, view_h as f32);
+    let over = if eff < 0.0 {
+        -eff
+    } else if eff > max_scroll {
+        eff - max_scroll
+    } else {
+        0.0
+    };
+    let thumb_h = (base_thumb - over * 0.45)
+        .round()
+        .max(layout.px(14).max(12) as f32)
+        .min(track_h as f32) as i32;
+    let ratio = (eff / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track_top + ((track_h - thumb_h) as f32 * ratio).round() as i32;
+    Some((track_top, thumb_y, thumb_h, max_scroll))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_parsed_jump_row(
+    mem: HDC,
+    s: &Scene,
+    left_x: i32,
+    right_x: i32,
+    top_y: i32,
+    row_h: i32,
+    row_bg: u32,
+    fg: u32,
+    ease: f32,
+    vis_fade: f32,
+    selected: bool,
+    parsed: ParsedJumpLog<'_>,
+) {
+    let c = s.colors;
+    let usable_w = (right_x - left_x).max(1);
+    let hold_w = s.layout.px(78).min(usable_w * 35 / 100);
+    let col_alpha = ((0.25 + 0.75 * ease) * vis_fade).clamp(0.0, 1.0);
+    let muted_fg = lerp_color(row_bg, c.muted, col_alpha);
+    let outcome_col = if parsed.outcome.contains("结束") || parsed.outcome.contains("失败") {
+        lerp_color(row_bg, accent_alert(c), col_alpha)
+    } else if parsed.outcome.contains("落地") {
+        lerp_color(row_bg, accent_sage(c), col_alpha)
+    } else {
+        fg
+    };
+    let score_col = if selected {
+        fg
+    } else {
+        lerp_color(row_bg, lerp_color(c.ink, accent_amber(c), 0.28), col_alpha)
+    };
+    if usable_w >= s.layout.px(248) {
+        let idx_w = s.layout.px(54).min(usable_w / 4);
+        let out_w = s.layout.px(56).min(usable_w / 4);
+        let gap = s.layout.px(6).max(4);
+        let mut x = left_x;
+        label(mem, rect(x, top_y, idx_w, row_h), s.fonts.small, muted_fg, parsed.index, DT_LEFT);
+        x += idx_w + gap;
+        label(mem, rect(x, top_y, out_w, row_h), s.fonts.log, outcome_col, parsed.outcome, DT_LEFT);
+        x += out_w + gap;
+        let score_w = (right_x - hold_w - gap - x).max(16);
+        label(mem, rect(x, top_y, score_w, row_h), s.fonts.log, score_col, parsed.score, DT_LEFT);
+        label(
+            mem,
+            rect(right_x - hold_w, top_y, hold_w, row_h),
+            s.fonts.small,
+            muted_fg,
+            parsed.hold,
+            DT_RIGHT,
+        );
+    } else if usable_w >= s.layout.px(168) {
+        let gap = s.layout.px(6).max(4);
+        let compact_hold_w = s.layout.px(68).min(usable_w * 38 / 100);
+        let left_w = (usable_w - compact_hold_w - gap).max(20);
+        let summary = format!("{}  {}  {}", parsed.index, parsed.outcome, parsed.score);
+        label(mem, rect(left_x, top_y, left_w, row_h), s.fonts.log, fg, &summary, DT_LEFT);
+        label(
+            mem,
+            rect(right_x - compact_hold_w, top_y, compact_hold_w, row_h),
+            s.fonts.small,
+            muted_fg,
+            parsed.hold,
+            DT_RIGHT,
+        );
+    } else {
+        let full = format!(
+            "{} {} {} {}",
+            parsed.index, parsed.outcome, parsed.score, parsed.hold
+        );
+        label(mem, rect(left_x, top_y, usable_w, row_h), s.fonts.log, fg, &full, DT_LEFT);
+    }
+}
+
+pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
     SCENE.with_borrow(|s| {
         let Some(s) = s else { return };
-        let len = SendMessageW(d.hwndItem, LB_GETTEXTLEN, d.itemID as usize, 0);
-        if !(0..=4096).contains(&len) {
+        let mut r = RECT::default();
+        GetClientRect(hwnd, &mut r);
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
             return;
         }
-        LEDGER_WBUF.with_borrow_mut(|buf| {
-            let needed = len as usize + 1;
-            if buf.len() < needed {
-                buf.resize(needed, 0);
-            }
-            let got = SendMessageW(
-                d.hwndItem,
-                LB_GETTEXT,
-                d.itemID as usize,
-                buf.as_mut_ptr() as isize,
-            );
-            if got < 0 {
-                return;
-            }
-            let got_len = (got as usize).min(len as usize);
-            let r = d.rcItem;
-            let c = s.colors;
-            let selected = d.itemState & ODS_SELECTED != 0;
-            let even = d.itemID.is_multiple_of(2);
-            let is_dark_theme = is_dark_colors(c);
-            let zebra = if even {
-                c.panel
-            } else {
-                lerp_color(c.panel, c.paper, if is_dark_theme { 0.42 } else { 0.38 })
-            };
-            let bg = if selected {
-                lerp_color(zebra, AMBER, 0.22)
-            } else {
-                zebra
-            };
-            let entry = s.log_items.get(d.itemID as usize).copied();
-            let mut bar_col = if selected {
-                AMBER
-            } else {
-                entry
-                    .map(|(_, _, tone)| tone)
-                    .unwrap_or(LogTone::Normal)
-                    .bar_color(c)
-            };
-            let mut row_bg = bg;
-            let mut fg = c.ink;
-            let mut slide_x = 0;
-            let mut bar_grow = 1.0_f32;
-            if s.motion {
-                if let Some((_, added_at, _)) = entry {
-                    let age = s.frame_time.saturating_duration_since(added_at).as_secs_f32();
-                    if age < 0.28 {
-                        let p = age / 0.28;
-                        let ease = 1.0 - (1.0 - p).powi(3);
-                        slide_x = ((1.0 - ease) * s.layout.px(10) as f32).round() as i32;
-                        row_bg = lerp_color(bg, bar_col, 0.13 * (1.0 - ease));
-                        fg = lerp_color(row_bg, c.ink, 0.25 + 0.75 * ease);
-                        bar_col = lerp_color(row_bg, bar_col, ease);
-                        bar_grow = 0.15 + 0.85 * ease;
+        let count = SendMessageW(hwnd, LB_GETCOUNT, 0, 0).max(0) as i32;
+        let item_h = (SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0) as i32).max(1);
+        let sel = SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+        let content_h = count.saturating_mul(item_h);
+        let max_scroll = (content_h - h).max(0) as f32;
+        let raw_scroll = if s.ledger_scroll.value.is_finite() {
+            s.ledger_scroll.value
+        } else {
+            s.ledger_scroll.target
+        };
+        let eff_scroll = if s.motion {
+            scroll_rubber_band(raw_scroll, max_scroll, h as f32)
+        } else {
+            raw_scroll.clamp(0.0, max_scroll)
+        };
+        let scroll_px = eff_scroll.round() as i32;
+        let sb_geom = ledger_scrollbar_geometry(hwnd, s.layout, raw_scroll);
+        let right_margin = if sb_geom.is_some() {
+            s.layout.px(12).max(10)
+        } else {
+            s.layout.px(6).max(4)
+        };
+        let c = s.colors;
+        let is_dark_theme = is_dark_colors(c);
+        let amber = accent_amber(c);
+
+        with_backbuffer(dc, r, |mem| {
+            fill(mem, r, c.panel);
+            if count > 0 {
+                let first = (scroll_px / item_h - 1).clamp(0, count);
+                let last = ((scroll_px + h) / item_h + 2).clamp(0, count);
+                LEDGER_WBUF.with_borrow_mut(|buf| {
+                    for idx in first..last {
+                        let row_top = r.top + idx * item_h - scroll_px;
+                        let row_bot = row_top + item_h;
+                        if row_bot <= r.top || row_top >= r.bottom {
+                            continue;
+                        }
+                        // Dissolve partially clipped rows symmetrically at both top & bottom edges
+                        // so <58%-visible decapitated glyphs or slivers never appear during scroll.
+                        let vis_fade = if row_top < r.top || row_bot > r.bottom {
+                            let vis_px = (row_bot.min(r.bottom) - row_top.max(r.top)).max(0);
+                            let vis_frac = vis_px as f32 / item_h.max(1) as f32;
+                            smootherstep(0.58, 0.95, vis_frac)
+                        } else {
+                            1.0
+                        };
+                        if vis_fade <= 0.02 {
+                            continue;
+                        }
+                        let len = SendMessageW(hwnd, LB_GETTEXTLEN, idx as usize, 0);
+                        if !(0..=4096).contains(&len) {
+                            continue;
+                        }
+                        let needed = len as usize + 1;
+                        if buf.len() < needed {
+                            buf.resize(needed, 0);
+                        }
+                        let got = SendMessageW(
+                            hwnd,
+                            LB_GETTEXT,
+                            idx as usize,
+                            buf.as_mut_ptr() as isize,
+                        );
+                        if got < 0 {
+                            continue;
+                        }
+                        let got_len = (got as usize).min(len as usize);
+                        let row_r = rect(r.left, row_top, w, item_h);
+                        let selected = sel == idx as isize;
+                        let even = (idx as u32).is_multiple_of(2);
+                        let zebra = if even {
+                            c.panel
+                        } else {
+                            lerp_color(c.panel, c.paper, if is_dark_theme { 0.42 } else { 0.38 })
+                        };
+                        let bg = if selected {
+                            lerp_color(zebra, AMBER, 0.22)
+                        } else {
+                            zebra
+                        };
+                        let entry = s.log_items.get(idx as usize).copied();
+                        let mut bar_col = if selected {
+                            AMBER
+                        } else {
+                            entry
+                                .map(|(_, _, tone)| tone)
+                                .unwrap_or(LogTone::Normal)
+                                .bar_color(c)
+                        };
+                        let mut row_bg = bg;
+                        let mut fg = c.ink;
+                        let mut slide_x = 0;
+                        let mut bar_grow = 1.0_f32;
+                        let mut ease = 1.0_f32;
+                        if s.motion {
+                            if let Some((_, added_at, _)) = entry {
+                                let age = s.frame_time.saturating_duration_since(added_at);
+                                if age < LOG_ENTRY_DURATION {
+                                    let p = age.as_secs_f32() / LOG_ENTRY_DURATION.as_secs_f32();
+                                    ease = ease_out_cubic(p);
+                                    slide_x =
+                                        ((1.0 - ease) * s.layout.px(11) as f32).round() as i32;
+                                    row_bg = lerp_color(bg, bar_col, 0.16 * (1.0 - ease));
+                                    fg = lerp_color(row_bg, c.ink, 0.25 + 0.75 * ease);
+                                    bar_col = lerp_color(row_bg, bar_col, ease);
+                                    bar_grow = 0.15 + 0.85 * ease;
+                                }
+                            }
+                        }
+                        if vis_fade < 0.999 {
+                            row_bg = lerp_color(c.panel, row_bg, vis_fade);
+                            bar_col = lerp_color(c.panel, bar_col, vis_fade);
+                            fg = lerp_color(c.panel, fg, vis_fade);
+                        }
+
+                        fill(mem, row_r, row_bg);
+                        let bar_w = s.layout.px(3).max(2);
+                        let pad_y = s.layout.px(3).max(2);
+                        let full_bar_h = (item_h - 2 * pad_y).max(1);
+                        let bar_h = ((full_bar_h as f32) * bar_grow).round().max(1.0) as i32;
+                        fill(
+                            mem,
+                            rect(row_r.left + s.layout.px(2), row_top + pad_y, bar_w, bar_h),
+                            bar_col,
+                        );
+
+                        let text_l = row_r.left + s.layout.px(11) + slide_x;
+                        let text_r = (row_r.right - right_margin).max(text_l + 4);
+                        let line_str = String::from_utf16_lossy(&buf[..got_len]);
+                        if let Some(parsed) = parse_jump_log(&line_str) {
+                            draw_parsed_jump_row(
+                                mem, s, text_l, text_r, row_top, item_h, row_bg, fg, ease,
+                                vis_fade, selected, parsed,
+                            );
+                        } else {
+                            let mut tr = rect(text_l, row_top, (text_r - text_l).max(1), item_h);
+                            let old_font = SelectObject(mem, s.fonts.log);
+                            SetBkMode(mem, TRANSPARENT as i32);
+                            SetTextColor(mem, fg);
+                            DrawTextW(
+                                mem,
+                                buf.as_ptr(),
+                                got_len as i32,
+                                &mut tr,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_END_ELLIPSIS
+                                    | DT_NOPREFIX,
+                            );
+                            SelectObject(mem, old_font);
+                        }
+                        if item_h > 4 {
+                            fill(
+                                mem,
+                                rect(
+                                    row_r.left + s.layout.px(10),
+                                    row_bot - 1,
+                                    (row_r.right - row_r.left - right_margin - s.layout.px(10))
+                                        .max(1),
+                                    1,
+                                ),
+                                lerp_color(row_bg, c.rule, 0.24 * vis_fade),
+                            );
+                        }
                     }
-                }
+                });
             }
-            with_backbuffer(d.hDC, r, |mem| {
-                fill(mem, r, row_bg);
-                let bar_w = s.layout.px(3).max(2);
-                let pad_y = s.layout.px(3).max(2);
-                let full_bar_h = (r.bottom - r.top - 2 * pad_y).max(1);
-                let bar_h = ((full_bar_h as f32) * bar_grow).round().max(1.0) as i32;
-                fill(
-                    mem,
-                    rect(r.left + s.layout.px(2), r.top + pad_y, bar_w, bar_h),
-                    bar_col,
-                );
-                let mut tr = rect(
-                    r.left + s.layout.px(11) + slide_x,
-                    r.top,
-                    (r.right - r.left - s.layout.px(15) - slide_x).max(1),
-                    (r.bottom - r.top).max(1),
-                );
-                let old_font = SelectObject(mem, s.fonts.log);
-                SetBkMode(mem, TRANSPARENT as i32);
-                SetTextColor(mem, fg);
-                DrawTextW(
-                    mem,
-                    buf.as_ptr(),
-                    got_len as i32,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-                SelectObject(mem, old_font);
-                if r.bottom - r.top > 4 {
-                    fill(
-                        mem,
-                        rect(
-                            r.left + s.layout.px(10),
-                            r.bottom - 1,
-                            (r.right - r.left - s.layout.px(14)).max(1),
-                            1,
-                        ),
-                        lerp_color(row_bg, c.rule, 0.24),
+
+            // Sleek thin minimalist Apple-style custom scrollbar overlay (3px -> 5px on hover/drag).
+            if let Some((track_top, thumb_y, thumb_h, _)) = sb_geom {
+                let hover = if s.ledger_sb_dragging {
+                    1.0
+                } else if s.motion {
+                    s.ledger_sb_hover.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let alpha = if s.motion {
+                    s.ledger_sb_alpha.value.clamp(0.0, 1.0)
+                } else {
+                    0.65
+                };
+                let eff_alpha = 0.32 + 0.68 * alpha.max(hover);
+                let base_w = s.layout.px(3).max(3) as f32;
+                let extra_w = s.layout.px(2).max(2) as f32;
+                let thumb_w = (base_w + hover * extra_w).round() as i32;
+                let right_pad = s.layout.px(3).max(2);
+                let thumb_x = (r.right - right_pad - thumb_w).max(r.left + 1);
+                let track_h = (r.bottom - track_top - s.layout.px(4).max(3)).max(8);
+
+                // Subtle whisper-quiet track groove when hovered or dragging.
+                if hover > 0.05 {
+                    let track_col = lerp_color(
+                        c.panel,
+                        c.track,
+                        (if is_dark_theme { 0.65 } else { 0.72 }) * hover,
                     );
+                    fill(mem, rect(thumb_x, track_top, thumb_w, track_h), track_col);
                 }
-            });
+                let thumb_target = lerp_color(
+                    c.muted,
+                    amber,
+                    (0.28 * hover + if s.ledger_sb_dragging { 0.68 } else { 0.0 }).clamp(0.0, 1.0),
+                );
+                let thumb_col = lerp_color(c.panel, thumb_target, eff_alpha);
+                fill(mem, rect(thumb_x + 1, thumb_y, thumb_w - 2, 1), thumb_col);
+                fill(mem, rect(thumb_x, thumb_y + 1, thumb_w, thumb_h - 2), thumb_col);
+                fill(mem, rect(thumb_x + 1, thumb_y + thumb_h - 1, thumb_w - 2, 1), thumb_col);
+            }
         });
     });
 }
@@ -5995,37 +7490,45 @@ mod tests {
         let pose = Pose::default();
         let spot = (0.23, 0.72);
         let base = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, spot, 0, 1.0, false,
         )
         .expect("reduced motion idle caches");
         let with_alert = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, true, 0, 1.0, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, false, true, 0, 1.0, 0.0, spot, 0, 1.0, false,
         )
         .unwrap();
         let with_combo = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, false, 3, 1.0, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, false, false, 3, 1.0, 0.0, spot, 0, 1.0, false,
         )
         .unwrap();
         let with_badge = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, false, 3, 1.12, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, false, false, 3, 1.12, 0.0, spot, 0, 1.0, false,
         )
         .unwrap();
         let with_spot = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, (0.55, 0.62), false,
+            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, (0.55, 0.62), 0, 1.0, false,
+        )
+        .unwrap();
+        let with_tile_fp = build_diagram_cache_key(
+            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, spot, 42, 1.0, false,
+        )
+        .unwrap();
+        let with_target_sz = build_diagram_cache_key(
+            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.0, spot, 0, 0.58, false,
         )
         .unwrap();
         let mut tilted = pose;
         tilted.tilt = 0.22;
         let with_tilt = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, tilted, false, false, 0, 1.0, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, tilted, false, false, 0, 1.0, 0.0, spot, 0, 1.0, false,
         )
         .unwrap();
         let with_charge_rm = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.85, spot, true,
+            600, 320, 1.0, dark, 1.0, pose, false, false, 0, 1.0, 0.85, spot, 0, 1.0, true,
         )
         .expect("reduced motion caches even during charging/ripple");
         let with_motion = build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.0, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.0, spot, 0, 1.0, false,
         )
         .unwrap();
 
@@ -6033,16 +7536,18 @@ mod tests {
         assert_ne!(base, with_combo);
         assert_ne!(with_combo, with_badge);
         assert_ne!(base, with_spot);
+        assert_ne!(base, with_tile_fp);
+        assert_ne!(base, with_target_sz);
         assert_ne!(base, with_tilt);
         assert_ne!(base, with_charge_rm);
         assert_ne!(base, with_motion);
 
         assert!(build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.50, spot, false,
+            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.50, spot, 0, 1.0, false,
         )
         .is_none());
         assert!(build_diagram_cache_key(
-            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.0, spot, true,
+            600, 320, 1.0, dark, 1.0, pose, true, false, 0, 1.0, 0.0, spot, 0, 1.0, true,
         )
         .is_none());
     }
@@ -6088,11 +7593,48 @@ mod tests {
             let st = l.bounds(Id::Stop);
             let ck = l.bounds(Id::Check);
             assert!(p.right < st.left && st.right < ck.left, "({w}x{h}) buttons overlap");
+            // Verify card 0 frame hover dirty strips never intersect the 2x SSAA diorama.
+            let board = l.diagram_pixels();
+            for strip in l.card_frame_dirty_rects(0) {
+                assert_eq!(
+                    unsafe { IntersectRect(&mut RECT::default(), &strip, &board) },
+                    0,
+                    "({w}x{h}) card 0 hover frame strip must not invalidate diorama"
+                );
+            }
+            // Verify hero score & sparkline stay strictly disjoint when sparkline is visible.
+            let sc = l.bounds(Id::Score);
+            let sp = l.sparkline_pixels();
+            if sp.right > sp.left {
+                assert!(sc.right <= sp.left, "({w}x{h}) Score overlaps sparkline");
+            }
+            // Verify card_index_at & metric_row_at hit test accurately.
+            let c0 = l.pixels(l.card_logical_rect(0));
+            assert_eq!(l.card_index_at(c0.left + 4, c0.top + 4), Some(0));
+            let mr1 = l.metric_row_pixels(1);
+            assert_eq!(l.metric_row_at(mr1.left + 4, mr1.top + 4), Some(1));
+            let tp = l.top_pill_pixels();
+            assert!(tp.right > tp.left && tp.bottom > tp.top);
         }
 
         let narrow = Layout::new(700, 550, 96, 144, [0.45, 0.66, 0.66], [0; 3]);
         let narrow_win = narrow.bounds(Id::Window);
         assert!(narrow_win.right - narrow_win.left >= 30);
+    }
+
+    #[test]
+    fn phase_pill_width_is_bounded_and_optical() {
+        unsafe {
+            let l = Layout::new(1200, 830, 96, 144, DEFAULT_RATIOS, [0; 3]);
+            let fonts = Fonts::new(l, 12);
+            let w_idle = measure_phase_pill_width(&fonts, l, "待机");
+            let w_run = measure_phase_pill_width(&fonts, l, "自动连跳中");
+            let w_long = measure_phase_pill_width(&fonts, l, "非常长的一段状态文字标签测试");
+            assert!((88.0..=154.0).contains(&w_idle), "w_idle={w_idle}");
+            assert!((88.0..=154.0).contains(&w_run), "w_run={w_run}");
+            assert_eq!(w_long, 154.0);
+            assert!(w_idle <= w_run, "idle={w_idle} run={w_run}");
+        }
     }
 
     #[test]
@@ -6103,8 +7645,8 @@ mod tests {
         let (pulse, crouch, lean, comp) = charge_kinetics(true, 1.0, 1.2, 0.4);
         assert!((0.0..=1.0).contains(&pulse));
         assert!(crouch > 0.0 && crouch <= 0.20);
-        assert!(lean > 0.0 && lean <= 0.08);
-        assert!(comp > 0.0 && comp <= 1.5);
+        assert!(lean > 0.0 && lean <= 0.12);
+        assert!(comp > 0.0 && comp <= 1.0);
     }
 
     #[test]
@@ -6181,6 +7723,56 @@ mod tests {
                     footer_telemetry: "蓄力 420 ms · 连击 ×3".into(),
                     conn_pulse_active: true,
                     stage_alert: alert,
+                    card_hover: [Spring::card(0.0); 4],
+                    hovered_card: None,
+                    hovered_metric_row: None,
+                    metric_row_flash: [Spring::pulse(0.0); 4],
+                    cadence_bars: {
+                        let mut bars = [CadenceBar::default(); CADENCE_HISTORY_CAP];
+                        for (i, b) in bars.iter_mut().take(6).enumerate() {
+                            b.height = Spring::pop(0.35 + 0.11 * i as f32);
+                            b.bullseye = i == 5;
+                        }
+                        bars
+                    },
+                    cadence_len: 6,
+                    cadence_seq: 6,
+                    last_sample: JumpSample {
+                        score_delta: 4,
+                        hold_ms: 420.0,
+                        bullseye: true,
+                        dead: false,
+                    },
+                    sparkline_flash: Spring::pulse(0.0),
+                    combo_sheen: Spring::sheen(0.5),
+                    phase_pill_w: Spring::snappy(108.0),
+                    phase_prev_text: String::new(),
+                    ledger_scroll: Spring::scroll(0.0),
+                    ledger_sb_alpha: Spring::smooth(0.0),
+                    ledger_sb_hover: Spring::hover(0.0),
+                    ledger_sb_dragging: false,
+                    tile_specs: {
+                        let mut ts = TileSpecs::new();
+                        ts.set(
+                            1,
+                            crate::console::BlockSpec {
+                                shape: BlockShape::Round,
+                                rel_size: 0.58,
+                                from_telemetry: true,
+                            },
+                        );
+                        ts.set(
+                            2,
+                            crate::console::BlockSpec {
+                                shape: BlockShape::Square,
+                                rel_size: 1.30,
+                                from_telemetry: true,
+                            },
+                        );
+                        ts
+                    },
+                    target_spec_tile: 2,
+                    target_size_spring: Spring::snappy(1.30),
                 }
             };
 
@@ -6207,7 +7799,31 @@ mod tests {
                     && dark_scene.fonts.cached_digit_width(Id::Jumps) > 0,
                 "precomputed font digit widths must be positive"
             );
-            dark_scene.draw(dib.dc, full);
+            // Verify telemetry tile_specs resolve Round -> MachinedDrum (0.58) & Square -> full-width prism (1.30).
+            let (st1, sh1, rel1) = dark_scene.resolve_tile_geometry(1, 2);
+            assert_eq!((st1, sh1), (BlockStyle::MachinedDrum, BlockShape::Round));
+            assert!((rel1 - 0.58).abs() < 1e-4, "rel1={rel1}");
+            let (st2, sh2, rel2) = dark_scene.resolve_tile_geometry(2, 2);
+            assert_eq!(sh2, BlockShape::Square);
+            assert_ne!(st2, BlockStyle::TieredMonument);
+            assert!((rel2 - 1.30).abs() < 1e-4, "rel2={rel2}");
+            // The prepared frame is consumed by one WM_PAINT, even for a split region.
+            let (_, dark_pose) = animation_frame(
+                dark_scene.motion,
+                dark_scene.frame_time,
+                dark_scene.transition,
+                dark_scene.landing,
+            );
+            dark_scene.draw_diagram_aa(dib.dc, 1.0, dark_pose, true);
+            assert!(
+                DIAGRAM_BUF.with_borrow(|b| b.prewarmed_frame.is_some()),
+                "prewarming should mark the buffered frame"
+            );
+            paint_regions(&dark_scene, dib.dc, full, &[]);
+            assert!(
+                DIAGRAM_BUF.with_borrow(|b| b.prewarmed_frame.is_none()),
+                "a complete paint should consume the prewarmed frame"
+            );
             let dark_luma = avg_luma(&dib, 1040, 720);
 
             let light_scene = make_scene(false, false, 0.0, false);
