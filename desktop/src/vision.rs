@@ -3862,7 +3862,6 @@ fn find_target(
         let r = gap / 2;
         if model == "ellipse" && bh > bw && wb.is_white_block && x > pad && x + pad + 1 < frame.width
             && bottom >= r && bottom + pad + r <= by + bh
-            && median(x, chosen.y.round() as usize) == [245; 3]
             && (bottom..bottom + pad).any(|y| {
                 [x - pad, x + pad].into_iter().all(|u| background(median(u, y), y))
                     && [x - gap, x, x + gap].into_iter().all(|u| {
