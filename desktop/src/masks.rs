@@ -607,12 +607,11 @@ impl Masks {
                 if got != expected {
                     return Err("mask mismatch against CPU".into());
                 }
+                validated = (!compare).then_some(got);
                 if compare {
                     let ms = benchmark(|| device.compute(f, &background(f), rows))?;
                     device.ms = ms;
                     eprintln!("{}: {ms:.3} ms", device.name);
-                } else {
-                    validated = Some(got);
                 }
                 Ok(())
             });

@@ -550,13 +550,17 @@ impl Frame {
         Some([left, right, top, bottom])
     }
 
-    pub(crate) fn clean_capture_outline_into(&self, [left, right, top, bottom]: [usize; 4], out: &mut Self) {
-        let (w, h) = (self.width, self.height);
-        out.width = w;
-        out.height = h;
+    pub(crate) fn clean_capture_outline_into(&self, outline: [usize; 4], out: &mut Self) {
+        out.width = self.width;
+        out.height = self.height;
         out.bgr.clear();
         out.bgr.extend_from_slice(&self.bgr);
-        let rows = out.bgr.as_chunks_mut::<3>().0;
+        out.fill_outline(outline);
+    }
+
+    fn fill_outline(&mut self, [left, right, top, bottom]: [usize; 4]) {
+        let (w, h) = (self.width, self.height);
+        let rows = self.bgr.as_chunks_mut::<3>().0;
         if left + right > 0 {
             for row in rows[top * w..(h - bottom) * w].chunks_exact_mut(w) {
                 let (prefix, rest) = row.split_at_mut(left);
@@ -601,12 +605,7 @@ impl Frame {
             .then_some(end)
     }
 
-    pub(crate) fn resized_for_recognition_into(
-        &self,
-        cfg: &Config,
-        clean_scratch: &mut Self,
-        out: &mut Self,
-    ) -> Result<(bool, CaptureRows)> {
+    fn recognition_size(&self, cfg: &Config) -> Result<(usize, usize)> {
         let (width, height) = (
             cfg.i("window_ref_width") as usize,
             cfg.i("window_ref_height") as usize,
@@ -614,9 +613,45 @@ impl Frame {
         if !self.valid() || width == 0 || height == 0 {
             return Err("截图像素无效".into());
         }
+        Ok((width, height))
+    }
+
+    // Live capture owns this buffer and overwrites it on the next successful read.
+    pub(crate) fn resize_capture_into(
+        &mut self,
+        cfg: &Config,
+        out: &mut Self,
+    ) -> Result<CaptureRows> {
+        let size = self.recognition_size(cfg)?;
+        if let Some(outline) = self.capture_outline() {
+            self.fill_outline(outline);
+        }
+        self.resize_cleaned_into(size, out)
+    }
+
+    pub(crate) fn resized_for_recognition_into(
+        &self,
+        cfg: &Config,
+        clean_scratch: &mut Self,
+        out: &mut Self,
+    ) -> Result<(bool, CaptureRows)> {
+        let size = self.recognition_size(cfg)?;
         if let Some(rows) = CaptureRows::native(cfg, self.width, self.height) {
             return Ok((false, rows));
         }
+        let source = if let Some(outline) = self.capture_outline() {
+            self.clean_capture_outline_into(outline, clean_scratch);
+            &*clean_scratch
+        } else {
+            self
+        };
+        source
+            .resize_cleaned_into(size, out)
+            .map(|rows| (true, rows))
+    }
+
+    fn resize_cleaned_into(&self, size: (usize, usize), out: &mut Self) -> Result<CaptureRows> {
+        let (width, height) = size;
         let mut rows = CaptureRows {
             source: self.height,
             destination: height,
@@ -624,17 +659,11 @@ impl Frame {
             destination_top: 0,
             outline_cleaned: true,
         };
-        let source = if let Some(outline) = self.capture_outline() {
-            self.clean_capture_outline_into(outline, clean_scratch);
-            &*clean_scratch
-        } else {
-            self
-        };
         // In the retained 553 × 1050 clients the first canvas row is 64–66.
         // Keep a proportional capture intact when its boundary fits that range.
         let unit = height as f64 / 1050.;
         let scaled_y = height as f64 / self.height as f64;
-        if let Some(top) = source.toolbar_end() {
+        if let Some(top) = self.toolbar_end() {
             let projected = top as f64 * scaled_y;
             let reference = projected.clamp(64. * unit, 66. * unit);
             if (projected - reference).abs() > scaled_y.max(1.) {
@@ -653,7 +682,7 @@ impl Frame {
         out.height = height;
         out.bgr.resize(len, 0);
         let mut resize = || -> opencv::Result<()> {
-            let src = crate::template::bgr(source)?;
+            let src = crate::template::bgr(self)?;
             let mut dst = Mat::new_rows_cols_with_bytes_mut::<Vec3b>(
                 height as i32,
                 width as i32,
@@ -691,7 +720,7 @@ impl Frame {
             Ok(())
         };
         resize().map_err(|e| e.to_string())?;
-        Ok((true, rows))
+        Ok(rows)
     }
 
     pub(crate) fn resized_for_recognition(
