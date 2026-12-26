@@ -496,7 +496,7 @@ impl Frame {
 
     pub(crate) fn capture_outline(&self) -> Option<[usize; 4]> {
         let (w, h) = (self.width, self.height);
-        if w == 0 || h == 0 || !self.valid() {
+        if !self.valid() {
             return None;
         }
         let pixels = self.bgr.as_chunks::<3>().0;
