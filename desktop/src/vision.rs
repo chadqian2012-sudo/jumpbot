@@ -1512,7 +1512,8 @@ fn filled_ellipse(
             })
         })
     };
-    matches(f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5) || matches(cx, cy)
+    let (mx, my) = (f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5);
+    matches(mx, my) || ((cx, cy) != (mx, my) && matches(cx, cy))
 }
 
 // Recover the footprint lost when a neutral disc is resampled onto a colored face.
@@ -3089,12 +3090,10 @@ fn find_target(
             let query = DotQuery {
                 cx, cy, radius: radius.min(18. * scale_x), ink: DotInk::OnFace { blend_floor: None },
             };
-            if let Some(dot) = find_dot_if(
+            if let Some((dot, [left, top, cols, rows])) = find_dot_if(
                 frame, query, cfg, scratch.region, scratch.dot_mask,
                 |x, y| (x - cx).hypot(y - cy) <= gap as f64 && reachable(x, y),
-            )? {
-                // The smaller marker search already fit inside these bounds.
-                let [left, top, cols, rows] = dot_roi_bounds(frame, cx, cy, radius).unwrap();
+            )?.zip(dot_roi_bounds(frame, cx, cy, radius)) {
                 let mask = &mut *scratch.dot_mask;
                 mask.clear();
                 for row in top..top + rows {
@@ -3104,7 +3103,9 @@ fn find_target(
                         mask.push(u8::from(lo >= 245 && p.iter().all(|&v| v - lo <= 2)));
                     }
                 }
-                let regions = Mask::from_pixels(mask, cols as usize, rows as usize).regions_with(scratch.region);
+                let disc = Mask::from_pixels_into(mask, cols as usize, rows as usize, scratch.block_bits);
+                let regions = disc.regions_with(scratch.region);
+                disc.recycle(scratch.block_bits);
                 let x = dot.0.round() as i32;
                 let y = dot.1.round() as i32;
                 let id = regions.labels[((y - top) * cols + x - left) as usize];

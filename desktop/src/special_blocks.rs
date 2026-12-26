@@ -1630,7 +1630,7 @@ fn detect_music_box(
 ) -> Option<SpecialRefinement> {
     const MIN_WIDTH: usize = 20;
     const MIN_HEIGHT: usize = 16;
-    let [x0, y0, width, height] = clamp_roi(frame, chosen.bbox)?;
+    let [x0, y0, width, height] = chosen.bbox.map(|v| v as usize);
     if width < MIN_WIDTH || height < MIN_HEIGHT {
         return None;
     }
