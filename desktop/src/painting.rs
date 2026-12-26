@@ -2071,7 +2071,10 @@ impl Scene {
         if self.fast_resize {
             let mut stretched = false;
             DIAGRAM_BUF.with(|cell| {
-                if let Ok(buf) = cell.try_borrow() {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    if self.drag.is_some() {
+                        buf.release_scratch();
+                    }
                     if !buf.out.dc.is_null() && buf.last_dark == is_dark_theme {
                         let (sw, sh) = (buf.out.w, buf.out.h);
                         let old_mode = SetStretchBltMode(dc, COLORONCOLOR);
@@ -4404,6 +4407,12 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
 }
 
 impl DiagramBuffer {
+    fn release_scratch(&mut self) {
+        self.ss = Surface::default();
+        self.backdrop_1x = Vec::new();
+        self.backdrop_key = None;
+    }
+
     unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
         self.prewarmed_frame = None;
@@ -4685,11 +4694,7 @@ pub fn release_buffers() {
 // and window scratch surfaces have no readers between paints.
 pub fn idle() {
     BACKBUF.take();
-    DIAGRAM_BUF.with_borrow_mut(|buf| {
-        buf.ss = Surface::default();
-        buf.backdrop_1x = Vec::new();
-        buf.backdrop_key = None;
-    });
+    DIAGRAM_BUF.with_borrow_mut(DiagramBuffer::release_scratch);
 }
 
 /// Render the animated stage before waiting for the next compositor tick.
