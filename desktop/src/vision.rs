@@ -3843,6 +3843,38 @@ fn find_target(
                 }
             }
         }
+        // A disconnected neck may be masked shut, while the cap and its
+        // grey mark stay intact. Check for sky across the narrowed stem.
+        let x = chosen.x.round() as usize;
+        let r = gap / 2;
+        if model == "ellipse" && bh > bw && wb.is_white_block && x > pad && x + pad + 1 < frame.width
+            && bottom >= r && bottom + pad + r <= by + bh
+            && median(x, chosen.y.round() as usize) == [245; 3]
+        {
+            if (bottom..bottom + pad).any(|y| {
+                let bg = row_bg_bgr_at(frame, row_bg, y);
+                if ![x - pad, x + pad].into_iter().all(|u| background(median(u, y), y)) {
+                    return false;
+                }
+                let mut channels = [0, 1, 2];
+                channels.sort_unstable_by_key(|&i| bg[i]);
+                let [lo, mid, hi] = channels;
+                // Mixing sky with grey scales both channel differences equally,
+                // up to rounding. A light stripe alone is not a break.
+                let tint = |p: [u8; 3]| {
+                    let q = p.map(i32::from);
+                    (q[hi] - q[lo], q[mid] - q[lo])
+                };
+                let (span, hue) = tint(bg);
+                [x - gap, x, x + gap].into_iter().all(|u| {
+                    let (amount, value) = tint(median(u, y));
+                    amount > 2 && amount <= span + 1 && (value * span - hue * amount).abs() <= span
+                        && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
+                })
+            }) {
+                return Ok(TargetSelection::Ambiguous);
+            }
+        }
     }
     if needs_marker && chosen.dot.is_none() {
         // A clipped rim can leave a tip too narrow to overhang the near flank.
