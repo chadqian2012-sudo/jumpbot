@@ -966,6 +966,7 @@ enum DotInk {
     Bright,
     Neutral,
     OnFace { blend_floor: Option<u8> },
+    Pedestal,
 }
 
 struct DotQuery {
@@ -1394,7 +1395,7 @@ fn find_dot_if(
             let high = i32::from(p[0].max(p[1]).max(p[2]));
             let low = i32::from(p[0].min(p[1]).min(p[2]));
             let hit = match query.ink {
-                DotInk::Neutral | DotInk::OnFace { blend_floor: None } => p == [245; 3],
+                DotInk::Neutral | DotInk::Pedestal | DotInk::OnFace { blend_floor: None } => p == [245; 3],
                 // At half coverage the dimmest channel is midway between ink and face.
                 DotInk::OnFace { blend_floor: Some(floor) } => {
                     high >= min_value && low <= i32::from(INK_WHITE_MIDPOINT)
@@ -1860,8 +1861,40 @@ fn find_dot_on_mask(
         }
         let (rx, ry) = (f64::from(bw) / 2., f64::from(bh) / 2.);
         let slope = cfg.f("axis_slope");
-        if matches!(ink, DotInk::OnFace { .. }) && !marker_size(rx, ry, frame.width as f64 / 553., slope) {
-            continue;
+        let scale = frame.width as f64 / 553.;
+        if !matches!(ink, DotInk::Neutral) && !marker_size(rx, ry, scale, slope) {
+            // A one-level contrast can round a fractional edge into the core on
+            // resampling. Only discount an incomplete, unpaired tangent column.
+            let nominal = 9. * scale;
+            if !matches!(ink, DotInk::Pedestal) || rx <= nominal + 1.
+                || !marker_size(rx - 1., ry, scale, slope) || !marker_size(nominal, ry, scale, slope)
+            {
+                continue;
+            }
+            let (l, r) = (x, x + bw - 1);
+            let hit = |u: i32, v: i32| labels[v as usize * w + u as usize] == id as i32;
+            let height = |u| (y..y + bh).filter(|&v| hit(u, v)).count();
+            let (a, b) = (height(l), height(r));
+            let edge = if a < b { l } else { r };
+            if a == b || (y + 1..y + bh - 1).any(|v| (v - 1..=v + 1).all(|j| hit(edge, j))) {
+                continue;
+            }
+            // A second half-pixel needs a lone spur and balanced polar chords.
+            if !marker_size(rx - 0.5, ry, scale, slope) {
+                let chord = |v| (l..=r).filter(|&u| hit(u, v)).count();
+                if a.min(b) != 1 || height(if a < b { l + 1 } else { r - 1 }) >= a.max(b)
+                    || chord(y) != chord(y + bh - 1)
+                {
+                    continue;
+                }
+            }
+            let pixels = frame.bgr.as_chunks::<3>().0;
+            if !(y..y + bh).all(|yy| {
+                let row = (y0 + yy) as usize * frame.width + x0 as usize;
+                pixels[row + l as usize..=row + r as usize].iter().all(|&p| bg_dist(p, [245; 3]) <= 1)
+            }) {
+                continue;
+            }
         }
         let (mx, my) = (f64::from(x) + rx - 0.5, f64::from(y) + ry - 0.5);
         let (mut sx_acc, mut sy_acc) = (0_i64, 0_i64);
@@ -3088,7 +3121,7 @@ fn find_target(
             let cy = piece.y - (cx - piece.x).abs() * slope;
             let radius = cfg.f("center_dot_max_offset_px") * scale_x;
             let query = DotQuery {
-                cx, cy, radius: radius.min(18. * scale_x), ink: DotInk::OnFace { blend_floor: None },
+                cx, cy, radius: radius.min(18. * scale_x), ink: DotInk::Pedestal,
             };
             if let Some((dot, [left, top, cols, rows])) = find_dot_if(
                 frame, query, cfg, scratch.region, scratch.dot_mask,
@@ -3117,10 +3150,19 @@ fn find_target(
                     && f64::from(w) >= cfg.f("center_dot_min_block_width") * scale_x
                     && (f64::from(h) - f64::from(w) * slope).abs() <= 2.
                     && tip.abs_diff((top + t) as usize) <= gap
+                    && (mx + f64::from(left) - dot.0).abs() <= scale_x
                     && (mx + f64::from(left) - dot.0).hypot(my + f64::from(top) - dot.1) <= 3. * scale_x
                     && filled_ellipse(regions.labels, cols as usize, id, [l, t, w, h], mx, my)
-                    && bottom + gap < frame.height && (bottom..=bottom + gap).all(|row| {
-                        bg_dist(median_pixel(frame, x as usize, row), row_bg_bgr_at(frame, row_bg, row)) > 6
+                    // Follow the neutral material from the face into the stem.
+                    // Sampling only below the fitted rim misses a sliced-off rim.
+                    && bottom + 2 * gap <= frame.height && (y as usize..bottom + 2 * gap).all(|row| {
+                        let bg = row_bg_bgr_at(frame, row_bg, row);
+                        let supported = |xx| {
+                            let p = median_pixel(frame, xx, row);
+                            bg_dist(p, bg) > 6 && p.iter().max().unwrap() - p.iter().min().unwrap() <= 2
+                        };
+                        let x = x as usize;
+                        supported(x) && (supported(x - gap) || supported(x + gap))
                     })
                 {
                     pedestal = Some(Block {
