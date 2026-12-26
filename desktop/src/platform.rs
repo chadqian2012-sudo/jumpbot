@@ -866,10 +866,9 @@ impl Capturer {
         })
     }
 
-    pub(crate) fn awaiting_reference(&self, since: Instant) -> bool {
-        self.reference
-            .as_ref()
-            .is_some_and(|(start, _)| *start == since)
+    pub(crate) fn awaiting_reference(&self) -> bool {
+        // An earlier capture still occupies the slot, but cannot supply the current frame.
+        self.reference.is_some()
     }
 
     fn read_reference(
@@ -1358,7 +1357,7 @@ mod tests {
                 frame(1)
             })
             .is_none());
-        assert!(capture.awaiting_reference(first));
+        assert!(capture.awaiting_reference());
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let late = loop {
@@ -1370,13 +1369,15 @@ mod tests {
         };
         assert_eq!(late.bgr, [1; 3]);
         let (done, rx) = channel();
-        done.send(frame(2)).unwrap();
         capture.reference = Some((first, rx));
         let next = Instant::now();
+        assert!(capture.read_reference(next, || panic!("duplicated read")).is_none());
+        assert!(capture.awaiting_reference());
+        done.send(frame(2)).unwrap();
         let current = capture
             .read_reference(next, move || frame(3))
             .or_else(|| {
-                while capture.awaiting_reference(next) {
+                while capture.awaiting_reference() {
                     if let Some(f) = capture.read_reference(next, || panic!("duplicated read")) {
                         return Some(f);
                     }
@@ -1387,6 +1388,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(current.bgr, [3; 3]);
+        assert!(!capture.awaiting_reference());
     }
 
     #[test]

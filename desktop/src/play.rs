@@ -1452,7 +1452,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         return Err(occlusion_message(id));
                     }
                 }
-                retry = game.capturer.awaiting_reference(since)
+                retry = game.capturer.awaiting_reference()
                     && Instant::now().saturating_duration_since(since) < Landing::REFERENCE_TIMEOUT;
             }
             if retry {
@@ -1694,7 +1694,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     previous_cover = Some(id);
                     true
                 }
-                None => game.capturer.awaiting_reference(land_start),
+                None => game.capturer.awaiting_reference(),
             };
             if !landing.wait_for_reference(pending, &mut reference_deadline, Instant::now()) {
                 break;
