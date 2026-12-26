@@ -3552,8 +3552,14 @@ fn otsu_threshold_u8(gray: &[u8]) -> u8 {
         return 0;
     }
     let mut h = [0u32; 256];
-    for &p in gray {
-        h[usize::from(p)] += 1;
+    for group in gray.chunks(32) {
+        if group == [group[0]; 32] {
+            h[usize::from(group[0])] += 32;
+        } else {
+            for &p in group {
+                h[usize::from(p)] += 1;
+            }
+        }
     }
     let scale = 1.0 / (gray.len() as f64);
     let mut mu = 0.0f64;
