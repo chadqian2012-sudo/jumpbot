@@ -804,7 +804,12 @@ fn try_background_zncc(
                     center_g2 += gx * gx + gy * gy;
                 }
             }
-            if center_g2 < 16.0 {
+            // With zero horizontal gradient the weaker eigenvalue is zero.
+            if center_g2 < 16.0
+                || gradient.chunks_exact(w).all(|row| {
+                    row[cx - HALF..=cx + HALF].iter().all(|g| g[0] == 0.)
+                })
+            {
                 continue;
             }
 
