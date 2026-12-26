@@ -3290,7 +3290,7 @@ fn find_target(
     }
     // A fit can exceed the entire component width before the height error
     // reaches a row gap. Verify both pairs of slopes on the original face.
-    if (needs_marker || overwide || (diamond && (chosen.y - flank_y).abs() > gap as f64))
+    if (needs_marker || (diamond && (overwide || (chosen.y - flank_y).abs() > gap as f64)))
         && selected.model == "diamond" && !selected.degenerate
         && bx > 0 && bx + bw < frame.width && flank > 6. * gap as f64
     {
