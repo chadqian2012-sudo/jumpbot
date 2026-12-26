@@ -1321,9 +1321,14 @@ fn visit(
     let crop_cols_u = frame.width;
     let crop_len = crop_rows_u * crop_cols_u;
     // A one-pixel window change should not double all eight image planes.
+    fn resize<T: Copy>(plane: &mut Vec<T>, n: usize, value: T) {
+        if n > plane.capacity() {
+            plane.reserve_exact(n - plane.len() + plane.len() / 64);
+        }
+        plane.resize(n, value);
+    }
     for plane in std::iter::once(&mut scratch.gray_buf).chain(&mut scratch.ch_bufs) {
-        plane.reserve_exact(crop_len.saturating_sub(plane.len()));
-        plane.resize(crop_len, 0);
+        resize(plane, crop_len, 0);
     }
     let mapstep = crop_cols_u + 2;
     let bgr_crop =
@@ -1397,8 +1402,7 @@ fn visit(
     {
         let map_total = mapstep * (crop_rows_u + 2);
         for cs in &mut scratch.canny_scratch {
-            cs.map.reserve_exact(map_total.saturating_sub(cs.map.len()));
-            cs.map.resize(map_total, 1);
+            resize(&mut cs.map, map_total, 1);
             cs.map[..mapstep].fill(1);
             cs.map[(crop_rows_u + 1) * mapstep..].fill(1);
             cs.band_seeds.resize_with(pool_threads, Vec::new);
