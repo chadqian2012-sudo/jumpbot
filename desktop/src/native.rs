@@ -1188,15 +1188,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_CAPTURECHANGED => {
-            let band = SCENE.with_borrow_mut(|s| {
-                let s = s.as_mut()?;
-                let (d, _) = s.drag.take()?;
-                Some(s.layout.pixels(s.layout.band(d)))
-            });
-            if let Some(rect) = band {
-                InvalidateRect(h, &rect, 0);
-                PostMessageW(h, SETTLE, 0, 0);
-            }
+            end_drag(h);
             0
         }
         WM_PAINT => {
