@@ -4565,26 +4565,26 @@ impl Vision {
             }
         }
         if candidates.is_empty() || !cfg.b("piece_scan_only_when_needed") {
-            let top = (0.30 * frame.height as f64) as usize;
-            let fg_below_top: usize = if auto_skin {
-                parts.stats[1..]
-                    .iter()
-                    .filter(|s| (s[1] + s[3]) as usize > top)
-                    .map(|s| s[4] as usize)
-                    .sum()
-            } else {
-                0
-            };
+            let top = (0.30 * frame.height as f64) as i32;
             for tpl in &self.templates {
-                let tpl_area = tpl.frame.width * tpl.frame.height;
-                if auto_skin && (fg_below_top as f64) < 0.4 * tpl_area as f64 {
+                // A detached head and a truncated torso can jointly fill a body template.
+                // Require the same coverage within one component's overlap with the hit.
+                let min_body = 0.4 * (tpl.frame.width * tpl.frame.height) as f64;
+                let mut bodies = parts.stats[1..].iter()
+                    .filter(|s| s[1] + s[3] > top && f64::from(s[4]) >= min_body)
+                    .peekable();
+                if auto_skin && bodies.peek().is_none() {
                     continue;
                 }
                 let Some(hit) = template_scan(frame, &tpl.frame, cfg)? else {
                     continue;
                 };
-                if auto_skin && (parts.foreground_in(hit.bbox, None) as f64) < 0.4 * hit.area as f64
-                {
+                if auto_skin && !bodies.any(|&[x, y, w, h, _]| {
+                    use opencv::core::Rect;
+                    let [l, t, tw, th] = hit.bbox;
+                    let r = Rect::new(x, y, w, h) & Rect::new(l, t, tw, th);
+                    parts.foreground_in([r.x, r.y, r.width, r.height], None) as f64 >= min_body
+                }) {
                     continue;
                 }
                 if let Some(old) = candidates
