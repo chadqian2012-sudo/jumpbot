@@ -11,7 +11,7 @@ use crate::{
     },
     landing,
     options::Options,
-    platform::{CaptureMode, Overlay, PressOutcome, Window},
+    platform::{CaptureMode, Overlay, PressOutcome, Reference, Window},
     records::{is_base_award, same_game_score, Records},
     residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput},
     runtime::{annotated, JumpTiming},
@@ -241,11 +241,15 @@ impl Game<'_> {
     }
     // Only consult the window's own pixels after repeated failed screen reads.
     // They can explain a missing pawn, but must never supply a jump target.
-    fn hidden_piece_overlay(&mut self, w: &Window, since: Instant) -> Option<Overlay> {
+    fn hidden_piece_overlay(
+        &mut self,
+        w: &Window,
+        pending: &mut Option<Reference>,
+    ) -> Option<Overlay> {
         if self.mode != CaptureMode::Screen || !w.is_foreground() {
             return None;
         }
-        let raw = self.capturer.reference_frame(w, since)?;
+        let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
         let visible = self.capturer.capture(w, CaptureMode::Screen).ok()??;
         let [wx, wy, _, _] = w.client_rect;
@@ -1446,14 +1450,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             // An overlap can explain missing pixels, never replenish the retry budget.
             let mut retry = attempts < retry_limit;
             if !retry && d.piece.is_none() && overlay {
-                let since = *missing_under_overlay.get_or_insert_with(|| Instant::now());
-                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, since) {
+                let (since, pending) =
+                    missing_under_overlay.get_or_insert_with(|| (Instant::now(), None));
+                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending) {
                     if game.ctl.guard(g, true).is_ok() {
                         return Err(occlusion_message(id));
                     }
                 }
                 retry = game.capturer.awaiting_reference()
-                    && Instant::now().saturating_duration_since(since) < Landing::REFERENCE_TIMEOUT;
+                    && Instant::now().saturating_duration_since(*since) < Landing::REFERENCE_TIMEOUT;
             }
             if retry {
                 game.ctl.sleep(g, ms(300.));
@@ -1669,6 +1674,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let mut hidden = None;
         let mut previous_cover = None;
         let mut reference_deadline = None;
+        let mut reference = None;
         while let Ok(Some(landing)) = &mut observation {
             if landing.result != "unknown"
                 || game.mode != CaptureMode::Screen
@@ -1679,7 +1685,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
-            let pending = match game.hidden_piece_overlay(&w, land_start) {
+            let pending = match game.hidden_piece_overlay(&w, &mut reference) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
                     true
@@ -1707,6 +1713,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             observation = game.settle(&w, g, scores, &f, &mut scratch, reference_deadline);
         }
+        drop(reference);
         let changed = matches!(observation, Ok(None));
         let mut landed = Landing::after_input(
             observation.and_then(|o| o.ok_or_else(|| "落地观测期间客户区已变化".to_string())),
