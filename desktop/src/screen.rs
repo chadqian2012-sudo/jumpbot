@@ -3066,7 +3066,7 @@ impl ButtonWorkspace {
             .max()
             .unwrap();
         let rows = (tallest + 2 * BUTTON_STRIP).min(h + 1);
-        let workers = threads.min((h + 1) / rows).min(valid_by.div_ceil(BUTTON_STRIP));
+        let workers = threads.min((h + 1) / rows);
         ws.thread_tiles = (0..workers)
             .map(|_| vec![Complex32::default(); BUTTON_STRIP * fw])
             .collect();
@@ -3367,7 +3367,7 @@ impl ButtonWorkspace {
                         if pair_avx2_ok {
                             let (_, s0) = scans[0].as_ref().unwrap();
                             let (_, s1) = scans[1].as_ref().unwrap();
-                            if by < s0.t_by && by < s1.t_by {
+                            if by < s1.t_by {
                                 // SAFETY: AVX2 support, u32 bounds, interior-band invariant, and dims verified.
                                 let bx = unsafe {
                                     scan_coarse_pair_avx2(
