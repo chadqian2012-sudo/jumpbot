@@ -1688,9 +1688,9 @@ fn detect_music_box(
             .then_some((0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99))
     };
 
-    let confidence = signature(false)?;
-    // A merged component can borrow either colour from another platform.
+    // A merged component can borrow colours. Check the smaller face first.
     signature(true)?;
+    let confidence = signature(false)?;
     Some(SpecialRefinement {
         obscured: false,
         kind: SpecialKind::MusicBox,
