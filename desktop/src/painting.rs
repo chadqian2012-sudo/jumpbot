@@ -3,7 +3,7 @@ use crate::{
     console::{
         activity_header_layout, controls_layout, metrics_body_layout, parse_jump_log,
         parse_shortcuts, status_header_layout, ActivityHeaderLayout, BlockShape, ControlsLayout,
-        Jump, LogicalRect, MetricsBodyLayout, NoticeTone, ParsedJumpLog, Pose, StatusHeaderLayout,
+        Jump, JumpSample, LogicalRect, MetricsBodyLayout, NoticeTone, ParsedJumpLog, Pose, StatusHeaderLayout,
         TileSpecs, CADENCE_HISTORY_CAP, MAX_BLOCK_REL_SIZE, MIN_BLOCK_REL_SIZE,
     },
     motion::{
@@ -835,8 +835,7 @@ pub struct Scene {
     pub cadence_bars: [CadenceBar; CADENCE_HISTORY_CAP],
     pub cadence_len: usize,
     pub cadence_seq: u64,
-    pub last_score_delta: i32,
-    pub last_hold_ms: Option<f32>,
+    pub last_sample: JumpSample,
     pub sparkline_flash: Spring,
     pub combo_sheen: Spring,
     pub phase_pill_w: Spring,
@@ -989,11 +988,6 @@ impl Scene {
                     }
                 }
             };
-            let base_rel = if spec.rel_size.is_finite() {
-                spec.rel_size.clamp(MIN_BLOCK_REL_SIZE, MAX_BLOCK_REL_SIZE)
-            } else {
-                1.0
-            };
             let rel = if k == target_tile
                 && k == self.target_spec_tile
                 && self.motion
@@ -1003,7 +997,7 @@ impl Scene {
                     .value
                     .clamp(MIN_BLOCK_REL_SIZE, MAX_BLOCK_REL_SIZE)
             } else {
-                base_rel
+                spec.rel_size
             };
             (style, spec.shape, rel)
         } else {
@@ -1746,27 +1740,21 @@ impl Scene {
                                 "节奏",
                                 DT_LEFT,
                             );
-                            let (tag_text, tag_col) = if self.last_score_delta > 0
-                                && self.combo_streak >= 2
-                            {
+                            let JumpSample { score_delta, hold_ms, .. } = self.last_sample;
+                            let (tag_text, tag_col) = if score_delta > 0 && self.combo_streak >= 2 {
                                 (
-                                    format!("+{} · ×{}", self.last_score_delta, self.combo_streak),
+                                    format!("+{score_delta} · ×{}", self.combo_streak),
                                     lerp_color(amber, rgb(0xfff6dc), 0.30 * sflash),
                                 )
-                            } else if self.last_score_delta > 0 {
-                                if let Some(ms) = self.last_hold_ms.filter(|_| sp_w >= l.px(130)) {
-                                    (
-                                        format!("+{} · {:.0}ms", self.last_score_delta, ms),
-                                        lerp_color(amber, rgb(0xfff6dc), 0.25 * sflash),
-                                    )
+                            } else if score_delta > 0 {
+                                let text = if hold_ms > 0.0 && sp_w >= l.px(130) {
+                                    format!("+{score_delta} · {hold_ms:.0}ms")
                                 } else {
-                                    (
-                                        format!("+{}", self.last_score_delta),
-                                        lerp_color(amber, rgb(0xfff6dc), 0.25 * sflash),
-                                    )
-                                }
-                            } else if let Some(ms) = self.last_hold_ms {
-                                (format!("{ms:.0} ms"), c.muted)
+                                    format!("+{score_delta}")
+                                };
+                                (text, lerp_color(amber, rgb(0xfff6dc), 0.25 * sflash))
+                            } else if hold_ms > 0.0 {
+                                (format!("{hold_ms:.0} ms"), c.muted)
                             } else {
                                 ("等待首跳".to_owned(), lerp_color(c.panel, c.muted, 0.72))
                             };
@@ -7749,8 +7737,12 @@ mod tests {
                     },
                     cadence_len: 6,
                     cadence_seq: 6,
-                    last_score_delta: 4,
-                    last_hold_ms: Some(420.0),
+                    last_sample: JumpSample {
+                        score_delta: 4,
+                        hold_ms: 420.0,
+                        bullseye: true,
+                        dead: false,
+                    },
                     sparkline_flash: Spring::pulse(0.0),
                     combo_sheen: Spring::sheen(0.5),
                     phase_pill_w: Spring::snappy(108.0),

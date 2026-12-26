@@ -2724,8 +2724,7 @@ impl View {
                     cadence_bars: [CadenceBar::default(); CADENCE_HISTORY_CAP],
                     cadence_len: 0,
                     cadence_seq: 0,
-                    last_score_delta: ui.last_score_delta(),
-                    last_hold_ms: ui.last_hold_ms().map(|v| v as f32),
+                    last_sample: ui.last_sample(),
                     sparkline_flash: Spring::pulse(0.0),
                     combo_sheen: Spring::sheen(1.0),
                     phase_pill_w: Spring::snappy(init_pill_w),
@@ -3096,7 +3095,6 @@ impl View {
         self.last_jumps_val = next_jumps_val;
         self.last_hit_rate = next_hit_rate;
         self.last_land_rate = next_land_rate;
-        let next_hold_ms = s.last_hold_ms().map(|v| v as f32);
 
         let mut thumb_moving = false;
         let mut dividers_moving = false;
@@ -3293,9 +3291,8 @@ impl View {
                 dirty_activity_hdr = Some(scene.layout.activity_header_pixels());
             }
 
-            if scene.cadence_seq != s.jump_history_seq
-                || scene.last_score_delta != s.last_score_delta()
-            {
+            let last_sample = s.last_sample();
+            if scene.cadence_seq != s.jump_history_seq || scene.last_sample != last_sample {
                 let norm = s.normalized_cadence();
                 let prev_len = scene.cadence_len;
                 let delta_j = s.jump_history_seq.saturating_sub(scene.cadence_seq) as usize;
@@ -3326,17 +3323,13 @@ impl View {
                 }
                 scene.cadence_len = norm.len();
                 scene.cadence_seq = s.jump_history_seq;
-                scene.last_score_delta = s.last_score_delta();
-                scene.last_hold_ms = next_hold_ms;
+                scene.last_sample = last_sample;
                 if scene.motion && !norm.is_empty() {
                     scene.sparkline_flash.snap(1.0);
                     scene.sparkline_flash.set_target(0.0);
                 } else {
                     scene.sparkline_flash.snap(0.0);
                 }
-                dirty_sparkline = Some(scene.layout.sparkline_pixels());
-            } else if scene.last_hold_ms != next_hold_ms {
-                scene.last_hold_ms = next_hold_ms;
                 dirty_sparkline = Some(scene.layout.sparkline_pixels());
             }
             for b in scene.cadence_bars.iter_mut().take(scene.cadence_len) {

@@ -394,7 +394,7 @@ pub fn parse_target_spec(status: &Value) -> Option<BlockSpec> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JumpSample {
     pub hold_ms: f32,
     pub score_delta: i32,
@@ -564,9 +564,9 @@ impl Console {
                 }
                 // A confirmed late award is published between two acquisition
                 // reads with the same jump ID. It never starts another bar.
-                let credit = !fresh && phase == "acquiring" && self.phase == phase
+                let credit = phase == "acquiring" && self.status["state"] == phase
                     && s["game_state"] == "playing" && self.status["game_state"] == "playing"
-                    && !changed_window && self.landed.is_some();
+                    && self.landed.is_some();
                 if landed && (fresh || center || credit) {
                     let delta = self.status["score"].as_i64().zip(score)
                         .map_or(0, |(prev, next)| next.saturating_sub(prev).clamp(0, i32::MAX as i64) as i32);
@@ -586,10 +586,13 @@ impl Console {
             }
             // A sent press carries its destination even if a simultaneous pause
             // or stop has already replaced the visible phase.
-            let sent = matches!(phase, "pausing" | "stopping") && s["target_shape"].is_string();
-            if self.mode == Mode::Live || sent {
+            let entering = match phase {
+                "landing" => self.status["state"] != phase,
+                "pausing" | "stopping" => s["target_shape"].is_string(),
+                _ => false,
+            };
+            if self.mode == Mode::Live || entering {
                 let next = self.landed.map_or(1, |j| j.to + 1);
-                let entering = sent || (phase == "landing" && self.phase != phase);
                 let spec = if entering || matches!(phase, "acquiring" | "playing") {
                     parse_target_spec(&s)
                 } else {
@@ -606,9 +609,9 @@ impl Console {
                 if entering {
                     self.landed = Some(Jump::next(self.landed, self.observed));
                 }
-                if phase != self.phase {
-                    self.phase = phase.into();
-                }
+            }
+            if self.mode == Mode::Live && phase != self.phase {
+                self.phase = phase.into();
             }
         }
         self.status = s;
@@ -795,8 +798,8 @@ impl Console {
         })
     }
 
-    pub fn last_score_delta(&self) -> i32 {
-        self.jump_history.back().map_or(0, |s| s.score_delta)
+    pub fn last_sample(&self) -> JumpSample {
+        self.jump_history.back().copied().unwrap_or_default()
     }
     pub fn normalized_cadence(&self) -> Vec<(f32, bool, bool)> {
         if self.jump_history.is_empty() {
@@ -1427,9 +1430,11 @@ mod tests {
         assert!(c.landed.is_none());
         c.update(json!({"state":"landing", "score":0, "hits":1}));
         c.update(json!({"state":"playing", "jump_uid":"new-2", "last_result":"landed",
-            "score":2, "hits":2, "streak":1}));
+            "score":2, "hits":2, "streak":1, "last_hold_ms":420}));
         assert!(c.landed.is_some_and(|j| j.bullseye && j.combo == 1 && j.score_delta == 2));
-        c.update(json!({"state":"landing", "score":2, "hits":2}));
+        c.update(json!({"state":"landing", "score":2, "hits":2, "last_hold_ms":700}));
+        assert_eq!((c.last_sample().score_delta, c.last_sample().hold_ms), (2, 420.));
+        assert_eq!(c.last_hold_ms(), Some(700.));
         c.update(json!({"state":"playing", "jump_uid":"new-3", "last_result":"landed",
             "score":8, "hits":2, "streak":0}));
         assert!(c.landed.is_some_and(|j| !j.bullseye && j.score_delta == 6));
@@ -1439,13 +1444,13 @@ mod tests {
             "score":13, "hits":3, "streak":1}));
         assert_eq!(c.jump_history_seq, seq);
         assert!(c.jump_history.back().unwrap().bullseye);
-        assert_eq!(c.last_score_delta(), 11);
+        assert_eq!(c.last_sample().score_delta, 11);
         let at = c.landed.unwrap().bullseye_at;
         for score in [13, 18, 18] {
             c.update(json!({"state":"acquiring","game_state":"playing","jump_uid":"new-3",
                 "last_result":"landed","score":score,"hits":3,"streak":2}));
         }
-        assert_eq!(c.last_score_delta(), 16);
+        assert_eq!(c.last_sample().score_delta, 16);
         assert_eq!(c.landed.unwrap().bullseye_at, at);
         assert_eq!(c.landed.unwrap().combo, 2);
         assert_eq!(c.jump_history_seq, seq);
@@ -1487,10 +1492,20 @@ mod tests {
         s.started(false);
         s.mode = Mode::Stopping;
         s.phase = "stopping".into();
+        s.update(json!({"state":"landing","target_shape":"round","last_hold_ms":505.2,"score":10}));
         let mut packet = json!({"state":"playing","jump_uid":"round-3","last_index":3,
             "last_result":"landed","last_hold_ms":505.2,"score":12});
         s.update(packet.clone());
         assert_eq!(s.phase, "stopping");
+        assert_eq!(s.tile_specs.get(1).unwrap().shape, BlockShape::Round);
+        assert_eq!(s.landed.unwrap().score_delta, 2);
+        packet["state"] = "acquiring".into();
+        packet["game_state"] = "playing".into();
+        s.update(packet.clone());
+        packet["score"] = 17.into();
+        s.update(packet.clone());
+        assert_eq!(s.landed.unwrap().score_delta, 7);
+        assert_eq!(s.jump_history.len(), 1);
         packet["state"] = "stopped".into();
         packet["stop_reason"] = "控制端要求停止".into();
         s.update(packet.clone());
@@ -2040,7 +2055,7 @@ mod tests {
         let mut c = Console::new(None);
         assert!(c.jump_history.is_empty());
         assert_eq!(c.jump_history_seq, 0);
-        assert_eq!(c.last_score_delta(), 0);
+        assert_eq!(c.last_sample().score_delta, 0);
         assert!(c.normalized_cadence().is_empty());
 
         c.started(false);
@@ -2065,7 +2080,7 @@ mod tests {
         }
         assert_eq!(c.jump_history.len(), CADENCE_HISTORY_CAP);
         assert_eq!(c.jump_history_seq, 15);
-        assert_eq!(c.last_score_delta(), 0);
+        assert_eq!(c.last_sample().score_delta, 0);
         assert!(c.jump_history.back().unwrap().dead);
         // Oldest 3 samples (i=1..=3) evicted; front is i=4 (hold = 360.0).
         assert!((c.jump_history.front().unwrap().hold_ms - 360.0).abs() < 1e-3);
@@ -2091,7 +2106,7 @@ mod tests {
         c.started(false);
         assert!(c.jump_history.is_empty());
         assert_eq!(c.jump_history_seq, 0);
-        assert_eq!(c.last_score_delta(), 0);
+        assert_eq!(c.last_sample().score_delta, 0);
 
         // Edge case: all zero/invalid holds normalize to calm finite baseline.
         c.update(json!({"state": "landing", "score": 0, "hits": 0}));
@@ -2103,7 +2118,7 @@ mod tests {
             "last_hold_ms": 0.0,
             "score": 2
         }));
-        assert_eq!(c.last_score_delta(), 2);
+        assert_eq!(c.last_sample().score_delta, 2);
         assert!(c.jump_history.back().unwrap().bullseye);
         assert_eq!(c.normalized_cadence(), vec![(0.25, true, false)]);
     }

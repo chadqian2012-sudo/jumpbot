@@ -174,6 +174,10 @@ impl Game<'_> {
                 let foreground = self.o.background
                     || w.is_foreground()
                     || (arrived && !choice.multiple && !self.o.no_activate && w.activate().is_ok());
+                if same.is_none() {
+                    self.status["score"] = Value::Null;
+                    self.status["streak"] = 0.into();
+                }
                 if arrived || (foreground && same.is_none()) {
                     self.observed_window = Some((g, w.clone()));
                 }
