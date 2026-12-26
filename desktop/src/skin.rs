@@ -192,7 +192,7 @@ struct CannyRowScratch {
 
 #[derive(Default)]
 struct CannyScratch {
-    map: Vec<u8>,
+    map: Vec<i8>,
     // The padded crop fits in u32: input dimensions are at least 32 and
     // the full frame is bounded by i32::MAX pixels in detect_skin_with.
     band_seeds: Vec<Vec<u32>>,
@@ -216,7 +216,6 @@ pub(crate) struct WorkerScratch {
 pub(crate) struct SkinScratch {
     gray_buf: Vec<u8>,
     ch_bufs: [Vec<u8>; 3],
-    edge_padded: Vec<i8>,
     #[cfg(test)]
     edge_snapshot: Vec<u8>,
     canny_scratch: [CannyScratch; 4],
@@ -356,7 +355,7 @@ unsafe fn canny_nms_row_avx2(
     mag_next: &[u16],
     low: i16,
     high: i16,
-    map_row: &mut [u8],
+    map_row: &mut [i8],
     global_row_off: usize,
     seeds: &mut Vec<u32>,
 ) -> usize {
@@ -449,35 +448,6 @@ unsafe fn canny_nms_row_avx2(
     x
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn finalize_or4_row_i8_avx2(
-    m0: &[u8],
-    m1: &[u8],
-    m2: &[u8],
-    m3: &[u8],
-    dst_row: &mut [i8],
-) {
-    use std::arch::x86_64::*;
-    let two = _mm256_set1_epi8(2);
-    let one = _mm256_set1_epi8(1);
-    let w = dst_row.len();
-    let mut x = 0usize;
-    while x + 32 <= w {
-        let e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m0.as_ptr().add(x).cast()), two);
-        let e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m1.as_ptr().add(x).cast()), two);
-        let e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m2.as_ptr().add(x).cast()), two);
-        let e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(m3.as_ptr().add(x).cast()), two);
-        let merged = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
-        _mm256_storeu_si256(dst_row.as_mut_ptr().add(x).cast(), _mm256_and_si256(merged, one));
-        x += 32;
-    }
-    while x < w {
-        dst_row[x] = i8::from(m0[x] == 2 || m1[x] == 2 || m2[x] == 2 || m3[x] == 2);
-        x += 1;
-    }
-}
-
 /// Bit-exact Sobel 3x3 L1 + NMS for horizontal row band `y0..y1` of a `w x h` channel.
 /// Writes flags (`1`=non-edge, `0`=weak candidate, `2`=strong seed) into `map_band`
 /// (which covers rows `y0..y1` of `sc.map` with stride `w + 2`) and records strong seed
@@ -491,7 +461,7 @@ fn canny_sobel_nms_band(
     y1: usize,
     low: i32,
     high: i32,
-    map_band: &mut [u8],
+    map_band: &mut [i8],
     seeds: &mut Vec<u32>,
     row_sc: &mut CannyRowScratch,
     avx2: bool,
@@ -774,56 +744,9 @@ fn or_assign_bytes(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn or4_avx2(dst: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) -> usize {
-    use std::arch::x86_64::*;
-    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
-    let mut offset = 0usize;
-    for (((d, sa), sb), sc) in dst[..n]
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(a[..n].as_chunks::<32>().0)
-        .zip(b[..n].as_chunks::<32>().0)
-        .zip(c[..n].as_chunks::<32>().0)
-    {
-        // SAFETY: AVX2 support is verified by caller and 32-byte slices stay in bounds.
-        unsafe {
-            let vd = _mm256_loadu_si256(d.as_ptr().cast());
-            let va = _mm256_loadu_si256(sa.as_ptr().cast());
-            let vb = _mm256_loadu_si256(sb.as_ptr().cast());
-            let vc = _mm256_loadu_si256(sc.as_ptr().cast());
-            let merged = _mm256_or_si256(_mm256_or_si256(vd, va), _mm256_or_si256(vb, vc));
-            _mm256_storeu_si256(d.as_mut_ptr().cast(), merged);
-        }
-        offset += 32;
-    }
-    offset
-}
-
-#[cfg(test)]
-fn or4_bytes(dst: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) {
-    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
-    let mut offset = 0usize;
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 support is verified above.
-        offset = unsafe { or4_avx2(dst, a, b, c) };
-    }
-    let (d_words, d_tail) = dst[offset..n].as_chunks_mut::<8>();
-    let (a_words, a_tail) = a[offset..n].as_chunks::<8>();
-    let (b_words, b_tail) = b[offset..n].as_chunks::<8>();
-    let (c_words, c_tail) = c[offset..n].as_chunks::<8>();
-    for (((d, sa), sb), sc) in d_words.iter_mut().zip(a_words).zip(b_words).zip(c_words) {
-        let merged = u64::from_ne_bytes(*d)
-            | u64::from_ne_bytes(*sa)
-            | u64::from_ne_bytes(*sb)
-            | u64::from_ne_bytes(*sc);
-        *d = merged.to_ne_bytes();
-    }
-    for (((d, &sa), &sb), &sc) in d_tail.iter_mut().zip(a_tail).zip(b_tail).zip(c_tail) {
-        *d |= sa | sb | sc;
+fn or4_bytes(dst: &mut [i8], a: &[i8], b: &[i8], c: &[i8]) {
+    for (((d, x), y), z) in dst.iter_mut().zip(a).zip(b).zip(c) {
+        *d |= x | y | z;
     }
 }
 
@@ -1392,7 +1315,6 @@ fn visit(
         ch.resize(crop_len, 0);
     }
     let mapstep = crop_cols_u + 2;
-    scratch.edge_padded.resize(mapstep * (crop_rows_u + 2), 0);
     let bgr_crop =
         &frame.bgr[top as usize * crop_cols_u * 3..height as usize * crop_cols_u * 3];
     let use_pool = crop_len >= 32_768;
@@ -1412,6 +1334,7 @@ fn visit(
     } else {
         1
     };
+    let n_bands = pool_threads.min(crop_rows_u);
     if scratch.workers.len() < pool_threads {
         scratch.workers.resize_with(pool_threads, WorkerScratch::default);
     }
@@ -1427,7 +1350,6 @@ fn visit(
             ch1: &'a mut [u8],
             ch2: &'a mut [u8],
         }
-        let n_bands = pool_threads.min(crop_rows_u).max(1);
         let [c0, c1, c2] = &mut scratch.ch_bufs;
         let mut bands = Vec::with_capacity(n_bands);
         let mut rem_bgr = bgr_crop;
@@ -1463,31 +1385,21 @@ fn visit(
         }
     }
     {
-        let mapstep = crop_cols_u + 2;
         let map_total = mapstep * (crop_rows_u + 2);
-        let n_row_bands = if use_pool && pool_threads > 1 {
-            pool_threads.min(crop_rows_u).max(1)
-        } else {
-            1
-        };
         for cs in &mut scratch.canny_scratch {
             cs.map.resize(map_total, 1);
             cs.map[..mapstep].fill(1);
             cs.map[(crop_rows_u + 1) * mapstep..].fill(1);
-            if cs.band_seeds.len() < n_row_bands {
-                cs.band_seeds.resize_with(n_row_bands, Vec::new);
-            } else {
-                cs.band_seeds.truncate(n_row_bands);
-            }
+            cs.band_seeds.resize_with(n_bands, Vec::new);
         }
-        if n_row_bands > 1 {
+        if n_bands > 1 {
             struct CannyBandTask<'a> {
                 src: &'a [u8],
                 y0: usize,
                 y1: usize,
                 low: i32,
                 high: i32,
-                map_band: &'a mut [u8],
+                map_band: &'a mut [i8],
                 seeds: &'a mut Vec<u32>,
             }
             let [cs0, cs1, cs2, cs3] = &mut scratch.canny_scratch;
@@ -1498,14 +1410,14 @@ fn visit(
                 (scratch.ch_bufs[2].as_slice(), 20, 60, cs3),
             ];
             let mut tasks: Vec<std::sync::Mutex<CannyBandTask<'_>>> =
-                Vec::with_capacity(4 * n_row_bands);
+                Vec::with_capacity(4 * n_bands);
             // Push L and gray first so denser bands start immediately under work-stealing.
             for (src, low, high, cs) in ordered {
                 let mut rem_map = &mut cs.map[mapstep..(crop_rows_u + 1) * mapstep];
                 let mut rem_seeds = cs.band_seeds.as_mut_slice();
-                for b in 0..n_row_bands {
-                    let y0 = b * crop_rows_u / n_row_bands;
-                    let y1 = (b + 1) * crop_rows_u / n_row_bands;
+                for b in 0..n_bands {
+                    let y0 = b * crop_rows_u / n_bands;
+                    let y1 = (b + 1) * crop_rows_u / n_bands;
                     let (map_band, rm) = rem_map.split_at_mut((y1 - y0) * mapstep);
                     rem_map = rm;
                     let (sb, rs) = rem_seeds.split_at_mut(1);
@@ -1583,76 +1495,22 @@ fn visit(
             }
         }
     }
+    // Hysteresis has finished on every plane. Only strong edges carry bit 1.
+    // Padded cells are 1 (non-edge) and become the zero border used by contours.
+    let [gray, l, a, b] = &mut scratch.canny_scratch;
+    let edges = &mut gray.map;
+    or4_bytes(edges, &l.map, &a.map, &b.map);
+    for flag in edges.iter_mut() {
+        *flag >>= 1;
+    }
+    #[cfg(test)]
     {
-        let mapstep = crop_cols_u + 2;
-        let m0 = scratch.canny_scratch[0].map.as_slice();
-        let m1 = scratch.canny_scratch[1].map.as_slice();
-        let m2 = scratch.canny_scratch[2].map.as_slice();
-        let m3 = scratch.canny_scratch[3].map.as_slice();
-        scratch.edge_padded[..mapstep].fill(0);
-        scratch.edge_padded[(crop_rows_u + 1) * mapstep..].fill(0);
-        struct MergeBand<'a> {
-            y0: usize,
-            rows: usize,
-            dst_padded: &'a mut [i8],
-        }
-        let n_bands = pool_threads.min(crop_rows_u).max(1);
-        let mut bands = Vec::with_capacity(n_bands);
-        let mut rem_dst = &mut scratch.edge_padded[mapstep..(crop_rows_u + 1) * mapstep];
-        for b in 0..n_bands {
-            let y0 = b * crop_rows_u / n_bands;
-            let y1 = (b + 1) * crop_rows_u / n_bands;
-            let rows = y1 - y0;
-            let (dst_padded, rest) = rem_dst.split_at_mut(rows * mapstep);
-            rem_dst = rest;
-            bands.push(MergeBand {
-                y0,
-                rows,
-                dst_padded,
-            });
-        }
-        let run_merge = |_i: usize, band: &mut MergeBand<'_>| {
-            for dy in 0..band.rows {
-                let off = (band.y0 + dy + 1) * mapstep + 1;
-                let r0 = &m0[off..off + crop_cols_u];
-                let r1 = &m1[off..off + crop_cols_u];
-                let r2 = &m2[off..off + crop_cols_u];
-                let r3 = &m3[off..off + crop_cols_u];
-                let padded_row = &mut band.dst_padded[dy * mapstep..(dy + 1) * mapstep];
-                padded_row[0] = 0;
-                padded_row[crop_cols_u + 1] = 0;
-                let dst_row = &mut padded_row[1..1 + crop_cols_u];
-                #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    // SAFETY: AVX2 support verified and slices have length `crop_cols_u`.
-                    unsafe { finalize_or4_row_i8_avx2(r0, r1, r2, r3, dst_row) };
-                    continue;
-                }
-                for ((((d, &a), &b), &c), &e) in dst_row
-                    .iter_mut()
-                    .zip(r0)
-                    .zip(r1)
-                    .zip(r2)
-                    .zip(r3)
-                {
-                    *d = i8::from(a == 2 || b == 2 || c == 2 || e == 2);
-                }
-            }
-        };
-        if n_bands > 1 {
-            scratch.pool.as_ref().unwrap().for_each_mut(&mut bands, run_merge);
-        } else {
-            run_merge(0, &mut bands[0]);
-        }
-        #[cfg(test)]
-        {
-            scratch.edge_snapshot.resize(crop_len, 0);
-            for y in 0..crop_rows_u {
-                let src_row = &scratch.edge_padded[(y + 1) * mapstep + 1..(y + 1) * mapstep + 1 + crop_cols_u];
-                let dst_row = &mut scratch.edge_snapshot[y * crop_cols_u..(y + 1) * crop_cols_u];
-                for (&s, d) in src_row.iter().zip(dst_row.iter_mut()) {
-                    *d = if s != 0 { 255 } else { 0 };
-                }
+        scratch.edge_snapshot.resize(crop_len, 0);
+        for y in 0..crop_rows_u {
+            let src_row = &edges[(y + 1) * mapstep + 1..(y + 1) * mapstep + 1 + crop_cols_u];
+            let dst_row = &mut scratch.edge_snapshot[y * crop_cols_u..(y + 1) * crop_cols_u];
+            for (&s, d) in src_row.iter().zip(dst_row.iter_mut()) {
+                *d = if s != 0 { 255 } else { 0 };
             }
         }
     }
@@ -1722,7 +1580,7 @@ fn visit(
             }
         };
         contours::find_contours_padded_i8(
-            &mut scratch.edge_padded,
+            edges,
             crop_cols_u,
             crop_rows_u,
             false,
@@ -2330,11 +2188,11 @@ mod tests {
     #[test]
     fn parallel_canny_or4_matches_sequential_canny_edges() {
         for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 99] {
-            let mut dst: Vec<u8> = (0..len).map(|i| ((i * 13) % 256) as u8).collect();
-            let a: Vec<u8> = (0..len).map(|i| ((i * 29 + 3) % 256) as u8).collect();
-            let b: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
-            let c: Vec<u8> = (0..len).map(|i| ((i * 53 + 19) % 256) as u8).collect();
-            let expected: Vec<u8> = (0..len).map(|i| dst[i] | a[i] | b[i] | c[i]).collect();
+            let mut dst: Vec<i8> = (0..len).map(|i| ((i * 13) % 256) as i8).collect();
+            let a: Vec<i8> = (0..len).map(|i| ((i * 29 + 3) % 256) as i8).collect();
+            let b: Vec<i8> = (0..len).map(|i| ((i * 37 + 11) % 256) as i8).collect();
+            let c: Vec<i8> = (0..len).map(|i| ((i * 53 + 19) % 256) as i8).collect();
+            let expected: Vec<i8> = (0..len).map(|i| dst[i] | a[i] | b[i] | c[i]).collect();
             or4_bytes(&mut dst, &a, &b, &c);
             assert_eq!(dst, expected, "or4 len={len}");
         }
