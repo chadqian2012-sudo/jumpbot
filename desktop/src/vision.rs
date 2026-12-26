@@ -3223,6 +3223,7 @@ fn find_target(
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
+    let overwide = model == "diamond" && chosen.top_width > width + gap as f64;
     let mut needs_marker = selected.degenerate || flat_wall
         || (one_sided && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
@@ -3231,8 +3232,7 @@ fn find_target(
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
-        || (model == "diamond" && chosen.top_width > width + gap as f64
-            && flank_y > axis_y + gap as f64)
+        || (overwide && flank_y > axis_y + gap as f64)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     // The vertex fit measures rows. Compare the pawn edge in those same units
     // before rounding a single row can change the apparent horizontal span.
@@ -3288,9 +3288,9 @@ fn find_target(
             }
         }
     }
-    // A fragmented mask can shorten or extend a flat face. On a complete
-    // diamond, both pairs of opposite slopes must meet at the same height.
-    if (needs_marker || (diamond && (chosen.y - flank_y).abs() > gap as f64))
+    // A fit can exceed the entire component width before the height error
+    // reaches a row gap. Verify both pairs of slopes on the original face.
+    if (needs_marker || overwide || (diamond && (chosen.y - flank_y).abs() > gap as f64))
         && selected.model == "diamond" && !selected.degenerate
         && bx > 0 && bx + bw < frame.width && flank > 6. * gap as f64
     {
