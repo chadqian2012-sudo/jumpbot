@@ -261,19 +261,29 @@ fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     let src = bgr.as_chunks::<3>().0;
     let n = src.len();
     let (l, a, b) = (&mut l[..n], &mut a[..n], &mut b[..n]);
-    for i in 0..n {
-        let [bb, gg, rr] = src[i];
-        let cb = &blue[bb as usize];
-        let cg = &green[gg as usize];
-        let cr = &red[rr as usize];
-        let [x, y, z] = [0, 1, 2].map(|k| {
-            let index = (cb[k] + cg[k] + cr[k] + 2048) >> 12;
-            i32::from(curve[index as usize])
-        });
-        let quantize = |v: i32| ((v + UNIT / 2) >> 15) as u8;
-        l[i] = quantize(296 * y - (16 * 255 * UNIT + 50) / 100);
-        a[i] = quantize(128 * UNIT + 500 * (x - y));
-        b[i] = quantize(128 * UNIT + 200 * (y - z));
+    const BLOCK: usize = 8;
+    for (index, pixels) in src.chunks(BLOCK).enumerate() {
+        let start = index * BLOCK;
+        if start != 0 && pixels == &src[start - BLOCK..start] {
+            for plane in [&mut *l, &mut *a, &mut *b] {
+                plane.copy_within(start - BLOCK..start, start);
+            }
+            continue;
+        }
+        for i in start..start + pixels.len() {
+            let [bb, gg, rr] = src[i];
+            let cb = &blue[bb as usize];
+            let cg = &green[gg as usize];
+            let cr = &red[rr as usize];
+            let [x, y, z] = [0, 1, 2].map(|k| {
+                let index = (cb[k] + cg[k] + cr[k] + 2048) >> 12;
+                i32::from(curve[index as usize])
+            });
+            let quantize = |v: i32| ((v + UNIT / 2) >> 15) as u8;
+            l[i] = quantize(296 * y - (16 * 255 * UNIT + 50) / 100);
+            a[i] = quantize(128 * UNIT + 500 * (x - y));
+            b[i] = quantize(128 * UNIT + 200 * (y - z));
+        }
     }
 }
 
