@@ -1571,37 +1571,17 @@ fn dot_u8_rect(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn bgr_row_to_gray_and_integral_u32_avx2(
-    row: &[u8],
-    gray: &mut [u8],
-    prev_s: Option<&[u32]>,
+unsafe fn integral_row_u32_avx2(
+    gray: &[u8],
+    prev_s: &[u32],
     dst_s: &mut [u32],
-    prev_s2: Option<&[u32]>,
+    prev_s2: &[u32],
     dst_s2: &mut [u32],
 ) {
     use std::arch::x86_64::*;
     let w = gray.len();
     dst_s[0] = 0;
     dst_s2[0] = 0;
-    let shuf_bg0 = _mm256_setr_epi8(
-        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
-        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1,
-    );
-    let shuf_r0 = _mm256_setr_epi8(
-        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
-        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
-    );
-    let shuf_bg1 = _mm256_setr_epi8(
-        0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1, //
-        4, -1, 5, -1, 7, -1, 8, -1, 10, -1, 11, -1, 13, -1, 14, -1,
-    );
-    let shuf_r1 = _mm256_setr_epi8(
-        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1, //
-        6, -1, -1, -1, 9, -1, -1, -1, 12, -1, -1, -1, 15, -1, -1, -1,
-    );
-    let w_bg = _mm256_set1_epi32((19235 << 16) | 3735);
-    let w_r = _mm256_set1_epi32(9798);
-    let round = _mm256_set1_epi32(16384);
     let zero = _mm256_setzero_si256();
     let mut carry_s = zero;
     let mut carry_s2 = zero;
@@ -1627,157 +1607,67 @@ unsafe fn bgr_row_to_gray_and_integral_u32_avx2(
             let pq_hi = _mm256_permute2x128_si256::<0x11>(pq, pq);
             carry_s2 = _mm256_shuffle_epi32::<0xFF>(pq_hi);
 
-            let out_s = if let Some(p) = prev_s {
-                _mm256_add_epi32(ps, _mm256_loadu_si256(p.as_ptr().add($off).cast()))
-            } else {
-                ps
-            };
-            let out_q = if let Some(p2) = prev_s2 {
-                _mm256_add_epi32(pq, _mm256_loadu_si256(p2.as_ptr().add($off).cast()))
-            } else {
-                pq
-            };
+            let out_s = _mm256_add_epi32(ps, _mm256_loadu_si256(prev_s.as_ptr().add($off).cast()));
+            let out_q = _mm256_add_epi32(pq, _mm256_loadu_si256(prev_s2.as_ptr().add($off).cast()));
             _mm256_storeu_si256(dst_s.as_mut_ptr().add($off).cast(), out_s);
             _mm256_storeu_si256(dst_s2.as_mut_ptr().add($off).cast(), out_q);
         }};
     }
 
-    let mut x = 0usize;
-    while x + 16 <= w {
-        let p = row.as_ptr().add(3 * x);
-        let v0 = _mm256_inserti128_si256::<1>(
-            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
-            _mm_loadu_si128(p.add(12).cast()),
-        );
-        let v1 = _mm256_inserti128_si256::<1>(
-            _mm256_castsi128_si256(_mm_loadu_si128(p.add(24).cast())),
-            _mm_loadu_si128(p.add(32).cast()),
-        );
-        let g0 = _mm256_srli_epi32::<15>(_mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_bg0), w_bg),
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v0, shuf_r0), w_r),
-            ),
-            round,
-        ));
-        let g1 = _mm256_srli_epi32::<15>(_mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_bg1), w_bg),
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v1, shuf_r1), w_r),
-            ),
-            round,
-        ));
-        push_integral_8!(g0, x + 1);
-        push_integral_8!(g1, x + 9);
-        let w01 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(g0, g1));
-        let bytes = _mm_packus_epi16(
-            _mm256_castsi256_si128(w01),
-            _mm256_extracti128_si256::<1>(w01),
-        );
-        _mm_storeu_si128(gray.as_mut_ptr().add(x).cast(), bytes);
-        x += 16;
-    }
-    if x + 8 <= w {
-        let p = row.as_ptr().add(3 * x);
-        let v = _mm256_inserti128_si256::<1>(
-            _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
-            _mm_loadu_si128(p.add(8).cast()),
-        );
-        let g32 = _mm256_srli_epi32::<15>(_mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_bg1), w_bg),
-                _mm256_madd_epi16(_mm256_shuffle_epi8(v, shuf_r1), w_r),
-            ),
-            round,
-        ));
-        push_integral_8!(g32, x + 1);
-        let words = _mm_packus_epi32(
-            _mm256_castsi256_si128(g32),
-            _mm256_extracti128_si256::<1>(g32),
-        );
-        let bytes = _mm_packus_epi16(words, words);
-        _mm_storel_epi64(gray.as_mut_ptr().add(x).cast(), bytes);
+    let mut x = 0;
+    while x + 8 <= w {
+        let values = _mm_loadl_epi64(gray.as_ptr().add(x).cast());
+        push_integral_8!(_mm256_cvtepu8_epi32(values), x + 1);
         x += 8;
     }
     let mut rs = _mm_cvtsi128_si32(_mm256_castsi256_si128(carry_s)) as u32;
     let mut rs2 = _mm_cvtsi128_si32(_mm256_castsi256_si128(carry_s2)) as u32;
     while x < w {
-        let g = gray_scalar(&row[3 * x..]);
-        gray[x] = g;
-        let v = u32::from(g);
+        let v = u32::from(gray[x]);
         rs = rs.wrapping_add(v);
         rs2 = rs2.wrapping_add(v * v);
-        dst_s[x + 1] = prev_s.map_or(rs, |p| p[x + 1].wrapping_add(rs));
-        dst_s2[x + 1] = prev_s2.map_or(rs2, |p2| p2[x + 1].wrapping_add(rs2));
+        dst_s[x + 1] = prev_s[x + 1].wrapping_add(rs);
+        dst_s2[x + 1] = prev_s2[x + 1].wrapping_add(rs2);
         x += 1;
     }
 }
 
 #[inline]
-fn gray_scalar(p: &[u8]) -> u8 {
-    gray(p)
-}
-
-#[inline]
-fn bgr_row_to_gray_and_integral_u32(
-    row: &[u8],
-    gray_out: &mut [u8],
-    prev_s: Option<&[u32]>,
+fn integral_row_u32(
+    gray: &[u8],
+    prev_s: &[u32],
     dst_s: &mut [u32],
-    prev_s2: Option<&[u32]>,
+    prev_s2: &[u32],
     dst_s2: &mut [u32],
     avx2: bool,
 ) {
-    let w = gray_out.len();
-    assert!(row.len() >= w * 3 && dst_s.len() > w && dst_s2.len() > w);
-    if let Some(p) = prev_s {
-        assert!(p.len() > w);
-    }
-    if let Some(p2) = prev_s2 {
-        assert!(p2.len() > w);
-    }
+    let w = gray.len();
+    assert!(prev_s.len() > w && dst_s.len() > w && prev_s2.len() > w && dst_s2.len() > w);
     #[cfg(target_arch = "x86_64")]
     if avx2 && is_x86_feature_detected!("avx2") && w >= 8 {
-        // SAFETY: AVX2 support and slice bounds verified above.
-        unsafe {
-            bgr_row_to_gray_and_integral_u32_avx2(
-                &row[..w * 3],
-                gray_out,
-                prev_s,
-                dst_s,
-                prev_s2,
-                dst_s2,
-            );
-        }
+        // SAFETY: All rows include column zero and the full gray row.
+        unsafe { integral_row_u32_avx2(gray, prev_s, dst_s, prev_s2, dst_s2) };
         return;
     }
     let _ = avx2;
     dst_s[0] = 0;
     dst_s2[0] = 0;
     let (mut rs, mut rs2) = (0u32, 0u32);
-    for (x, (p, g_dst)) in row[..w * 3]
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(gray_out.iter_mut())
-        .enumerate()
-    {
-        let g = gray(p);
-        *g_dst = g;
+    for (x, &g) in gray.iter().enumerate() {
         let v = u32::from(g);
         rs = rs.wrapping_add(v);
         rs2 = rs2.wrapping_add(v * v);
-        dst_s[x + 1] = prev_s.map_or(rs, |pr| pr[x + 1].wrapping_add(rs));
-        dst_s2[x + 1] = prev_s2.map_or(rs2, |pr2| pr2[x + 1].wrapping_add(rs2));
+        dst_s[x + 1] = prev_s[x + 1].wrapping_add(rs);
+        dst_s2[x + 1] = prev_s2[x + 1].wrapping_add(rs2);
     }
 }
 
 #[inline]
 fn integral_row_u64(
     gray: &[u8],
-    prev_s: Option<&[u32]>,
+    prev_s: &[u32],
     dst_s: &mut [u32],
-    prev_s2: Option<&[u64]>,
+    prev_s2: &[u64],
     dst_s2: &mut [u64],
 ) {
     dst_s[0] = 0;
@@ -1787,8 +1677,8 @@ fn integral_row_u64(
         let v = u32::from(b);
         rs = rs.wrapping_add(v);
         rs2 += u64::from(v * v);
-        dst_s[x + 1] = prev_s.map_or(rs, |p| p[x + 1].wrapping_add(rs));
-        dst_s2[x + 1] = prev_s2.map_or(rs2, |p2| p2[x + 1] + rs2);
+        dst_s[x + 1] = prev_s[x + 1].wrapping_add(rs);
+        dst_s2[x + 1] = prev_s2[x + 1] + rs2;
     }
 }
 
@@ -2189,6 +2079,59 @@ fn update_shared_min(shared: &AtomicU64, sim: f64) {
     }
 }
 
+const BUTTON_STRIP: usize = 4;
+
+// Each worker scans consecutive strips. Keep only the prefix rows touched by
+// one strip, including the taller template and its one-pixel alignment shift.
+struct ButtonSums {
+    stride: usize,
+    rows: usize,
+    sum: Vec<u32>,
+    sq: Vec<u32>,
+    wide: Vec<u64>,
+}
+
+impl ButtonSums {
+    #[inline]
+    fn at(&self, y: usize) -> usize {
+        y % self.rows * self.stride
+    }
+
+    fn reset(&mut self, y: usize) {
+        let offset = self.at(y);
+        let row = offset..offset + self.stride;
+        self.sum[row.clone()].fill(0);
+        if self.sq.is_empty() {
+            self.wide[row].fill(0);
+        } else {
+            self.sq[row].fill(0);
+        }
+    }
+
+    fn extend(&mut self, gray: &[u8], start: usize, end: usize, avx2: bool) {
+        fn adjacent<T>(data: &mut [T], at: usize, stride: usize) -> (&[T], &mut [T]) {
+            let (head, tail) = data.split_at_mut(at + stride);
+            let (first, prev) = head.split_at_mut(at);
+            let next = if tail.is_empty() { first } else { tail };
+            (prev, &mut next[..stride])
+        }
+        let stride = self.stride;
+        let w = stride - 1;
+        for y in start..end {
+            let row = &gray[y * w..(y + 1) * w];
+            let at = self.at(y);
+            let (last, dst) = adjacent(&mut self.sum, at, stride);
+            if self.sq.is_empty() {
+                let (last2, dst2) = adjacent(&mut self.wide, at, stride);
+                integral_row_u64(row, last, dst, last2, dst2);
+            } else {
+                let (last2, dst2) = adjacent(&mut self.sq, at, stride);
+                integral_row_u32(row, last, dst, last2, dst2, avx2);
+            }
+        }
+    }
+}
+
 struct CoarseScan<'a> {
     tpl: &'a ButtonTemplate,
     coarse: &'a Coarse2x2,
@@ -2196,77 +2139,34 @@ struct CoarseScan<'a> {
     scale: f64,
     w: usize,
     h: usize,
-    ist: usize,
     t_bx: usize,
     t_by: usize,
     inv_area: f64,
     inv_core: f64,
     inv_union: f64,
     gray: &'a [u8],
-    int_sum: &'a [u32],
-    int_sum2_u32: &'a [u32],
-    int_sum2_u64: &'a [u64],
-    row_band: &'a [u8],
-    band_prefix_sum: &'a [u32],
-    band_prefix_sum2_u32: &'a [u32],
-    band_prefix_sum2_u64: &'a [u64],
+    sums: &'a ButtonSums,
     shared_min: &'a AtomicU64,
-    use_u32_sq: bool,
     avx2: bool,
 }
 
 impl CoarseScan<'_> {
     #[inline]
     fn rect_sum_and_sq(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> (f64, f64) {
-        let r0 = y0 * self.ist;
-        let r1 = y1 * self.ist;
-        let b0 = usize::from(self.row_band[y0]);
-        let b1 = usize::from(self.row_band[y1]);
-        let mut s_u32 = self.int_sum[r1 + x1]
-            .wrapping_sub(self.int_sum[r0 + x1])
-            .wrapping_sub(self.int_sum[r1 + x0].wrapping_sub(self.int_sum[r0 + x0]));
-        if b0 != b1 {
-            let p0 = b0 * self.ist;
-            let p1 = b1 * self.ist;
-            let ds = self.band_prefix_sum[p1 + x1]
-                .wrapping_sub(self.band_prefix_sum[p0 + x1])
-                .wrapping_sub(
-                    self.band_prefix_sum[p1 + x0].wrapping_sub(self.band_prefix_sum[p0 + x0]),
-                );
-            s_u32 = s_u32.wrapping_add(ds);
-        }
-        let s = f64::from(s_u32);
-        let s2 = if self.use_u32_sq {
-            let mut s2_u32 = self.int_sum2_u32[r1 + x1]
-                .wrapping_sub(self.int_sum2_u32[r0 + x1])
-                .wrapping_sub(
-                    self.int_sum2_u32[r1 + x0].wrapping_sub(self.int_sum2_u32[r0 + x0]),
-                );
-            if b0 != b1 {
-                let p0 = b0 * self.ist;
-                let p1 = b1 * self.ist;
-                let ds2 = self.band_prefix_sum2_u32[p1 + x1]
-                    .wrapping_sub(self.band_prefix_sum2_u32[p0 + x1])
-                    .wrapping_sub(
-                        self.band_prefix_sum2_u32[p1 + x0]
-                            .wrapping_sub(self.band_prefix_sum2_u32[p0 + x0]),
-                    );
-                s2_u32 = s2_u32.wrapping_add(ds2);
-            }
-            f64::from(s2_u32)
-        } else {
-            let top = self.int_sum2_u64[r0 + x1] - self.int_sum2_u64[r0 + x0];
-            let mut bottom = self.int_sum2_u64[r1 + x1] - self.int_sum2_u64[r1 + x0];
-            if b0 != b1 {
-                let p0 = b0 * self.ist;
-                let p1 = b1 * self.ist;
-                // Bring both row sums to the same band origin before subtracting.
-                bottom += (self.band_prefix_sum2_u64[p1 + x1] - self.band_prefix_sum2_u64[p1 + x0])
-                    - (self.band_prefix_sum2_u64[p0 + x1] - self.band_prefix_sum2_u64[p0 + x0]);
-            }
-            (bottom - top) as f64
+        let r0 = self.sums.at(y0);
+        let r1 = self.sums.at(y1);
+        let rect = |data: &[u32]| {
+            data[r1 + x1]
+                .wrapping_sub(data[r0 + x1])
+                .wrapping_sub(data[r1 + x0].wrapping_sub(data[r0 + x0]))
         };
-        (s, s2)
+        let sq = if self.sums.sq.is_empty() {
+            let wide = &self.sums.wide;
+            ((wide[r1 + x1] - wide[r1 + x0]) - (wide[r0 + x1] - wide[r0 + x0])) as f64
+        } else {
+            f64::from(rect(&self.sums.sq))
+        };
+        (f64::from(rect(&self.sums.sum)), sq)
     }
 
     #[inline]
@@ -2426,7 +2326,7 @@ impl CoarseScan<'_> {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn scan_coarse_blocks_avx2<const SEAM: bool>(
+    unsafe fn scan_coarse_blocks_avx2(
         &self,
         corr_row: &[Complex32],
         by: usize,
@@ -2441,28 +2341,14 @@ impl CoarseScan<'_> {
         let y_c0 = y_u0 + 1;
         let y_c1 = y_u0 + th;
         let y_u1 = y_c1 + 1;
-        let ut = self.int_sum.as_ptr().add(y_u0 * self.ist);
-        let ub = self.int_sum.as_ptr().add(y_u1 * self.ist);
-        let ct = self.int_sum.as_ptr().add(y_c0 * self.ist);
-        let cb = self.int_sum.as_ptr().add(y_c1 * self.ist);
-        let ut2 = self.int_sum2_u32.as_ptr().add(y_u0 * self.ist);
-        let ub2 = self.int_sum2_u32.as_ptr().add(y_u1 * self.ist);
-        let ct2 = self.int_sum2_u32.as_ptr().add(y_c0 * self.ist);
-        let cb2 = self.int_sum2_u32.as_ptr().add(y_c1 * self.ist);
-
-        let bu0 = usize::from(self.row_band[y_u0]);
-        let bu1 = usize::from(self.row_band[y_u1]);
-        let bc0 = usize::from(self.row_band[y_c0]);
-        let bc1 = usize::from(self.row_band[y_c1]);
-        let pu0 = self.band_prefix_sum.as_ptr().add(bu0 * self.ist);
-        let pu1 = self.band_prefix_sum.as_ptr().add(bu1 * self.ist);
-        let pu0_2 = self.band_prefix_sum2_u32.as_ptr().add(bu0 * self.ist);
-        let pu1_2 = self.band_prefix_sum2_u32.as_ptr().add(bu1 * self.ist);
-        let pc0 = self.band_prefix_sum.as_ptr().add(bc0 * self.ist);
-        let pc1 = self.band_prefix_sum.as_ptr().add(bc1 * self.ist);
-        let pc0_2 = self.band_prefix_sum2_u32.as_ptr().add(bc0 * self.ist);
-        let pc1_2 = self.band_prefix_sum2_u32.as_ptr().add(bc1 * self.ist);
-        let core_seam = SEAM && bc0 != bc1;
+        let ut = self.sums.sum.as_ptr().add(self.sums.at(y_u0));
+        let ub = self.sums.sum.as_ptr().add(self.sums.at(y_u1));
+        let ct = self.sums.sum.as_ptr().add(self.sums.at(y_c0));
+        let cb = self.sums.sum.as_ptr().add(self.sums.at(y_c1));
+        let ut2 = self.sums.sq.as_ptr().add(self.sums.at(y_u0));
+        let ub2 = self.sums.sq.as_ptr().add(self.sums.at(y_u1));
+        let ct2 = self.sums.sq.as_ptr().add(self.sums.at(y_c0));
+        let cb2 = self.sums.sq.as_ptr().add(self.sums.at(y_c1));
 
         let perm_eo = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
         let zero_pd = _mm256_setzero_pd();
@@ -2482,7 +2368,7 @@ impl CoarseScan<'_> {
         while bx + 4 <= self.t_bx && 2 * bx + tw + 8 <= self.w {
             let x_u0 = 2 * bx;
             let xr_u = x_u0 + tw + 1;
-            let mut su_8 = _mm256_sub_epi32(
+            let su_8 = _mm256_sub_epi32(
                 _mm256_sub_epi32(
                     _mm256_loadu_si256(ub.add(xr_u).cast()),
                     _mm256_loadu_si256(ut.add(xr_u).cast()),
@@ -2492,7 +2378,7 @@ impl CoarseScan<'_> {
                     _mm256_loadu_si256(ut.add(x_u0).cast()),
                 ),
             );
-            let mut su2_8 = _mm256_sub_epi32(
+            let su2_8 = _mm256_sub_epi32(
                 _mm256_sub_epi32(
                     _mm256_loadu_si256(ub2.add(xr_u).cast()),
                     _mm256_loadu_si256(ut2.add(xr_u).cast()),
@@ -2502,30 +2388,6 @@ impl CoarseScan<'_> {
                     _mm256_loadu_si256(ut2.add(x_u0).cast()),
                 ),
             );
-            if SEAM {
-                let dsu = _mm256_sub_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pu1.add(xr_u).cast()),
-                        _mm256_loadu_si256(pu0.add(xr_u).cast()),
-                    ),
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pu1.add(x_u0).cast()),
-                        _mm256_loadu_si256(pu0.add(x_u0).cast()),
-                    ),
-                );
-                let dsu2 = _mm256_sub_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pu1_2.add(xr_u).cast()),
-                        _mm256_loadu_si256(pu0_2.add(xr_u).cast()),
-                    ),
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pu1_2.add(x_u0).cast()),
-                        _mm256_loadu_si256(pu0_2.add(x_u0).cast()),
-                    ),
-                );
-                su_8 = _mm256_add_epi32(su_8, dsu);
-                su2_8 = _mm256_add_epi32(su2_8, dsu2);
-            }
             let su = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
                 _mm256_permutevar8x32_epi32(su_8, perm_eo),
             ));
@@ -2541,7 +2403,7 @@ impl CoarseScan<'_> {
 
             let xc_l = x_u0 + 1;
             let xc_r = x_u0 + tw;
-            let mut sc_8 = _mm256_sub_epi32(
+            let sc_8 = _mm256_sub_epi32(
                 _mm256_sub_epi32(
                     _mm256_loadu_si256(cb.add(xc_r).cast()),
                     _mm256_loadu_si256(ct.add(xc_r).cast()),
@@ -2551,7 +2413,7 @@ impl CoarseScan<'_> {
                     _mm256_loadu_si256(ct.add(xc_l).cast()),
                 ),
             );
-            let mut sc2_8 = _mm256_sub_epi32(
+            let sc2_8 = _mm256_sub_epi32(
                 _mm256_sub_epi32(
                     _mm256_loadu_si256(cb2.add(xc_r).cast()),
                     _mm256_loadu_si256(ct2.add(xc_r).cast()),
@@ -2561,30 +2423,6 @@ impl CoarseScan<'_> {
                     _mm256_loadu_si256(ct2.add(xc_l).cast()),
                 ),
             );
-            if core_seam {
-                let dsc = _mm256_sub_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pc1.add(xc_r).cast()),
-                        _mm256_loadu_si256(pc0.add(xc_r).cast()),
-                    ),
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pc1.add(xc_l).cast()),
-                        _mm256_loadu_si256(pc0.add(xc_l).cast()),
-                    ),
-                );
-                let dsc2 = _mm256_sub_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pc1_2.add(xc_r).cast()),
-                        _mm256_loadu_si256(pc0_2.add(xc_r).cast()),
-                    ),
-                    _mm256_sub_epi32(
-                        _mm256_loadu_si256(pc1_2.add(xc_l).cast()),
-                        _mm256_loadu_si256(pc0_2.add(xc_l).cast()),
-                    ),
-                );
-                sc_8 = _mm256_add_epi32(sc_8, dsc);
-                sc2_8 = _mm256_add_epi32(sc2_8, dsc2);
-            }
             let sc = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
                 _mm256_permutevar8x32_epi32(sc_8, perm_eo),
             ));
@@ -2748,20 +2586,12 @@ impl CoarseScan<'_> {
         min_factor: &mut f64,
     ) {
         let (tw, th) = (self.tpl.w, self.tpl.h);
-        let y_u0 = 2 * by;
-        let y_u1 = y_u0 + th + 1;
         let mut bx = 0usize;
         #[cfg(target_arch = "x86_64")]
-        if self.avx2 && self.use_u32_sq && (tw + 1) * (th + 1) <= 33_025 && self.w >= tw + 8 {
+        if self.avx2 && !self.sums.sq.is_empty() && (tw + 1) * (th + 1) <= 33_025 && self.w >= tw + 8 {
             // SAFETY: AVX2 support verified, sum/sum2 fit in signed i32, and loads stay within w + 1.
-            bx = if self.row_band[y_u0] == self.row_band[y_u1] {
-                unsafe {
-                    self.scan_coarse_blocks_avx2::<false>(corr_row, by, best, min_needed, min_factor)
-                }
-            } else {
-                unsafe {
-                    self.scan_coarse_blocks_avx2::<true>(corr_row, by, best, min_needed, min_factor)
-                }
+            bx = unsafe {
+                self.scan_coarse_blocks_avx2(corr_row, by, best, min_needed, min_factor)
             };
         }
         self.scan_coarse_row_tail(corr_row, by, bx, best, min_needed, min_factor);
@@ -2814,24 +2644,23 @@ unsafe fn scan_coarse_pair_avx2(
     let (tw, th0) = (s0.tpl.w, s0.tpl.h);
     let c0 = s0.coarse;
     let c1 = s1.coarse;
-    let ist = s0.ist;
     let y_u0 = 2 * by;
     let y_c0 = y_u0 + 1;
     let y_c1_0 = y_u0 + th0;
     let y_mid = y_c1_0 + 1; // union bottom of s0 AND core bottom of s1
     let y_u1_1 = y_mid + 1; // union bottom of s1
 
-    let ut = s0.int_sum.as_ptr().add(y_u0 * ist);
-    let ct = s0.int_sum.as_ptr().add(y_c0 * ist);
-    let cb0 = s0.int_sum.as_ptr().add(y_c1_0 * ist);
-    let mid = s0.int_sum.as_ptr().add(y_mid * ist);
-    let ub1 = s0.int_sum.as_ptr().add(y_u1_1 * ist);
+    let ut = s0.sums.sum.as_ptr().add(s0.sums.at(y_u0));
+    let ct = s0.sums.sum.as_ptr().add(s0.sums.at(y_c0));
+    let cb0 = s0.sums.sum.as_ptr().add(s0.sums.at(y_c1_0));
+    let mid = s0.sums.sum.as_ptr().add(s0.sums.at(y_mid));
+    let ub1 = s0.sums.sum.as_ptr().add(s0.sums.at(y_u1_1));
 
-    let ut2 = s0.int_sum2_u32.as_ptr().add(y_u0 * ist);
-    let ct2 = s0.int_sum2_u32.as_ptr().add(y_c0 * ist);
-    let cb0_2 = s0.int_sum2_u32.as_ptr().add(y_c1_0 * ist);
-    let mid2 = s0.int_sum2_u32.as_ptr().add(y_mid * ist);
-    let ub1_2 = s0.int_sum2_u32.as_ptr().add(y_u1_1 * ist);
+    let ut2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_u0));
+    let ct2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_c0));
+    let cb0_2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_c1_0));
+    let mid2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_mid));
+    let ub1_2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_u1_1));
 
     let perm_eo = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
     let zero_pd = _mm256_setzero_pd();
@@ -3152,23 +2981,15 @@ struct ButtonWorkspace {
     size: (usize, usize),
     bw: usize,
     bh: usize,
-    max_threads: usize,
     grid: Option<Fourier>,
     half_fw: usize,
     active: [bool; 2],
     coarse_ok: [bool; 2],
     valid_by: usize,
-    use_u32_sq: bool,
+    sums: Vec<ButtonSums>,
     combined: Vec<Complex32>,
     gray: Vec<u8>,
     fft_data: Vec<Complex32>,
-    int_sum: Vec<u32>,
-    int_sum2_u32: Vec<u32>,
-    int_sum2_u64: Vec<u64>,
-    row_band: Vec<u8>,
-    band_prefix_sum: Vec<u32>,
-    band_prefix_sum2_u32: Vec<u32>,
-    band_prefix_sum2_u64: Vec<u64>,
     thread_scratch: Vec<Vec<Complex32>>,
     thread_tiles: Vec<Vec<Complex32>>,
 }
@@ -3193,11 +3014,9 @@ impl ButtonWorkspace {
             size: (w, h),
             bw,
             bh,
-            max_threads,
             active,
             coarse_ok,
             valid_by,
-            use_u32_sq,
             gray: vec![0; w * h],
             ..Self::default()
         };
@@ -3213,7 +3032,8 @@ impl ButtonWorkspace {
         ws.fft_data = vec![Complex32::default(); (fw * fh).max(packed_end)];
         ws.combined = vec![Complex32::default(); fw * fh];
         let scratch = grid.scratch_len();
-        ws.thread_scratch = (0..max_threads)
+        let threads = max_threads.min(bh.div_ceil(2)).min(ws.half_fw).min(valid_by);
+        ws.thread_scratch = (0..threads)
             .map(|_| vec![Complex32::default(); scratch])
             .collect();
         // Accumulate each filter directly. The input and scratch are reused
@@ -3240,21 +3060,26 @@ impl ButtonWorkspace {
         }
         drop(spectrum);
         ws.grid = Some(grid);
-        ws.thread_tiles = (0..max_threads)
-            .map(|_| vec![Complex32::default(); 4 * fw])
+        let tallest = (0..2)
+            .filter(|&i| coarse_ok[i])
+            .map(|i| buttons[i].h)
+            .max()
+            .unwrap();
+        let rows = (tallest + 2 * BUTTON_STRIP).min(h + 1);
+        let workers = threads.min((h + 1) / rows);
+        ws.thread_tiles = (0..workers)
+            .map(|_| vec![Complex32::default(); BUTTON_STRIP * fw])
             .collect();
-        let integral = (w + 1) * (h + 1);
-        let prefix = max_threads * (w + 1);
-        ws.int_sum = vec![0; integral];
-        ws.row_band = vec![0; h + 1];
-        ws.band_prefix_sum = vec![0; prefix];
-        if use_u32_sq {
-            ws.int_sum2_u32 = vec![0; integral];
-            ws.band_prefix_sum2_u32 = vec![0; prefix];
-        } else {
-            ws.int_sum2_u64 = vec![0; integral];
-            ws.band_prefix_sum2_u64 = vec![0; prefix];
-        }
+        let len = (w + 1) * rows;
+        ws.sums = (0..workers)
+            .map(|_| ButtonSums {
+                stride: w + 1,
+                rows,
+                sum: vec![0; len],
+                sq: if use_u32_sq { vec![0; len] } else { Vec::new() },
+                wide: if use_u32_sq { Vec::new() } else { vec![0; len] },
+            })
+            .collect();
         ws
     }
 
@@ -3289,237 +3114,58 @@ impl ButtonWorkspace {
         let (fw, fh) = (grid.width, grid.height);
         let half_fw = self.half_fw;
         let n_pairs = bh.div_ceil(2);
-        let ist = w + 1;
-        let pool_threads = pool.map_or(1, WorkPool::max_threads);
-        let n_threads = if w * h >= 65_536 {
-            pool_threads.min(n_pairs).min(half_fw).min(self.valid_by)
-        } else {
-            1
-        };
+        let n_threads = self.thread_scratch.len();
 
-        // Phase 1: Parallel fused AVX2 BGR->gray + band-local integral sum/sum2, 2x2 downsample, and 2-row forward FFT.
-        self.int_sum[..ist].fill(0);
-        if self.use_u32_sq {
-            self.int_sum2_u32[..ist].fill(0);
-        } else {
-            self.int_sum2_u64[..ist].fill(0);
+        fn run_bands<T: Send>(
+            pool: Option<&WorkPool>,
+            bands: &mut [T],
+            run: impl Fn(usize, &mut T) + Sync,
+        ) {
+            match pool {
+                Some(p) => p.for_each_mut(bands, run),
+                None => run(0, &mut bands[0]),
+            }
         }
+
+        // Phase 1: grayscale, 2x2 downsample and packed row FFT.
         {
             struct Band1<'a> {
-                by0: usize,
-                by1: usize,
-                pairs: usize,
-                y0: usize,
-                y1: usize,
+                bgr: &'a [u8],
                 gray: &'a mut [u8],
                 packed: &'a mut [Complex32],
-                sum: &'a mut [u32],
-                sum2_u32: &'a mut [u32],
-                sum2_u64: &'a mut [u64],
                 scratch: &'a mut [Complex32],
             }
             let mut bands = Vec::with_capacity(n_threads);
             let mut rem_gray = self.gray.as_mut_slice();
-            // Packed rows are consumed by phase 2. Phase 3 overwrites the
-            // same storage only after the pool finishes reading them.
             let mut rem_packed = &mut self.fft_data[half_fw * fh..];
-            let mut rem_sum = &mut self.int_sum[ist..];
-            let mut rem_sum2_u32 = if self.use_u32_sq {
-                &mut self.int_sum2_u32[ist..]
-            } else {
-                &mut [][..]
-            };
-            let mut rem_sum2_u64 = if self.use_u32_sq {
-                &mut [][..]
-            } else {
-                &mut self.int_sum2_u64[ist..]
-            };
-            let mut rem_scratch = self.thread_scratch.as_mut_slice();
-            for b in 0..n_threads {
-                let pr = band_range(b, n_threads, n_pairs);
-                let pairs = pr.len();
-                let by0 = pr.start * 2;
-                let by1 = (pr.end * 2).min(bh);
-                let y0 = by0 * 2;
-                let y1 = if b + 1 == n_threads { h } else { by1 * 2 };
-                let rows = y1 - y0;
-                let (gray, rest_g) = rem_gray.split_at_mut(rows * w);
-                rem_gray = rest_g;
-                let (packed, rest_p) = rem_packed.split_at_mut(pairs * fw);
-                rem_packed = rest_p;
-                let (sum, rest_s) = rem_sum.split_at_mut(rows * ist);
-                rem_sum = rest_s;
-                let (sum2_u32, rest_s2_32) = if self.use_u32_sq {
-                    rem_sum2_u32.split_at_mut(rows * ist)
-                } else {
-                    (&mut [][..], &mut [][..])
-                };
-                rem_sum2_u32 = rest_s2_32;
-                let (sum2_u64, rest_s2_64) = if self.use_u32_sq {
-                    (&mut [][..], &mut [][..])
-                } else {
-                    rem_sum2_u64.split_at_mut(rows * ist)
-                };
-                rem_sum2_u64 = rest_s2_64;
-                let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
-                rem_scratch = rest_sc;
+            for (b, scratch) in self.thread_scratch.iter_mut().enumerate() {
+                let pairs = band_range(b, n_threads, n_pairs);
+                let y0 = pairs.start * 4;
+                let y1 = if b + 1 == n_threads { h } else { pairs.end * 4 };
+                let (gray, rest) = rem_gray.split_at_mut((y1 - y0) * w);
+                rem_gray = rest;
+                let (packed, rest) = rem_packed.split_at_mut(pairs.len() * fw);
+                rem_packed = rest;
                 bands.push(Band1 {
-                    by0,
-                    by1,
-                    pairs,
-                    y0,
-                    y1,
+                    bgr: &f.bgr[y0 * row_bytes..y1 * row_bytes],
                     gray,
                     packed,
-                    sum,
-                    sum2_u32,
-                    sum2_u64,
-                    scratch: &mut scratch_slot[0],
+                    scratch,
                 });
             }
             let row_fft = &grid.rows[0];
-            let bgr = &f.bgr;
-            let use_u32_sq = self.use_u32_sq;
             let phase1 = |_, band: &mut Band1<'_>| {
-                let process_row = |ly: usize,
-                                       gray_slice: &mut [u8],
-                                       sum_slice: &mut [u32],
-                                       sum2_u32_slice: &mut [u32],
-                                       sum2_u64_slice: &mut [u64]| {
-                    let y = band.y0 + ly;
-                    let src_row = &bgr[y * row_bytes..(y + 1) * row_bytes];
-                    let g_row = &mut gray_slice[ly * w..(ly + 1) * w];
-                    let (prev_s, cur_s) = sum_slice.split_at_mut(ly * ist);
-                    let prev_s_opt = (ly > 0).then(|| &prev_s[(ly - 1) * ist..]);
-                    let dst_s = &mut cur_s[..ist];
-                    if use_u32_sq {
-                        let (prev_s2, cur_s2) = sum2_u32_slice.split_at_mut(ly * ist);
-                        let prev_s2_opt = (ly > 0).then(|| &prev_s2[(ly - 1) * ist..]);
-                        let dst_s2 = &mut cur_s2[..ist];
-                        bgr_row_to_gray_and_integral_u32(
-                            src_row, g_row, prev_s_opt, dst_s, prev_s2_opt, dst_s2, avx2,
-                        );
-                    } else {
-                        bgr_row_to_gray(src_row, g_row, false, avx2);
-                        let (prev_s2, cur_s2) = sum2_u64_slice.split_at_mut(ly * ist);
-                        let prev_s2_opt = (ly > 0).then(|| &prev_s2[(ly - 1) * ist..]);
-                        let dst_s2 = &mut cur_s2[..ist];
-                        integral_row_u64(g_row, prev_s_opt, dst_s, prev_s2_opt, dst_s2);
-                    }
-                };
-                for lr in 0..band.pairs {
-                    let lby = lr * 2;
-                    let ly0 = 2 * lby;
-                    process_row(
-                        ly0,
-                        band.gray,
-                        band.sum,
-                        band.sum2_u32,
-                        band.sum2_u64,
-                    );
-                    process_row(
-                        ly0 + 1,
-                        band.gray,
-                        band.sum,
-                        band.sum2_u32,
-                        band.sum2_u64,
-                    );
-                    let has_odd = band.by0 + lby + 1 < band.by1;
-                    if has_odd {
-                        process_row(
-                            ly0 + 2,
-                            band.gray,
-                            band.sum,
-                            band.sum2_u32,
-                            band.sum2_u64,
-                        );
-                        process_row(
-                            ly0 + 3,
-                            band.gray,
-                            band.sum,
-                            band.sum2_u32,
-                            band.sum2_u64,
-                        );
-                    }
-                    let fft_row = &mut band.packed[lr * fw..(lr + 1) * fw];
-                    let g0 = &band.gray[ly0 * w..(ly0 + 1) * w];
-                    let g1 = &band.gray[(ly0 + 1) * w..(ly0 + 2) * w];
-                    let odd = has_odd.then(|| {
-                        (
-                            &band.gray[(ly0 + 2) * w..(ly0 + 3) * w],
-                            &band.gray[(ly0 + 3) * w..(ly0 + 4) * w],
-                        )
-                    });
-                    pack_2x2_pair(g0, g1, odd, &mut fft_row[..bw], avx2);
-                    fft_row[bw..].fill(Complex32::default());
-                    row_fft.process_with_scratch(fft_row, band.scratch);
+                for (input, output) in band.bgr.chunks_exact(row_bytes).zip(band.gray.chunks_exact_mut(w)) {
+                    bgr_row_to_gray(input, output, false, avx2);
                 }
-                // Trailing odd image row (when h is odd) is absorbed into the last band.
-                let done_rows = (band.by1 - band.by0) * 2;
-                let total_rows = band.y1 - band.y0;
-                for ly in done_rows..total_rows {
-                    process_row(ly, band.gray, band.sum, band.sum2_u32, band.sum2_u64);
+                for (rows, dst) in band.gray.chunks(4 * w).zip(band.packed.chunks_exact_mut(fw)) {
+                    let odd = (rows.len() >= 4 * w).then(|| (&rows[2 * w..3 * w], &rows[3 * w..]));
+                    pack_2x2_pair(&rows[..w], &rows[w..2 * w], odd, &mut dst[..bw], avx2);
+                    dst[bw..].fill(Complex32::default());
+                    row_fft.process_with_scratch(dst, band.scratch);
                 }
             };
-            if n_threads > 1 {
-                if let Some(p) = pool {
-                    p.for_each_mut(&mut bands, phase1);
-                } else {
-                    phase1(0, &mut bands[0]);
-                }
-            } else {
-                phase1(0, &mut bands[0]);
-            }
-        }
-
-        // Build compact L1-resident band-prefix rows (~8 KB) instead of sweeping the full integral image.
-        self.row_band[0] = 0;
-        self.band_prefix_sum[..ist].fill(0);
-        if self.use_u32_sq {
-            self.band_prefix_sum2_u32[..ist].fill(0);
-        } else {
-            self.band_prefix_sum2_u64[..ist].fill(0);
-        }
-        let mut prev_end = 0usize;
-        for b in 0..n_threads {
-            let pr = band_range(b, n_threads, n_pairs);
-            let y0 = pr.start * 4;
-            let y1 = if b + 1 == n_threads {
-                h
-            } else {
-                (pr.end * 2).min(bh) * 2
-            };
-            self.row_band[y0 + 1..=y1].fill(b as u8);
-            if b > 0 {
-                let prev_row_s = &self.int_sum[prev_end * ist..(prev_end + 1) * ist];
-                let (lo_s, hi_s) = self.band_prefix_sum.split_at_mut(b * ist);
-                let prev_p_s = &lo_s[(b - 1) * ist..];
-                let cur_p_s = &mut hi_s[..ist];
-                cur_p_s[0] = 0;
-                for x in 1..ist {
-                    cur_p_s[x] = prev_p_s[x].wrapping_add(prev_row_s[x]);
-                }
-                if self.use_u32_sq {
-                    let prev_row_s2 = &self.int_sum2_u32[prev_end * ist..(prev_end + 1) * ist];
-                    let (lo_s2, hi_s2) = self.band_prefix_sum2_u32.split_at_mut(b * ist);
-                    let prev_p_s2 = &lo_s2[(b - 1) * ist..];
-                    let cur_p_s2 = &mut hi_s2[..ist];
-                    cur_p_s2[0] = 0;
-                    for x in 1..ist {
-                        cur_p_s2[x] = prev_p_s2[x].wrapping_add(prev_row_s2[x]);
-                    }
-                } else {
-                    let prev_row_s2 = &self.int_sum2_u64[prev_end * ist..(prev_end + 1) * ist];
-                    let (lo_s2, hi_s2) = self.band_prefix_sum2_u64.split_at_mut(b * ist);
-                    let prev_p_s2 = &lo_s2[(b - 1) * ist..];
-                    let cur_p_s2 = &mut hi_s2[..ist];
-                    cur_p_s2[0] = 0;
-                    for x in 1..ist {
-                        cur_p_s2[x] = prev_p_s2[x] + prev_row_s2[x];
-                    }
-                }
-            }
-            prev_end = y1;
+            run_bands(pool, &mut bands, phase1);
         }
 
         // Phase 2: Blocked unpack-transpose for columns 0..half_fw + forward column FFT (coarse grid).
@@ -3532,18 +3178,15 @@ impl ButtonWorkspace {
             }
             let mut bands = Vec::with_capacity(n_threads);
             let (mut rem_spec, row_packed) = self.fft_data.split_at_mut(half_fw * fh);
-            let mut rem_scratch = self.thread_scratch.as_mut_slice();
-            for b in 0..n_threads {
+            for (b, scratch) in self.thread_scratch.iter_mut().enumerate() {
                 let cr = band_range(b, n_threads, half_fw);
                 let (spec, rest_sp) = rem_spec.split_at_mut(cr.len() * fh);
                 rem_spec = rest_sp;
-                let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
-                rem_scratch = rest_sc;
                 bands.push(Band2 {
                     c0: cr.start,
                     c1: cr.end,
                     spec,
-                    scratch: &mut scratch_slot[0],
+                    scratch,
                 });
             }
             let col_fft = &grid.columns[0];
@@ -3573,15 +3216,7 @@ impl ButtonWorkspace {
                 }
                 col_fft.process_with_scratch(band.spec, band.scratch);
             };
-            if n_threads > 1 {
-                if let Some(p) = pool {
-                    p.for_each_mut(&mut bands, phase2);
-                } else {
-                    phase2(0, &mut bands[0]);
-                }
-            } else {
-                phase2(0, &mut bands[0]);
-            }
+            run_bands(pool, &mut bands, phase2);
         }
 
         // Phase 3: Conjugate-mirrored multiply against M0* + i*M1* and inverse column FFT.
@@ -3595,7 +3230,7 @@ impl ButtonWorkspace {
             let mut bands = Vec::with_capacity(n_threads);
             // Each worker owns k and its mirror fw-k. DC and Nyquist are unpaired.
             let (mut left, mut right) = self.fft_data[..fw * fh].split_at_mut(half_fw * fh);
-            for (b, scratch) in self.thread_scratch[..n_threads].iter_mut().enumerate() {
+            for (b, scratch) in self.thread_scratch.iter_mut().enumerate() {
                 let cr = band_range(b, n_threads, half_fw);
                 let (low, rest) = left.split_at_mut(cr.len() * fh);
                 left = rest;
@@ -3628,112 +3263,80 @@ impl ButtonWorkspace {
                     col_fft_inv.process_with_scratch(band.high, band.scratch);
                 }
             };
-            if n_threads > 1 {
-                if let Some(p) = pool {
-                    p.for_each_mut(&mut bands, phase3);
-                } else {
-                    phase3(0, &mut bands[0]);
-                }
-            } else {
-                phase3(0, &mut bands[0]);
-            }
+            run_bands(pool, &mut bands, phase3);
         }
 
-        // Phase 4: Dynamic 4-row work-stealing strips for L1-hot tiled transpose, inverse row FFT, and AVX2 pruning.
+        // Phase 4: keep adjacent inverse FFT strips together so their statistics overlap.
         let mut acc = [BandBest::default(); 2];
         {
-            const STRIP: usize = 4;
-            let n_strips = self.valid_by.div_ceil(STRIP);
-            let p4_threads = n_threads.min(n_strips.max(1));
+            let n_strips = self.valid_by.div_ceil(BUTTON_STRIP);
+            let p4_threads = self.sums.len();
             struct Band4<'a> {
                 tile: &'a mut [Complex32],
                 scratch: &'a mut [Complex32],
+                sums: &'a mut ButtonSums,
                 best: [BandBest; 2],
             }
-            let mut bands = Vec::with_capacity(p4_threads);
-            let mut rem_tiles = self.thread_tiles.as_mut_slice();
-            let mut rem_scratch = self.thread_scratch.as_mut_slice();
-            for _ in 0..p4_threads {
-                let (tile_slot, rest_t) = rem_tiles.split_at_mut(1);
-                rem_tiles = rest_t;
-                let (scratch_slot, rest_sc) = rem_scratch.split_at_mut(1);
-                rem_scratch = rest_sc;
-                bands.push(Band4 {
-                    tile: &mut tile_slot[0],
-                    scratch: &mut scratch_slot[0],
-                    best: [BandBest::default(); 2],
-                });
-            }
+            let mut bands: Vec<_> = self.thread_tiles.iter_mut()
+                .zip(&mut self.thread_scratch)
+                .zip(&mut self.sums)
+                .map(|((tile, scratch), sums)| Band4 {
+                    tile, scratch, sums, best: [BandBest::default(); 2],
+                })
+                .collect();
             let shared_min = [
                 AtomicU64::new(0.70f64.to_bits()),
                 AtomicU64::new(0.70f64.to_bits()),
             ];
             let scale = 1.0 / (fw * fh) as f64;
-            let make_scan = |id: usize, use_imag: bool| {
-                self.coarse_ok[id].then(|| {
-                    let tpl = &buttons[id];
-                    let c = tpl.coarse.as_ref().unwrap();
-                    (
-                        (h - tpl.h) / 2,
-                        CoarseScan {
-                            tpl,
-                            coarse: c,
-                            use_imag,
-                            scale,
-                            w,
-                            h,
-                            ist,
-                            t_bx: (w - tpl.w).div_ceil(2),
-                            t_by: (h - tpl.h).div_ceil(2),
-                            inv_area: 1.0 / (tpl.w * tpl.h) as f64,
-                            inv_core: 1.0 / ((tpl.w - 1) * (tpl.h - 1)) as f64,
-                            inv_union: 1.0 / ((tpl.w + 1) * (tpl.h + 1)) as f64,
-                            gray: &self.gray,
-                            int_sum: &self.int_sum,
-                            int_sum2_u32: &self.int_sum2_u32,
-                            int_sum2_u64: &self.int_sum2_u64,
-                            row_band: &self.row_band,
-                            band_prefix_sum: &self.band_prefix_sum,
-                            band_prefix_sum2_u32: &self.band_prefix_sum2_u32,
-                            band_prefix_sum2_u64: &self.band_prefix_sum2_u64,
-                            shared_min: &shared_min[id],
-                            use_u32_sq: self.use_u32_sq,
-                            avx2,
-                        },
-                    )
-                })
-            };
-            let scans = [make_scan(0, false), make_scan(1, true)];
             let pair_avx2_ok = avx2
-                && self.use_u32_sq
-                && match (&scans[0], &scans[1]) {
-                    (Some((_, s0)), Some((_, s1))) => {
-                        s0.tpl.w == s1.tpl.w
-                            && s1.tpl.h == s0.tpl.h + 1
-                            && (s1.tpl.w + 1) * (s1.tpl.h + 1) <= 33_025
-                            && w >= s0.tpl.w + 8
-                    }
-                    _ => false,
-                };
+                && self.coarse_ok == [true, true]
+                && buttons[0].w == buttons[1].w
+                && buttons[1].h == buttons[0].h + 1
+                && (buttons[1].w + 1) * (buttons[1].h + 1) <= 33_025
+                && w >= buttons[0].w + 8;
             let corr_col = &self.fft_data;
             let row_fft_inv = &grid.rows[1];
-            let valid_by = self.valid_by;
-            let next_strip = AtomicUsize::new(0);
-            let phase4 = |_, band: &mut Band4<'_>| {
+            let phase4 = |index, band: &mut Band4<'_>| {
                 let mut min_needed = [0.70f64; 2];
-                let mut min_factor = [
-                    scans[0]
-                        .as_ref()
-                        .map_or(0., |(_, s)| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
-                    scans[1]
-                        .as_ref()
-                        .map_or(0., |(_, s)| (0.70 * s.tpl.norm).powi(2) * (1.0 - 1e-12)),
-                ];
-                loop {
-                    let strip = next_strip.fetch_add(1, Ordering::Relaxed);
-                    if strip >= n_strips {
-                        break;
-                    }
+                let mut min_factor: [f64; 2] =
+                    std::array::from_fn(|id| (0.70 * buttons[id].norm).powi(2) * (1.0 - 1e-12));
+                let range = band_range(index, p4_threads, n_strips);
+                let mut y = 2 * range.start * BUTTON_STRIP;
+                band.sums.reset(y);
+                for strip in range {
+                    let ry0 = strip * BUTTON_STRIP;
+                    let ry1 = (ry0 + BUTTON_STRIP).min(self.valid_by);
+                    let end = (2 * ry0 + band.sums.rows - 1).min(h);
+                    band.sums.extend(&self.gray, y, end, avx2);
+                    y = end;
+                    let make_scan = |id: usize, use_imag: bool| {
+                        self.coarse_ok[id].then(|| {
+                            let tpl = &buttons[id];
+                            let c = tpl.coarse.as_ref().unwrap();
+                            (
+                                (h - tpl.h) / 2,
+                                CoarseScan {
+                                    tpl,
+                                    coarse: c,
+                                    use_imag,
+                                    scale,
+                                    w,
+                                    h,
+                                    t_bx: (w - tpl.w).div_ceil(2),
+                                    t_by: (h - tpl.h).div_ceil(2),
+                                    inv_area: 1.0 / (tpl.w * tpl.h) as f64,
+                                    inv_core: 1.0 / ((tpl.w - 1) * (tpl.h - 1)) as f64,
+                                    inv_union: 1.0 / ((tpl.w + 1) * (tpl.h + 1)) as f64,
+                                    gray: &self.gray,
+                                    sums: &*band.sums,
+                                    shared_min: &shared_min[id],
+                                    avx2,
+                                },
+                            )
+                        })
+                    };
+                    let scans = [make_scan(0, false), make_scan(1, true)];
                     for id in 0..2 {
                         if let Some((_, s)) = &scans[id] {
                             let global_min = f64::from_bits(shared_min[id].load(Ordering::Relaxed));
@@ -3743,8 +3346,6 @@ impl ButtonWorkspace {
                             }
                         }
                     }
-                    let ry0 = strip * STRIP;
-                    let ry1 = (ry0 + STRIP).min(valid_by);
                     let strip_h = ry1 - ry0;
                     let src_y0 = ry0 + 1;
                     let src_y1 = ry1 + 1;
@@ -3766,11 +3367,7 @@ impl ButtonWorkspace {
                         if pair_avx2_ok {
                             let (_, s0) = scans[0].as_ref().unwrap();
                             let (_, s1) = scans[1].as_ref().unwrap();
-                            let y_u0 = 2 * by;
-                            if by < s0.t_by
-                                && by < s1.t_by
-                                && s0.row_band[y_u0] == s0.row_band[y_u0 + s1.tpl.h + 1]
-                            {
+                            if by < s1.t_by {
                                 // SAFETY: AVX2 support, u32 bounds, interior-band invariant, and dims verified.
                                 let bx = unsafe {
                                     scan_coarse_pair_avx2(
@@ -3826,15 +3423,7 @@ impl ButtonWorkspace {
                     }
                 }
             };
-            if p4_threads > 1 {
-                if let Some(p) = pool {
-                    p.for_each_mut(&mut bands, phase4);
-                } else {
-                    phase4(0, &mut bands[0]);
-                }
-            } else {
-                phase4(0, &mut bands[0]);
-            }
+            run_bands(pool, &mut bands, phase4);
             for band in bands {
                 for id in 0..2 {
                     let cand = band.best[id];
@@ -5181,21 +4770,19 @@ impl Screen {
         #[cfg(not(target_arch = "x86_64"))]
         let avx2 = false;
         let cache = &mut *self.cache.borrow_mut();
-        let use_pool = w * h >= 65_536 && self.fft_threads > 1;
-        if use_pool && cache.pool.is_none() {
-            cache.pool = Some(Arc::new(WorkPool::new(self.fft_threads - 1)));
-        }
-        let pool_threads = cache.pool.as_deref().map_or(1, WorkPool::max_threads);
-        if cache
-            .workspace
-            .as_ref()
-            .is_none_or(|s| s.size != (w, h) || s.max_threads < pool_threads)
-        {
+        let pool = if w * h >= 65_536 && self.fft_threads > 1 {
+            cache.pool.get_or_insert_with(|| Arc::new(WorkPool::new(self.fft_threads - 1)));
+            cache.pool.as_deref()
+        } else {
+            None
+        };
+        if cache.workspace.as_ref().is_none_or(|s| s.size != (w, h)) {
             cache.workspace.take();
-            cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, pool_threads));
+            let threads = pool.map_or(1, WorkPool::max_threads);
+            cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, threads));
         }
         let workspace = cache.workspace.as_mut().unwrap();
-        let band_best = workspace.run_ncc(f, &self.buttons, cache.pool.as_deref(), avx2);
+        let band_best = workspace.run_ncc(f, &self.buttons, pool, avx2);
         let mut best = None;
         let mut best_score = 0.70f64;
         for (id, tpl) in self.buttons.iter().enumerate() {
@@ -5967,7 +5554,7 @@ mod tests {
     }
 
     #[test]
-    fn bgr_row_to_gray_and_integral_u32_matches_scalar_across_tail_lengths() {
+    fn gray_row_and_integral_u32_match_scalar_across_tail_lengths() {
         for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 553] {
             let bgr: Vec<u8> = (0..n)
                 .flat_map(|i| {
@@ -5984,26 +5571,13 @@ mod tests {
                 let (mut g_avx, mut g_sca) = (vec![0u8; n], vec![0u8; n]);
                 let (mut s_avx, mut s_sca) = (vec![99u32; n + 1], vec![99u32; n + 1]);
                 let (mut s2_avx, mut s2_sca) = (vec![99u32; n + 1], vec![99u32; n + 1]);
-                let ps = has_prev.then_some(prev_s.as_slice());
-                let ps2 = has_prev.then_some(prev_s2.as_slice());
-                bgr_row_to_gray_and_integral_u32(
-                    &bgr,
-                    &mut g_avx,
-                    ps,
-                    &mut s_avx,
-                    ps2,
-                    &mut s2_avx,
-                    true,
-                );
-                bgr_row_to_gray_and_integral_u32(
-                    &bgr,
-                    &mut g_sca,
-                    ps,
-                    &mut s_sca,
-                    ps2,
-                    &mut s2_sca,
-                    false,
-                );
+                let zeros = vec![0; n + 1];
+                let ps = if has_prev { &prev_s } else { &zeros };
+                let ps2 = if has_prev { &prev_s2 } else { &zeros };
+                bgr_row_to_gray(&bgr, &mut g_avx, false, true);
+                bgr_row_to_gray(&bgr, &mut g_sca, false, false);
+                integral_row_u32(&g_avx, ps, &mut s_avx, ps2, &mut s2_avx, true);
+                integral_row_u32(&g_sca, ps, &mut s_sca, ps2, &mut s2_sca, false);
                 assert_eq!(g_avx, g_sca, "gray n={n} prev={has_prev}");
                 assert_eq!(s_avx, s_sca, "sum n={n} prev={has_prev}");
                 assert_eq!(s2_avx, s2_sca, "sum2 n={n} prev={has_prev}");
