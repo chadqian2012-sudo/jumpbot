@@ -812,18 +812,38 @@ fn detect_rubiks_cube(
     let mut mask = vec![0u8; rw * rh];
     // Separate sticker interiors across both light and dark seams, including
     // adjacent stickers of the same hue. A central dot can leave a hole.
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let row = |y: usize| &pixels[y * frame.width + rx..][..rw];
+    const RUN: usize = 8;
     for ly in 1..rh - 1 {
         let y = ry + ly;
         let background = row_bg_at(frame, bg, y);
-        for lx in 1..rw - 1 {
-            let x = rx + lx;
-            let p = bgr_at(frame, x, y);
-            if bg_dist(p, background) >= 16
-                && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+        let [above, here, below] = [y - 1, y, y + 1].map(row);
+        let sticker = |x: usize| {
+            let p = here[x];
+            u8::from(
+                bg_dist(p, background) >= 16
+                && bg_dist(p, here[x - 1]) < 9
+                && bg_dist(p, here[x + 1]) < 9
+                && bg_dist(p, above[x]) < 9
+                && bg_dist(p, below[x]) < 9,
+            )
+        };
+        let dst = &mut mask[ly * rw..][1..rw - 1];
+        for (i, run) in dst.chunks_mut(RUN).enumerate() {
+            let x = 1 + i * RUN;
+            // A constant strip on each row, including the outer neighbours,
+            // gives the same four comparisons at every position.
+            if run.len() == RUN
+                && [here, above, below]
                     .iter()
-                    .all(|&(nx, ny)| bg_dist(p, bgr_at(frame, nx, ny)) < 9)
+                    .all(|r| r[x - 1..x + RUN] == r[x..x + RUN + 1])
             {
-                mask[ly * rw + lx] = 1;
+                run.fill(sticker(x));
+            } else {
+                for (j, out) in run.iter_mut().enumerate() {
+                    *out = sticker(x + j);
+                }
             }
         }
     }

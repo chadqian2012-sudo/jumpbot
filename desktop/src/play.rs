@@ -11,7 +11,7 @@ use crate::{
     },
     landing,
     options::Options,
-    platform::{CaptureMode, Overlay, PressOutcome, Window},
+    platform::{CaptureMode, Overlay, PressOutcome, Reference, Window},
     records::{is_base_award, same_game_score, Records},
     residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput},
     runtime::{annotated, JumpTiming},
@@ -241,11 +241,15 @@ impl Game<'_> {
     }
     // Only consult the window's own pixels after repeated failed screen reads.
     // They can explain a missing pawn, but must never supply a jump target.
-    fn hidden_piece_overlay(&mut self, w: &Window, since: Instant) -> Option<Overlay> {
+    fn hidden_piece_overlay(
+        &mut self,
+        w: &Window,
+        pending: &mut Option<Reference>,
+    ) -> Option<Overlay> {
         if self.mode != CaptureMode::Screen || !w.is_foreground() {
             return None;
         }
-        let raw = self.capturer.reference_frame(w, since)?;
+        let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
         let visible = self.capturer.capture(w, CaptureMode::Screen).ok()??;
         let [wx, wy, _, _] = w.client_rect;
@@ -373,9 +377,9 @@ impl Game<'_> {
         &mut self,
         w: &Window,
         g: u64,
-        previous: Option<i32>,
-        floor: Option<i32>,
+        (previous, floor): (Option<i32>, Option<i32>),
         before: &Frame,
+        scratch: &mut Detection,
         reference_deadline: Option<Instant>,
     ) -> Result<Option<Landing>> {
         let reference = before.motion_sample(self.c)?;
@@ -414,7 +418,9 @@ impl Game<'_> {
                 .take()
                 .unwrap_or_else(|| std::mem::take(&mut self.frame_scratch));
             // Invalidate the old observation before any capture failure or motion gap.
-            let prior = outcome.detect.take();
+            if let Some(prior) = outcome.detect.take() {
+                *scratch = prior;
+            }
             let rows = match self.recognition_frame_into(w, &mut frame) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
@@ -457,7 +463,7 @@ impl Game<'_> {
             std::mem::swap(&mut prev_sample, &mut curr_sample);
             has_prev = true;
             if departed && diff < self.c.f("settle_diff_threshold") {
-                let mut d = prior.unwrap_or_default();
+                let mut d = std::mem::take(scratch);
                 self.vision
                     .detect_frame_into(frame, false, rows.outline_cleaned(), &mut d)?;
                 let p = d.piece.as_ref().map(|p| (p.x, p.y));
@@ -1444,14 +1450,15 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             // An overlap can explain missing pixels, never replenish the retry budget.
             let mut retry = attempts < retry_limit;
             if !retry && d.piece.is_none() && overlay {
-                let since = *missing_under_overlay.get_or_insert_with(|| Instant::now());
-                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, since) {
+                let (since, pending) =
+                    missing_under_overlay.get_or_insert_with(|| (Instant::now(), None));
+                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending) {
                     if game.ctl.guard(g, true).is_ok() {
                         return Err(occlusion_message(id));
                     }
                 }
-                retry = game.capturer.awaiting_reference(since)
-                    && Instant::now().saturating_duration_since(since) < Landing::REFERENCE_TIMEOUT;
+                retry = game.capturer.awaiting_reference()
+                    && Instant::now().saturating_duration_since(*since) < Landing::REFERENCE_TIMEOUT;
             }
             if retry {
                 game.ctl.sleep(g, ms(300.));
@@ -1655,10 +1662,19 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         );
         let land_start = Instant::now();
         let floor = pre_score.or(score_floor);
-        let mut observation = game.settle(&w, g, pre_score, floor, &f, None);
+        // Only the takeoff geometry is needed for measurement and diagnostics from here on.
+        let mut scratch = Detection {
+            piece_mask: std::mem::take(&mut d.piece_mask),
+            block_mask: std::mem::take(&mut d.block_mask),
+            row_bg: std::mem::take(&mut d.row_bg),
+            ..Detection::default()
+        };
+        let scores = (pre_score, floor);
+        let mut observation = game.settle(&w, g, scores, &f, &mut scratch, None);
         let mut hidden = None;
         let mut previous_cover = None;
         let mut reference_deadline = None;
+        let mut reference = None;
         while let Ok(Some(landing)) = &mut observation {
             if landing.result != "unknown"
                 || game.mode != CaptureMode::Screen
@@ -1669,7 +1685,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
-            let pending = match game.hidden_piece_overlay(&w, land_start) {
+            let pending = match game.hidden_piece_overlay(&w, &mut reference) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
                     true
@@ -1684,7 +1700,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     previous_cover = Some(id);
                     true
                 }
-                None => game.capturer.awaiting_reference(land_start),
+                None => game.capturer.awaiting_reference(),
             };
             if !landing.wait_for_reference(pending, &mut reference_deadline, Instant::now()) {
                 break;
@@ -1692,8 +1708,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if let Some(frame) = landing.frame.take() {
                 game.frame_scratch = frame;
             }
-            observation = game.settle(&w, g, pre_score, floor, &f, reference_deadline);
+            if let Some(prior) = landing.detect.take() {
+                scratch = prior;
+            }
+            observation = game.settle(&w, g, scores, &f, &mut scratch, reference_deadline);
         }
+        drop(reference);
         let changed = matches!(observation, Ok(None));
         let mut landed = Landing::after_input(
             observation.and_then(|o| o.ok_or_else(|| "落地观测期间客户区已变化".to_string())),
@@ -1961,6 +1981,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if let Some(used) = landed.frame {
             game.frame_scratch = used;
         }
+        d = landed.detect.unwrap_or(scratch);
         window = Some((w, g));
     };
     if o.calibrate {

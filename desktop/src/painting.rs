@@ -878,18 +878,15 @@ impl Scene {
             }
             if let Some(rest) = s.strip_prefix("//") {
                 let slash_col = lerp_color(c.muted, amber, if is_dark { 0.72 } else { 0.80 });
-                let old_font = SelectObject(dc, f.latin);
-                let wslash = wide("//");
-                let mut sz = SIZE::default();
-                GetTextExtentPoint32W(dc, wslash.as_ptr(), (wslash.len() - 1) as i32, &mut sz);
-                SelectObject(dc, old_font);
+                let slash = [b'/' as u16, b'/' as u16, 0];
+                let sz = text_size(dc, f.latin, &slash);
                 let slash_w = sz.cx.min(r.right - r.left).max(1);
-                label(
+                label_wide(
                     dc,
                     rect(r.left, r.top, slash_w, r.bottom - r.top),
                     f.latin,
                     slash_col,
-                    "//",
+                    &slash,
                     DT_LEFT,
                 );
                 let rest_x = r.left + slash_w;
@@ -1420,16 +1417,8 @@ impl Scene {
                     if st.show_telemetry && !self.footer_telemetry.is_empty() {
                         let tel_r = l.pixels_logical(st.telemetry);
                         if hits(tel_r) {
-                            let old_font = SelectObject(dc, f.small);
                             let wtext = wide(&self.footer_telemetry);
-                            let mut sz = SIZE::default();
-                            GetTextExtentPoint32W(
-                                dc,
-                                wtext.as_ptr(),
-                                wtext.len().saturating_sub(1) as i32,
-                                &mut sz,
-                            );
-                            SelectObject(dc, old_font);
+                            let sz = text_size(dc, f.small, &wtext);
                             let pad_r = l.px(2);
                             let max_w = (tel_r.right - tel_r.left - pad_r).max(8);
                             let dot_r = l.px(2).max(1);
@@ -1454,7 +1443,7 @@ impl Scene {
                                 right: (tel_r.right - pad_r).max(tel_r.left + 1),
                                 bottom: tel_r.bottom,
                             };
-                            label(dc, tr, f.small, c.muted, &self.footer_telemetry, DT_RIGHT);
+                            label_wide(dc, tr, f.small, c.muted, &wtext, DT_RIGHT);
                         }
                     }
                 }
@@ -3261,11 +3250,22 @@ pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
 }
-unsafe fn label(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &str, align: u32) {
+unsafe fn text_size(dc: HDC, font: HFONT, text: &[u16]) -> SIZE {
+    let old = SelectObject(dc, font);
+    let mut size = SIZE::default();
+    GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+    SelectObject(dc, old);
+    size
+}
+
+unsafe fn label(dc: HDC, r: RECT, font: HFONT, color: u32, s: &str, align: u32) {
+    label_wide(dc, r, font, color, &wide(s), align);
+}
+
+unsafe fn label_wide(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &[u16], align: u32) {
     let old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color);
-    let s = wide(s);
     DrawTextW(
         dc,
         s.as_ptr(),
@@ -3278,13 +3278,13 @@ unsafe fn label(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &str, align: u
 
 // Own the bitmap and its selection in the memory DC as a single resource.
 #[derive(Default)]
-struct Surface {
-    dc: HDC,
+pub(crate) struct Surface {
+    pub(crate) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    bits: *mut u32,
-    w: i32,
-    h: i32,
+    pub(crate) bits: *mut u32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Drop for Surface {
@@ -3344,7 +3344,7 @@ impl Surface {
         (!self.dc.is_null()).then_some(self.dc)
     }
 
-    unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> bool {
+    pub(crate) unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> bool {
         if (self.w, self.h) == (w, h) {
             return true;
         }
@@ -4553,26 +4553,17 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
                 label(mem, r, s.fonts.small, c.muted, &text, DT_RIGHT);
                 return;
             }
-            let measure = |font: HFONT, s_txt: &str| -> i32 {
-                if s_txt.is_empty() {
-                    return 0;
-                }
-                let old = SelectObject(mem, font);
-                let wtxt = wide(s_txt);
-                let mut sz = SIZE::default();
-                GetTextExtentPoint32W(mem, wtxt.as_ptr(), (wtxt.len() - 1) as i32, &mut sz);
-                SelectObject(mem, old);
-                sz.cx
-            };
             let cap_pad_x = s.layout.px(7).max(5);
             let key_action_gap = s.layout.px(6).max(4);
             let sep_w = s.layout.px(18).max(12);
             let mut item_metrics = Vec::with_capacity(pairs.len());
             let mut total_w = 0;
-            for (idx, p) in pairs.iter().enumerate() {
-                let kw = measure(s.fonts.keycap, p.key);
-                let cap_w = (kw + 2 * cap_pad_x).max(s.layout.px(24));
-                let aw = measure(s.fonts.small, p.action);
+            for (idx, p) in pairs.into_iter().enumerate() {
+                let key = wide(p.key);
+                let action = wide(p.action);
+                let size = text_size(mem, s.fonts.keycap, &key);
+                let cap_w = (size.cx + 2 * cap_pad_x).max(s.layout.px(24));
+                let aw = text_size(mem, s.fonts.small, &action).cx;
                 if idx > 0 {
                     total_w += sep_w;
                 }
@@ -4580,7 +4571,11 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
                 if aw > 0 {
                     total_w += key_action_gap + aw;
                 }
-                item_metrics.push((cap_w, aw));
+                // Capital runs in custom chords can carry kerning (e.g. the LT in ALT).
+                let plain = p.key.split('+').all(|part| {
+                    part.bytes().skip(1).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                });
+                item_metrics.push((key, size, cap_w, action, aw, plain));
             }
             let mut x = (r.right - total_w).max(r.left);
             let cap_h = s
@@ -4603,7 +4598,9 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
             };
             let dot_col = lerp_color(c.rule, c.muted, 0.55);
 
-            for (idx, (pair, (cap_w, aw))) in pairs.iter().zip(item_metrics).enumerate() {
+            let old = SelectObject(mem, s.fonts.keycap);
+            SetBkMode(mem, TRANSPARENT as i32);
+            for (idx, (key, size, cap_w, action, aw, plain)) in item_metrics.into_iter().enumerate() {
                 if idx > 0 {
                     let d_cx = x + sep_w / 2;
                     let d_cy = cap_y + cap_h / 2;
@@ -4626,15 +4623,30 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
                 if cap_w > 4 && cap_h > 4 {
                     fill(mem, rect(cap_r.left + 1, cap_r.top + 1, cap_w - 3, 1), cap_spec);
                 }
-                label(mem, cap_r, s.fonts.keycap, c.ink, pair.key, DT_CENTER);
+                if plain {
+                    SetTextColor(mem, c.ink);
+                    ExtTextOutW(
+                        mem,
+                        x + (cap_w - size.cx) / 2,
+                        cap_y + (cap_h - size.cy) / 2,
+                        ETO_CLIPPED,
+                        &cap_r,
+                        key.as_ptr(),
+                        (key.len() - 1) as u32,
+                        null(),
+                    );
+                } else {
+                    label_wide(mem, cap_r, s.fonts.keycap, c.ink, &key, DT_CENTER);
+                }
                 x += cap_w;
                 if aw > 0 {
                     x += key_action_gap;
                     let act_r = rect(x, r.top, (r.right - x).min(aw + 2).max(1), r.bottom - r.top);
-                    label(mem, act_r, s.fonts.small, c.muted, pair.action, DT_LEFT);
+                    label_wide(mem, act_r, s.fonts.small, c.muted, &action, DT_LEFT);
                     x += aw;
                 }
             }
+            SelectObject(mem, old);
         });
     });
 }
@@ -4913,7 +4925,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
         GetClientRect(hwnd, &mut r);
         let mut buf = [0u16; 128];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
-        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let text = &buf[..=n.max(0) as usize];
         let (bg, border, left_bar, fg) = s.current_phase_colors();
         let slide_t = if s.motion {
             s.phase_slide.value.clamp(0.0, 1.0)
@@ -5076,7 +5088,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                 (br.bottom - br.top).max(1),
             );
             let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
-            label(mem, tr, s.fonts.strong, fg_fade, &text, DT_CENTER);
+            label_wide(mem, tr, s.fonts.strong, fg_fade, text, DT_CENTER);
         });
     });
 }
@@ -5088,7 +5100,7 @@ pub unsafe fn phase_note(hwnd: HWND, dc: HDC) {
         GetClientRect(hwnd, &mut r);
         let mut buf = [0u16; 256];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
-        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let text = &buf[..=n.max(0) as usize];
         let slide = if s.motion {
             ease_out_cubic(s.phase_note_slide.value.clamp(0.0, 1.0))
         } else {
@@ -5105,7 +5117,7 @@ pub unsafe fn phase_note(hwnd: HWND, dc: HDC) {
                 (r.right - r.left).max(1),
                 (r.bottom - r.top).max(1),
             );
-            label(mem, tr, s.fonts.body, fg, &text, DT_LEFT);
+            label_wide(mem, tr, s.fonts.body, fg, text, DT_LEFT);
         });
     });
 }
@@ -5116,8 +5128,9 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r);
         let mut buf = [0u16; 128];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
-        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128).max(0) as usize;
+        let text = String::from_utf16_lossy(&buf[..n]);
+        let wtext = &buf[..=n];
         let c = s.colors;
         let is_dark = is_dark_colors(c);
         let amber = accent_amber(c);
@@ -5135,15 +5148,10 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, c.panel);
             if text.is_empty() || text == "—" {
-                label(mem, r, s.fonts.small, c.muted, &text, DT_LEFT);
+                label_wide(mem, r, s.fonts.small, c.muted, wtext, DT_LEFT);
                 return;
             }
-            let old_font = SelectObject(mem, s.fonts.small);
-            let wtext = wide(&text);
-            let mut sz = SIZE::default();
-            GetTextExtentPoint32W(mem, wtext.as_ptr(), (wtext.len() - 1) as i32, &mut sz);
-            SelectObject(mem, old_font);
-
+            let sz = text_size(mem, s.fonts.small, wtext);
             let is_gpu = matches!(text.as_str(), "CUDA" | "OpenCL");
             let is_pending = text == "等待首帧";
             let is_active_cpu = matches!(text.as_str(), "CPU" | "CPU SIMD" | "Rust");
@@ -5206,7 +5214,7 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
                 (chip_r.right - text_x - s.layout.px(3)).max(1),
                 chip_r.bottom - chip_r.top,
             );
-            label(mem, tr, s.fonts.small, fg, &text, DT_LEFT);
+            label_wide(mem, tr, s.fonts.small, fg, wtext, DT_LEFT);
         });
     });
 }

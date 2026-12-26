@@ -1,4 +1,4 @@
-use super::{pixel_masks, scalar_row_uninit, Tables};
+use super::{scalar_row_uninit, Tables};
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
@@ -46,36 +46,22 @@ pub(super) unsafe fn row(
     let c2048 = splat(2048);
     let all_ones = splat(-1);
     let invert = |a| _mm256_xor_si256(a, all_ones);
-    // Exact outputs for pixels identical to the row background color (`p == bg`).
-    let (bg_piece_byte, bg_block_byte) = pixel_masks(base, base, [0; 3], table);
-    let bg_piece_u64 = u64::from_ne_bytes([bg_piece_byte; 8]);
-    let bg_block_u64 = u64::from_ne_bytes([bg_block_byte; 8]);
-    let (b0, g0, r0) = (bg[0] as i8, bg[1] as i8, bg[2] as i8);
-    let bg_pat_a = _mm_setr_epi8(
-        b0, g0, r0, b0, g0, r0, b0, g0, r0, b0, g0, r0, b0, g0, r0, b0,
-    );
-    let bg_pat_b = _mm_setr_epi8(
-        r0, b0, g0, r0, b0, g0, r0, b0, g0, r0, b0, g0, r0, b0, g0, r0,
-    );
     // Each pair of overlapping 16-byte loads stays inside the 24-byte group.
     // Shuffle four packed BGR pixels into four little-endian 32-bit lanes per half.
     let lo = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
     let hi = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
     let mut x = 0;
     while x + 8 <= piece.len() {
-        let p = row.as_ptr().add(3 * x);
-        let raw_a = _mm_loadu_si128(p.cast());
-        let raw_b = _mm_loadu_si128(p.add(8).cast());
-        let eq = _mm_and_si128(
-            _mm_cmpeq_epi8(raw_a, bg_pat_a),
-            _mm_cmpeq_epi8(raw_b, bg_pat_b),
-        );
-        if _mm_movemask_epi8(eq) == 0xFFFF {
-            std::ptr::write_unaligned(piece.as_mut_ptr().add(x).cast::<u64>(), bg_piece_u64);
-            std::ptr::write_unaligned(block.as_mut_ptr().add(x).cast::<u64>(), bg_block_u64);
+        // The row's background and thresholds are fixed. Equal neighbours share both masks.
+        if x != 0 && row[3 * x..3 * x + 24] == row[3 * x - 24..3 * x] {
+            piece.copy_within(x - 8..x, x);
+            block.copy_within(x - 8..x, x);
             x += 8;
             continue;
         }
+        let p = row.as_ptr().add(3 * x);
+        let raw_a = _mm_loadu_si128(p.cast());
+        let raw_b = _mm_loadu_si128(p.add(8).cast());
         let a = _mm_shuffle_epi8(raw_a, lo);
         let b = _mm_shuffle_epi8(raw_b, hi);
         let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);

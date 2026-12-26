@@ -3223,6 +3223,7 @@ fn find_target(
     let separate = !(bx as f64..(bx + bw) as f64).contains(&piece.x);
     let centered_column = bh > bw && !missing_tip && 2. * flank + 2. >= width;
     let one_sided = chosen.top_width + (gap as f64) < width && (overhang > 0. || missing_tip);
+    let overwide = model == "diamond" && chosen.top_width > width + gap as f64;
     let mut needs_marker = selected.degenerate || flat_wall
         || (one_sided && misses_axis(&chosen))
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
@@ -3231,8 +3232,7 @@ fn find_target(
         || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
-        || (model == "diamond" && chosen.top_width > width + gap as f64
-            && flank_y > axis_y + gap as f64)
+        || (overwide && flank_y > axis_y + gap as f64)
         || (missing_tip && bg_dist(pixel(apex, by), row_bg_bgr_at(frame, row_bg, by)) <= 8);
     // The vertex fit measures rows. Compare the pawn edge in those same units
     // before rounding a single row can change the apparent horizontal span.
@@ -3288,9 +3288,9 @@ fn find_target(
             }
         }
     }
-    // A fragmented mask can shorten or extend a flat face. On a complete
-    // diamond, both pairs of opposite slopes must meet at the same height.
-    if (needs_marker || (diamond && (chosen.y - flank_y).abs() > gap as f64))
+    // A fit can exceed the entire component width before the height error
+    // reaches a row gap. Verify both pairs of slopes on the original face.
+    if (needs_marker || (diamond && (overwide || (chosen.y - flank_y).abs() > gap as f64)))
         && selected.model == "diamond" && !selected.degenerate
         && bx > 0 && bx + bw < frame.width && flank > 6. * gap as f64
     {
@@ -4552,7 +4552,7 @@ impl Vision {
                 if let Some(m) = &skin {
                     let (x, y, bw, bh) = m.bbox;
                     let covered = parts
-                        .foreground_in([x as i32, y as i32, bw as i32, bh as i32], Some(&m.mask));
+                        .foreground_in([x as i32, y as i32, bw as i32, bh as i32], &m.mask);
                     let total = m.mask.iter().filter(|p| **p != 0).count().max(1);
                     if (covered as f64) < 0.4 * total as f64 {
                         return Ok(skin.map(|m| {
@@ -4565,26 +4565,23 @@ impl Vision {
             }
         }
         if candidates.is_empty() || !cfg.b("piece_scan_only_when_needed") {
-            let top = (0.30 * frame.height as f64) as usize;
-            let fg_below_top: usize = if auto_skin {
-                parts.stats[1..]
-                    .iter()
-                    .filter(|s| (s[1] + s[3]) as usize > top)
-                    .map(|s| s[4] as usize)
-                    .sum()
-            } else {
-                0
-            };
+            let top = (0.30 * frame.height as f64) as i32;
             for tpl in &self.templates {
-                let tpl_area = tpl.frame.width * tpl.frame.height;
-                if auto_skin && (fg_below_top as f64) < 0.4 * tpl_area as f64 {
+                // A detached head and a truncated torso can jointly fill a body template.
+                // Require the same coverage within one component's overlap with the hit.
+                let min_body = 0.4 * (tpl.frame.width * tpl.frame.height) as f64;
+                let mut bodies = parts.stats.iter().enumerate().skip(1)
+                    .filter(|(_, s)| s[1] + s[3] > top && f64::from(s[4]) >= min_body)
+                    .peekable();
+                if auto_skin && bodies.peek().is_none() {
                     continue;
                 }
                 let Some(hit) = template_scan(frame, &tpl.frame, cfg)? else {
                     continue;
                 };
-                if auto_skin && (parts.foreground_in(hit.bbox, None) as f64) < 0.4 * hit.area as f64
-                {
+                if auto_skin && !bodies.any(|(id, _)| {
+                    self.region_scratch.component_overlap(id, hit.bbox) as f64 >= min_body
+                }) {
                     continue;
                 }
                 if let Some(old) = candidates
