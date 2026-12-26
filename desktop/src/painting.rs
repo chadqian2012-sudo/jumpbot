@@ -4555,9 +4555,9 @@ impl DiagramBuffer {
                 }
 
                 let dither = BAYER4[row_bayer + (x & 3)] << 4;
-                let rr = ((r_q8 + dither) >> 8).clamp(0, 255) as u32;
-                let gg = ((g_q8 + dither) >> 8).clamp(0, 255) as u32;
-                let bb_u = ((b_q8 + dither) >> 8).clamp(0, 255) as u32;
+                let rr = ((r_q8 + dither) >> 8) as u32;
+                let gg = ((g_q8 + dither) >> 8) as u32;
+                let bb_u = ((b_q8 + dither) >> 8) as u32;
                 (rr << 16) | (gg << 8) | bb_u
             }));
         }
