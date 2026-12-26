@@ -754,9 +754,9 @@ fn or_assign_bytes(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-fn or4_bytes(dst: &mut [i8], a: &[i8], b: &[i8], c: &[i8]) {
+fn merge_canny_edges(dst: &mut [i8], a: &[i8], b: &[i8], c: &[i8]) {
     for (((d, x), y), z) in dst.iter_mut().zip(a).zip(b).zip(c) {
-        *d |= x | y | z;
+        *d = (*d | x | y | z) >> 1;
     }
 }
 
@@ -1514,10 +1514,7 @@ fn visit(
     // Padded cells are 1 (non-edge) and become the zero border used by contours.
     let [gray, l, a, b] = &mut scratch.canny_scratch;
     let edges = &mut gray.map;
-    or4_bytes(edges, &l.map, &a.map, &b.map);
-    for flag in edges.iter_mut() {
-        *flag >>= 1;
-    }
+    merge_canny_edges(edges, &l.map, &a.map, &b.map);
     #[cfg(test)]
     {
         scratch.edge_snapshot.resize(crop_len, 0);
@@ -2207,8 +2204,8 @@ mod tests {
             let a: Vec<i8> = (0..len).map(|i| ((i * 29 + 3) % 256) as i8).collect();
             let b: Vec<i8> = (0..len).map(|i| ((i * 37 + 11) % 256) as i8).collect();
             let c: Vec<i8> = (0..len).map(|i| ((i * 53 + 19) % 256) as i8).collect();
-            let expected: Vec<i8> = (0..len).map(|i| dst[i] | a[i] | b[i] | c[i]).collect();
-            or4_bytes(&mut dst, &a, &b, &c);
+            let expected: Vec<i8> = (0..len).map(|i| (dst[i] | a[i] | b[i] | c[i]) >> 1).collect();
+            merge_canny_edges(&mut dst, &a, &b, &c);
             assert_eq!(dst, expected, "or4 len={len}");
         }
 

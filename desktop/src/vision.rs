@@ -3866,11 +3866,14 @@ fn find_target(
             let neck = (bottom..bottom + pad).find(|&y| {
                 [x - pad, x + pad].into_iter().all(|u| background(median(u, y), y))
             });
+            let cols = [x - gap, x, x + gap];
+            let solid = |v| cols.into_iter().all(|u| neutral(median(u, v)));
             if neck.is_some_and(|start| (start..by + bh - r).any(|y| {
-                [x - gap, x, x + gap].into_iter().all(|u| {
-                    through_stem(median(u, y), y)
-                        && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
-                })
+                let supported = |d: usize| solid(y - d) && solid(y + d);
+                cols.into_iter().all(|u| through_stem(median(u, y), y))
+                    // A shorter span needs an unbroken gap, not isolated flecks.
+                    && (supported(r) || (x - gap..=x + gap).all(|u| background(median(u, y), y))
+                        && (1..r).any(supported))
             })) {
                 return Ok(TargetSelection::Ambiguous);
             }

@@ -2071,7 +2071,10 @@ impl Scene {
         if self.fast_resize {
             let mut stretched = false;
             DIAGRAM_BUF.with(|cell| {
-                if let Ok(buf) = cell.try_borrow() {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    if self.drag.is_some() {
+                        buf.release_scratch();
+                    }
                     if !buf.out.dc.is_null() && buf.last_dark == is_dark_theme {
                         let (sw, sh) = (buf.out.w, buf.out.h);
                         let old_mode = SetStretchBltMode(dc, COLORONCOLOR);
@@ -2735,7 +2738,7 @@ impl Scene {
 
         for k in (base - 1..=base + 3).rev() {
             let side = k as f32 - cam;
-            if !(-0.95..=2.65).contains(&side) {
+            if side >= 2.0 {
                 continue;
             }
             let fade = if side < 0.0 {
@@ -2759,7 +2762,7 @@ impl Scene {
             };
 
             let (rise_y, rise_opacity) =
-                if k == pose.target_tile && side > 1.0 && side <= 2.05 && self.motion {
+                if k == pose.target_tile && side > 1.0 && self.motion {
                     let enter_p = (2.0 - side).clamp(0.0, 1.0);
                     let (elev_off, op) = platform_rise_curve(enter_p);
                     (elev_off * h * 0.16, op)
@@ -4404,6 +4407,12 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
 }
 
 impl DiagramBuffer {
+    fn release_scratch(&mut self) {
+        self.ss = Surface::default();
+        self.backdrop_1x = Vec::new();
+        self.backdrop_key = None;
+    }
+
     unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
         self.prewarmed_frame = None;
@@ -4546,9 +4555,9 @@ impl DiagramBuffer {
                 }
 
                 let dither = BAYER4[row_bayer + (x & 3)] << 4;
-                let rr = ((r_q8 + dither) >> 8).clamp(0, 255) as u32;
-                let gg = ((g_q8 + dither) >> 8).clamp(0, 255) as u32;
-                let bb_u = ((b_q8 + dither) >> 8).clamp(0, 255) as u32;
+                let rr = ((r_q8 + dither) >> 8) as u32;
+                let gg = ((g_q8 + dither) >> 8) as u32;
+                let bb_u = ((b_q8 + dither) >> 8) as u32;
                 (rr << 16) | (gg << 8) | bb_u
             }));
         }
@@ -4685,11 +4694,7 @@ pub fn release_buffers() {
 // and window scratch surfaces have no readers between paints.
 pub fn idle() {
     BACKBUF.take();
-    DIAGRAM_BUF.with_borrow_mut(|buf| {
-        buf.ss = Surface::default();
-        buf.backdrop_1x = Vec::new();
-        buf.backdrop_key = None;
-    });
+    DIAGRAM_BUF.with_borrow_mut(DiagramBuffer::release_scratch);
 }
 
 /// Render the animated stage before waiting for the next compositor tick.
