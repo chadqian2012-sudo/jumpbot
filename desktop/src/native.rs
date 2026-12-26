@@ -1160,11 +1160,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                         InvalidateRect(h, &layout.pixels(layout.band(d)), 0);
                     }
                 }
-                if msg == WM_MOUSEMOVE
-                    && SCENE.with_borrow(|s| s.as_ref().is_some_and(|sc| sc.fast_resize))
-                {
-                    SetTimer(h, 2, 140, None);
-                }
                 if msg == WM_LBUTTONUP {
                     end_drag(h);
                 }
@@ -1331,14 +1326,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                             if next == old && !s.fast_resize {
                                 return;
                             }
+                            // A divider drag settles on release. Only a window resize needs a timer.
+                            s.fast_resize = SetTimer(h, 2, 140, None) != 0;
+                            if !s.fast_resize {
+                                PostMessageW(h, RESIZE, 0, 0);
+                                return;
+                            }
                             s.layout = next;
-                            s.fast_resize = true;
                             live = Some((old, next));
                         }
                     });
                     if let Some((old, next)) = live {
                         place_controls(h, next, Some(old), false);
-                        SetTimer(h, 2, 140, None);
                     }
                 }
             }
@@ -1416,15 +1415,12 @@ enum AnimateMode {
 const REVEAL_DURATION_S: f32 = 0.38;
 
 struct Fade {
-    overlay: HWND,
     start_ticks: i64,
     screen_pt: POINT,
     center: POINT,
     max_r: f32,
     feather_half: f32,
     ring_half: f32,
-    w: i32,
-    h: i32,
     prev_r: f32,
 }
 
@@ -1440,14 +1436,10 @@ impl Fade {
         if (r - self.prev_r).abs() < 0.05 && rim_glow < 1e-4 {
             return true;
         }
-        let updated = FADE_SURFACE.with_borrow_mut(|slot| {
-            let Some(surf) = slot.as_mut() else {
-                return false;
-            };
-            if surf.image.w != self.w || surf.image.h != self.h {
-                return false;
-            }
-            let count = (surf.image.w as usize).saturating_mul(surf.image.h as usize);
+        let frame = FADE_SURFACE.with_borrow_mut(|slot| {
+            let surf = slot.as_mut()?;
+            let size = SIZE { cx: surf.image.w, cy: surf.image.h };
+            let count = size.cx as usize * size.cy as usize;
             let dst = std::slice::from_raw_parts_mut(surf.image.bits, count);
             render_reveal_band(
                 dst,
@@ -1463,38 +1455,35 @@ impl Fade {
                 self.ring_half,
                 rim_glow,
             );
-            if upload {
-                let size = SIZE {
-                    cx: surf.image.w,
-                    cy: surf.image.h,
-                };
-                let src_pt = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                UpdateLayeredWindow(
-                    self.overlay,
-                    null_mut(),
-                    &self.screen_pt,
-                    &size,
-                    surf.image.dc,
-                    &src_pt,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                );
-            }
-            true
+            Some((surf.overlay, surf.image.dc, size))
         });
-        if !updated {
+        // Window messages from the upload can query FADE_SURFACE synchronously.
+        let Some((overlay, dc, size)) = frame else {
             return false;
-        }
+        };
         self.prev_r = r;
-        true
+        !upload || present_fade(overlay, dc, size, &self.screen_pt)
     }
+}
+
+unsafe fn present_fade(overlay: HWND, dc: HDC, size: SIZE, pos: &POINT) -> bool {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(
+        overlay,
+        null_mut(),
+        pos,
+        &size,
+        dc,
+        &POINT::default(),
+        0,
+        &blend,
+        ULW_ALPHA,
+    ) != 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1576,8 +1565,11 @@ struct View {
     last_caption_colors: Option<(u32, u32, u32)>,
 }
 impl View {
-    unsafe fn new(hwnd: HWND, prefs: &UiPrefs) -> Result<Self, Box<dyn std::error::Error>> {
-        let annotations = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
+    unsafe fn new(
+        hwnd: HWND,
+        prefs: &UiPrefs,
+        annotations: IAccPropServices,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let font = include_bytes!("../ui/Saira.ttf");
         let mut count = 0;
         let font_resource = AddFontMemResourceEx(
@@ -1977,26 +1969,7 @@ impl View {
         if overlay.is_null() {
             return;
         }
-        let size = SIZE { cx: w, cy: h };
-        let src_pt = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        if UpdateLayeredWindow(
-            overlay,
-            null_mut(),
-            &pt,
-            &size,
-            image.dc,
-            &src_pt,
-            0,
-            &blend,
-            ULW_ALPHA,
-        ) == 0
-        {
+        if !present_fade(overlay, image.dc, SIZE { cx: w, cy: h }, &pt) {
             return;
         }
         let sc = scale.clamp(0.85, 2.0);
@@ -2024,15 +1997,12 @@ impl View {
             .fold(1.0_f32, f32::max);
         let start_r = -feather_half - ring_half;
         self.fade = Some(Fade {
-            overlay,
             start_ticks: QpcClock::now_ticks(),
             screen_pt: pt,
             center,
             max_r,
             feather_half,
             ring_half,
-            w,
-            h,
             prev_r: start_r,
         });
     }
@@ -3464,6 +3434,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
         if RegisterClassExW(&fade_wc) == 0 {
             return Err(io::Error::last_os_error().into());
         }
+        let annotations = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
         let dpi = GetDpiForSystem() as i32;
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -3482,7 +3453,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let mut v = View::new(hwnd, &prefs)?;
+        let mut v = View::new(hwnd, &prefs, annotations)?;
         host.notifier = Some(WorkerNotifier::new(hwnd));
         v.apply_theme();
         let mut animating = v.sync(&host.ui).0;
@@ -3662,7 +3633,6 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 (true, WM_TIMER) if msg.wParam == 2 => {
                     if SCENE.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.drag.is_some())) {
-                        SetTimer(hwnd, 2, 140, None);
                         false
                     } else {
                         KillTimer(hwnd, 2);
@@ -4176,6 +4146,8 @@ mod tests {
             };
             let _ = RegisterClassExW(&fade_wc);
 
+            let annotations = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)
+                .expect("accessibility services");
             let sys_dpi = GetDpiForSystem().max(96) as i32;
             let hwnd = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
@@ -4202,7 +4174,7 @@ mod tests {
                 manual_theme: true,
                 ..UiPrefs::default()
             };
-            let mut v = View::new(hwnd, &prefs).expect("View::new");
+            let mut v = View::new(hwnd, &prefs, annotations).expect("View::new");
             v.motion = true;
 
             let capture_png = |hwnd: HWND, name: &str, composite_fade: bool| {
