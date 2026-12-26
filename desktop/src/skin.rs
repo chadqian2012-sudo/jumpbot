@@ -1334,7 +1334,6 @@ fn visit(
     } else {
         1
     };
-    let n_bands = pool_threads.min(crop_rows_u);
     if scratch.workers.len() < pool_threads {
         scratch.workers.resize_with(pool_threads, WorkerScratch::default);
     }
@@ -1351,15 +1350,15 @@ fn visit(
             ch2: &'a mut [u8],
         }
         let [c0, c1, c2] = &mut scratch.ch_bufs;
-        let mut bands = Vec::with_capacity(n_bands);
+        let mut bands = Vec::with_capacity(pool_threads);
         let mut rem_bgr = bgr_crop;
         let mut rem_gray = scratch.gray_buf.as_mut_slice();
         let mut rem_c0 = c0.as_mut_slice();
         let mut rem_c1 = c1.as_mut_slice();
         let mut rem_c2 = c2.as_mut_slice();
-        for b in 0..n_bands {
-            let y0 = b * crop_rows_u / n_bands;
-            let y1 = (b + 1) * crop_rows_u / n_bands;
+        for b in 0..pool_threads {
+            let y0 = b * crop_rows_u / pool_threads;
+            let y1 = (b + 1) * crop_rows_u / pool_threads;
             let rows = y1 - y0;
             let px = rows * crop_cols_u;
             let (bgr, rb) = rem_bgr.split_at(px * 3);
@@ -1378,7 +1377,7 @@ fn visit(
             convert_lab(band.bgr, band.ch0, band.ch1, band.ch2);
             crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
         };
-        if n_bands > 1 {
+        if pool_threads > 1 {
             scratch.pool.as_ref().unwrap().for_each_mut(&mut bands, run_color);
         } else {
             run_color(0, &mut bands[0]);
@@ -1390,9 +1389,9 @@ fn visit(
             cs.map.resize(map_total, 1);
             cs.map[..mapstep].fill(1);
             cs.map[(crop_rows_u + 1) * mapstep..].fill(1);
-            cs.band_seeds.resize_with(n_bands, Vec::new);
+            cs.band_seeds.resize_with(pool_threads, Vec::new);
         }
-        if n_bands > 1 {
+        if pool_threads > 1 {
             struct CannyBandTask<'a> {
                 src: &'a [u8],
                 y0: usize,
@@ -1410,14 +1409,14 @@ fn visit(
                 (scratch.ch_bufs[2].as_slice(), 20, 60, cs3),
             ];
             let mut tasks: Vec<std::sync::Mutex<CannyBandTask<'_>>> =
-                Vec::with_capacity(4 * n_bands);
+                Vec::with_capacity(4 * pool_threads);
             // Push L and gray first so denser bands start immediately under work-stealing.
             for (src, low, high, cs) in ordered {
                 let mut rem_map = &mut cs.map[mapstep..(crop_rows_u + 1) * mapstep];
                 let mut rem_seeds = cs.band_seeds.as_mut_slice();
-                for b in 0..n_bands {
-                    let y0 = b * crop_rows_u / n_bands;
-                    let y1 = (b + 1) * crop_rows_u / n_bands;
+                for b in 0..pool_threads {
+                    let y0 = b * crop_rows_u / pool_threads;
+                    let y1 = (b + 1) * crop_rows_u / pool_threads;
                     let (map_band, rm) = rem_map.split_at_mut((y1 - y0) * mapstep);
                     rem_map = rm;
                     let (sb, rs) = rem_seeds.split_at_mut(1);
