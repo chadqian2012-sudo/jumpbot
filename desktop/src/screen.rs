@@ -1077,16 +1077,6 @@ impl Fourier {
             .max()
             .unwrap_or(0)
     }
-    fn transform_forward_transposed(
-        &self,
-        data: &mut [Complex32],
-        transposed: &mut [Complex32],
-        scratch: &mut [Complex32],
-    ) {
-        self.rows[0].process_with_scratch(data, scratch);
-        transpose_blocked(data, transposed, self.height, self.width);
-        self.columns[0].process_with_scratch(transposed, scratch);
-    }
     fn transform_with_buffers(
         &self,
         data: &mut [Complex32],
@@ -3036,30 +3026,6 @@ impl ButtonWorkspace {
         ws.thread_scratch = (0..threads)
             .map(|_| vec![Complex32::default(); scratch])
             .collect();
-        // Accumulate each filter directly. The input and scratch are reused
-        // by the first image, so no pair of full-size spectra has to survive.
-        let mut spectrum = vec![Complex32::default(); fw * fh];
-        for (i, &fits) in coarse_ok.iter().enumerate() {
-            if fits {
-                let c = buttons[i].coarse.as_ref().unwrap();
-                let data = &mut ws.fft_data[..fw * fh];
-                grid.fill_grid(c.nx, c.ny, data, |x, y| c.filter[y * c.nx + x]);
-                grid.transform_forward_transposed(
-                    data,
-                    &mut spectrum,
-                    &mut ws.thread_scratch[0],
-                );
-                for (combined, v) in ws.combined.iter_mut().zip(&spectrum) {
-                    if i == 0 {
-                        *combined = v.conj();
-                    } else {
-                        *combined += Complex32::new(0., 1.) * v.conj();
-                    }
-                }
-            }
-        }
-        drop(spectrum);
-        ws.grid = Some(grid);
         let tallest = (0..2)
             .filter(|&i| coarse_ok[i])
             .map(|i| buttons[i].h)
@@ -3070,6 +3036,31 @@ impl ButtonWorkspace {
         ws.thread_tiles = (0..workers)
             .map(|_| vec![Complex32::default(); BUTTON_STRIP * fw])
             .collect();
+        // Only the rows occupied by the filter need a forward transform.
+        let row = &mut ws.thread_tiles[0][..fw];
+        let spectrum = &mut ws.fft_data[..fw * fh];
+        for (i, &fits) in coarse_ok.iter().enumerate() {
+            if fits {
+                let c = buttons[i].coarse.as_ref().unwrap();
+                spectrum.fill(Complex32::default());
+                for (y, values) in c.filter.chunks_exact(c.nx).enumerate() {
+                    grid.fill_grid(c.nx, 1, row, |x, _| values[x]);
+                    grid.rows[0].process_with_scratch(row, &mut ws.thread_scratch[0]);
+                    for (col, &value) in spectrum.chunks_exact_mut(fh).zip(row.iter()) {
+                        col[y] = value;
+                    }
+                }
+                grid.columns[0].process_with_scratch(spectrum, &mut ws.thread_scratch[0]);
+                for (combined, v) in ws.combined.iter_mut().zip(spectrum.iter()) {
+                    if i == 0 {
+                        *combined = v.conj();
+                    } else {
+                        *combined += Complex32::new(0., 1.) * v.conj();
+                    }
+                }
+            }
+        }
+        ws.grid = Some(grid);
         let len = (w + 1) * rows;
         ws.sums = (0..workers)
             .map(|_| ButtonSums {
