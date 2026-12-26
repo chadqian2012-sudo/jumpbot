@@ -2738,7 +2738,7 @@ impl Scene {
 
         for k in (base - 1..=base + 3).rev() {
             let side = k as f32 - cam;
-            if !(-0.95..=2.65).contains(&side) {
+            if side >= 2.0 {
                 continue;
             }
             let fade = if side < 0.0 {
@@ -2762,7 +2762,7 @@ impl Scene {
             };
 
             let (rise_y, rise_opacity) =
-                if k == pose.target_tile && side > 1.0 && side <= 2.05 && self.motion {
+                if k == pose.target_tile && side > 1.0 && self.motion {
                     let enter_p = (2.0 - side).clamp(0.0, 1.0);
                     let (elev_off, op) = platform_rise_curve(enter_p);
                     (elev_off * h * 0.16, op)
