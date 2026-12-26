@@ -4552,7 +4552,7 @@ impl Vision {
                 if let Some(m) = &skin {
                     let (x, y, bw, bh) = m.bbox;
                     let covered = parts
-                        .foreground_in([x as i32, y as i32, bw as i32, bh as i32], Some(&m.mask));
+                        .foreground_in([x as i32, y as i32, bw as i32, bh as i32], &m.mask);
                     let total = m.mask.iter().filter(|p| **p != 0).count().max(1);
                     if (covered as f64) < 0.4 * total as f64 {
                         return Ok(skin.map(|m| {
@@ -4570,8 +4570,8 @@ impl Vision {
                 // A detached head and a truncated torso can jointly fill a body template.
                 // Require the same coverage within one component's overlap with the hit.
                 let min_body = 0.4 * (tpl.frame.width * tpl.frame.height) as f64;
-                let mut bodies = parts.stats[1..].iter()
-                    .filter(|s| s[1] + s[3] > top && f64::from(s[4]) >= min_body)
+                let mut bodies = parts.stats.iter().enumerate().skip(1)
+                    .filter(|(_, s)| s[1] + s[3] > top && f64::from(s[4]) >= min_body)
                     .peekable();
                 if auto_skin && bodies.peek().is_none() {
                     continue;
@@ -4579,11 +4579,8 @@ impl Vision {
                 let Some(hit) = template_scan(frame, &tpl.frame, cfg)? else {
                     continue;
                 };
-                if auto_skin && !bodies.any(|&[x, y, w, h, _]| {
-                    use opencv::core::Rect;
-                    let [l, t, tw, th] = hit.bbox;
-                    let r = Rect::new(x, y, w, h) & Rect::new(l, t, tw, th);
-                    parts.foreground_in([r.x, r.y, r.width, r.height], None) as f64 >= min_body
+                if auto_skin && !bodies.any(|(id, _)| {
+                    self.region_scratch.component_overlap(id, hit.bbox) as f64 >= min_body
                 }) {
                     continue;
                 }

@@ -18,6 +18,19 @@ pub(crate) struct RegionScratch {
     span_next: Vec<u32>,
 }
 
+impl RegionScratch {
+    // component_stats resolves the IDs without changing the row order.
+    pub(crate) fn component_overlap(&self, id: usize, bounds: [i32; 4]) -> usize {
+        let [x, y, w, h] = bounds.map(|v| v as usize);
+        let first = self.spans.partition_point(|s| s.y < y);
+        self.spans[first..].iter()
+            .take_while(|s| s.y < y + h)
+            .filter(|s| s.id == id)
+            .map(|s| s.end.min(x + w).saturating_sub(s.x.max(x)))
+            .sum()
+    }
+}
+
 pub(crate) struct PieceRegions {
     mask: Mask,
     pub(crate) stats: Vec<[i32; 5]>,
@@ -28,36 +41,16 @@ impl PieceRegions {
         self.mask.recycle(buf);
     }
 
-    pub(crate) fn foreground_in(&self, bounds: [i32; 4], silhouette: Option<&[u8]>) -> usize {
+    pub(crate) fn foreground_in(&self, bounds: [i32; 4], mask: &[u8]) -> usize {
         let [x, y, w, h] = bounds.map(|n| n as usize);
         let mut count = 0;
-        if let Some(mask) = silhouette {
-            for row in 0..h {
-                let words = &self.mask.bits[(y + row) * self.mask.stride..][..self.mask.stride];
-                let sil = &mask[row * w..][..w];
-                for (dx, &occupied) in sil.iter().enumerate() {
-                    if occupied != 0 {
-                        let px = x + dx;
-                        count += usize::from(((words[px / 64] >> (px % 64)) & 1) != 0);
-                    }
-                }
-            }
-        } else if w > 0 {
-            let end = x + w;
-            let first_word = x / 64;
-            let last_word = (end - 1) / 64;
-            let lo_mask = u64::MAX << (x % 64);
-            let hi_mask = u64::MAX >> ((64 - (end % 64)) % 64);
-            for row in 0..h {
-                let words = &self.mask.bits[(y + row) * self.mask.stride..][..self.mask.stride];
-                if first_word == last_word {
-                    count += (words[first_word] & lo_mask & hi_mask).count_ones() as usize;
-                } else {
-                    count += (words[first_word] & lo_mask).count_ones() as usize;
-                    for &word in &words[first_word + 1..last_word] {
-                        count += word.count_ones() as usize;
-                    }
-                    count += (words[last_word] & hi_mask).count_ones() as usize;
+        for row in 0..h {
+            let words = &self.mask.bits[(y + row) * self.mask.stride..][..self.mask.stride];
+            let sil = &mask[row * w..][..w];
+            for (dx, &occupied) in sil.iter().enumerate() {
+                if occupied != 0 {
+                    let px = x + dx;
+                    count += usize::from(((words[px / 64] >> (px % 64)) & 1) != 0);
                 }
             }
         }
@@ -562,11 +555,6 @@ impl Mask {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn piece(self) -> PieceRegions {
-        self.piece_with(&mut RegionScratch::default())
     }
 
     pub(crate) fn piece_with(mut self, scratch: &mut RegionScratch) -> PieceRegions {
@@ -1166,7 +1154,8 @@ mod tests {
                     pixels[y * w + x] = u8::from((x / 13 + y / 9) % 3 != 0);
                 }
             }
-            let piece_regions = Mask::from_pixels(&pixels, w, h).piece();
+            let mut scratch = RegionScratch::default();
+            let piece_regions = Mask::from_pixels(&pixels, w, h).piece_with(&mut scratch);
             let mut m = Mask::from_pixels(&pixels, w, h);
             let mut s = Vec::new();
             m.erode_with(2, &mut s);
@@ -1181,7 +1170,7 @@ mod tests {
                 (31, 10, (w as i32 - 33).max(1), 15),
                 (10, 12, 1, 10),
             ] {
-                let expected_none = (0..bh as usize)
+                let expected_total = (0..bh as usize)
                     .map(|dy| {
                         let start = (by as usize + dy) * w + bx as usize;
                         labeled.labels[start..start + bw as usize]
@@ -1191,9 +1180,11 @@ mod tests {
                     })
                     .sum::<usize>();
                 assert_eq!(
-                    piece_regions.foreground_in([bx, by, bw, bh], None),
-                    expected_none,
-                    "None w={w} bbox=({bx},{by},{bw},{bh})"
+                    (1..piece_regions.stats.len())
+                        .map(|id| scratch.component_overlap(id, [bx, by, bw, bh]))
+                        .sum::<usize>(),
+                    expected_total,
+                    "total w={w} bbox=({bx},{by},{bw},{bh})"
                 );
                 let sil: Vec<u8> = (0..(bw * bh) as usize)
                     .map(|i| u8::from(i % 3 != 0))
@@ -1209,12 +1200,28 @@ mod tests {
                     })
                     .sum::<usize>();
                 assert_eq!(
-                    piece_regions.foreground_in([bx, by, bw, bh], Some(&sil)),
+                    piece_regions.foreground_in([bx, by, bw, bh], &sil),
                     expected_sil,
-                    "Some w={w} bbox=({bx},{by},{bw},{bh})"
+                    "masked w={w} bbox=({bx},{by},{bw},{bh})"
                 );
             }
         }
+
+        // An arch surrounds the hit without entering it. The inner body
+        // crosses its left edge and covers exactly 40% of the hit.
+        let mut mask = Mask::zeros(64, 48);
+        for y in 4..44 {
+            mask.paint_span(y, 4, if y < 12 { 60 } else { 12 }, true);
+            mask.paint_span(y, 52, 60, true);
+        }
+        for y in 20..36 {
+            mask.paint_span(y, 24, 40, true);
+        }
+        let mut scratch = RegionScratch::default();
+        mask.piece_with(&mut scratch);
+        let hit = [30, 18, 20, 20];
+        assert_eq!(scratch.component_overlap(1, hit), 0);
+        assert_eq!(scratch.component_overlap(2, hit), 160);
     }
 
     #[test]
