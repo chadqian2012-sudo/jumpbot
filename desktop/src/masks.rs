@@ -683,8 +683,8 @@ impl Masks {
         if let Some((i, start)) = selected {
             let devices = self.gpu.devices.as_mut().unwrap();
             let d = &mut devices[i];
-            match d.compute(f, bg, rows) {
-                Ok(pair) => {
+            match d.compute_into(f, bg, rows, piece_out, block_out) {
+                Ok(()) => {
                     self.last = d.kind();
                     if let Some(start) = start {
                         if self.gpu.samples.len() == 20 {
@@ -700,7 +700,6 @@ impl Masks {
                             }
                         }
                     }
-                    (*piece_out, *block_out) = pair;
                     return Ok(());
                 }
                 Err(e) => {

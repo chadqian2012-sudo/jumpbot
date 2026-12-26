@@ -189,12 +189,14 @@ impl Candidate {
 }
 
 impl Opencl {
-    pub(super) fn compute(
+    pub(super) fn compute_into(
         &mut self,
         f: &Frame,
         bg: &[u8],
         rows: [usize; 2],
-    ) -> Result<Pair, String> {
+        piece: &mut Vec<u8>,
+        block: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let api = &self.api;
         let n = f
             .width
@@ -273,8 +275,7 @@ impl Opencl {
                 ),
                 "clEnqueueNDRangeKernel",
             )?;
-            let mut pair = (vec![0; n], vec![0; n]);
-            for (offset, mask) in [(0, &mut pair.0), (n, &mut pair.1)] {
+            for (offset, mask) in [(0, piece), (n, block)] {
                 check(
                     (api.clEnqueueReadBuffer)(
                         self.queue,
@@ -282,7 +283,7 @@ impl Opencl {
                         1,
                         offset,
                         n,
-                        mask.as_mut_ptr().cast(),
+                        host_mask(mask, n),
                         0,
                         ptr::null(),
                         ptr::null_mut(),
@@ -290,7 +291,7 @@ impl Opencl {
                     "clEnqueueReadBuffer",
                 )?;
             }
-            Ok(pair)
+            Ok(())
         }
     }
 }

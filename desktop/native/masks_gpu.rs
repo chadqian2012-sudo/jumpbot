@@ -40,6 +40,15 @@ fn check(status: i32, operation: &str) -> Result<(), String> {
     }
 }
 
+fn host_mask(mask: &mut Vec<u8>, n: usize) -> *mut c_void {
+    if mask.capacity() < n {
+        *mask = vec![0; n];
+    } else {
+        mask.resize(n, 0);
+    }
+    mask.as_mut_ptr().cast()
+}
+
 #[path = "masks_opencl.rs"]
 mod cl;
 #[path = "masks_cuda.rs"]
@@ -79,9 +88,22 @@ impl Device {
         bg: &[u8],
         rows: [usize; 2],
     ) -> Result<Pair, String> {
+        // Selection trials use fresh outputs, just like the CPU benchmark.
+        let mut pair = Pair::default();
+        self.compute_into(f, bg, rows, &mut pair.0, &mut pair.1)?;
+        Ok(pair)
+    }
+    pub(super) fn compute_into(
+        &mut self,
+        f: &Frame,
+        bg: &[u8],
+        rows: [usize; 2],
+        piece: &mut Vec<u8>,
+        block: &mut Vec<u8>,
+    ) -> Result<(), String> {
         match &mut self.runtime {
-            Runtime::Cuda(d) => d.compute(f, bg, rows),
-            Runtime::Opencl(d) => d.compute(f, bg, rows),
+            Runtime::Cuda(d) => d.compute_into(f, bg, rows, piece, block),
+            Runtime::Opencl(d) => d.compute_into(f, bg, rows, piece, block),
         }
     }
 }
@@ -181,8 +203,9 @@ pub(super) fn probe(selector: &str, table: &Tables) -> bool {
     let rows = [2, h - 1];
     let expected = cpu(&frame, &bg, table, rows, false);
     list.into_iter().any(|c| {
+        let mut pair = Pair::default();
         c.open(table)
-            .and_then(|mut cl| cl.compute(&frame, &bg, rows))
-            .is_ok_and(|v| v == expected)
+            .and_then(|mut cl| cl.compute_into(&frame, &bg, rows, &mut pair.0, &mut pair.1))
+            .is_ok_and(|()| pair == expected)
     })
 }
