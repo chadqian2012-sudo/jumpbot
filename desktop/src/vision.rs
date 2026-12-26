@@ -3862,15 +3862,22 @@ fn find_target(
         let r = gap / 2;
         if model == "ellipse" && bh > bw && wb.is_white_block && x > pad && x + pad + 1 < frame.width
             && bottom >= r && bottom + pad + r <= by + bh
-            && (bottom..bottom + pad).any(|y| {
-                [x - pad, x + pad].into_iter().all(|u| background(median(u, y), y))
-                    && [x - gap, x, x + gap].into_iter().all(|u| {
-                        through_stem(median(u, y), y)
-                            && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
-                    })
-            })
         {
-            return Ok(TargetSelection::Ambiguous);
+            let exposed = |y, d: usize| [x - d, x + d].into_iter().all(|u| background(median(u, y), y));
+            let split = |y| [x - gap, x, x + gap].into_iter().all(|u| {
+                through_stem(median(u, y), y)
+                    && [y - r, y + r].into_iter().all(|v| neutral(median(u, v)))
+            });
+            // Check the neck row by row. From its foot follow the flaring
+            // stem only until a side merges with the neighbouring platform.
+            let foot = bottom + pad;
+            let side = (pad + r).min(x - 1).min(frame.width - x - 2);
+            if (bottom..foot).any(|y| exposed(y, pad) && split(y))
+                || exposed(foot - 1, pad)
+                    && (foot..by + bh - r).take_while(|&y| exposed(y, side)).any(split)
+            {
+                return Ok(TargetSelection::Ambiguous);
+            }
         }
     }
     if needs_marker && chosen.dot.is_none() {
