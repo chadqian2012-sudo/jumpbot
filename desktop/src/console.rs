@@ -536,6 +536,13 @@ impl Console {
                 self.landed = None;
                 self.tile_specs.clear();
             }
+            // A sent press carries its destination even if a simultaneous pause
+            // or stop has already replaced the visible phase.
+            let entering = match phase {
+                "landing" => self.status["state"] != phase,
+                "pausing" | "resuming" | "stopping" => s["target_shape"].is_string(),
+                _ => false,
+            };
             if s["jump_uid"].is_string() {
                 let fresh = s["jump_uid"] != self.status["jump_uid"];
                 let landed = s["last_result"] == "landed";
@@ -562,11 +569,10 @@ impl Console {
                         s["last_index"], result, score.map_or_else(|| "待判定".into(), |v| v.to_string()), hold
                     ));
                 }
-                // A confirmed late award is published between two acquisition
-                // reads with the same jump ID. It never starts another bar.
-                let credit = phase == "acquiring" && self.status["state"] == phase
-                    && s["game_state"] == "playing" && self.status["game_state"] == "playing"
-                    && self.landed.is_some();
+                // A late award can arrive under a control state. The next
+                // takeoff also carries the old jump ID but has its own score.
+                let credit = !entering && self.landed.is_some()
+                    && s["game_state"] == "playing" && self.status["game_state"] == "playing";
                 if landed && (fresh || center || credit) {
                     let delta = self.status["score"].as_i64().zip(score)
                         .map_or(0, |(prev, next)| next.saturating_sub(prev).clamp(0, i32::MAX as i64) as i32);
@@ -584,13 +590,6 @@ impl Console {
                     }
                 }
             }
-            // A sent press carries its destination even if a simultaneous pause
-            // or stop has already replaced the visible phase.
-            let entering = match phase {
-                "landing" => self.status["state"] != phase,
-                "pausing" | "stopping" => s["target_shape"].is_string(),
-                _ => false,
-            };
             if self.mode == Mode::Live || entering {
                 let next = self.landed.map_or(1, |j| j.to + 1);
                 let spec = if entering || matches!(phase, "acquiring" | "playing") {
@@ -1453,6 +1452,11 @@ mod tests {
         assert_eq!(c.last_sample().score_delta, 16);
         assert_eq!(c.landed.unwrap().bullseye_at, at);
         assert_eq!(c.landed.unwrap().combo, 2);
+        // The next takeoff can change the visible score under the previous ID.
+        c.update(json!({"state":"pausing","game_state":"playing","jump_uid":"new-3",
+            "target_shape":"square","score":23,"hits":3,"last_result":"landed"}));
+        assert_eq!(c.last_sample().score_delta, 16);
+        assert_eq!(c.landed.unwrap().score_delta, 0);
         assert_eq!(c.jump_history_seq, seq);
         c.update(json!({"state":"paused", "streak":0}));
         assert_eq!(c.combo_streak(), 0);
@@ -1488,33 +1492,47 @@ mod tests {
     }
     #[test]
     fn stop_drains_the_last_jump_before_logging_the_reason_once() {
-        let mut s = Console::new(None);
-        s.started(false);
-        s.mode = Mode::Stopping;
-        s.phase = "stopping".into();
-        s.update(json!({"state":"landing","target_shape":"round","last_hold_ms":505.2,"score":10}));
-        let mut packet = json!({"state":"playing","jump_uid":"round-3","last_index":3,
-            "last_result":"landed","last_hold_ms":505.2,"score":12});
-        s.update(packet.clone());
-        assert_eq!(s.phase, "stopping");
-        assert_eq!(s.tile_specs.get(1).unwrap().shape, BlockShape::Round);
-        assert_eq!(s.landed.unwrap().score_delta, 2);
-        packet["state"] = "acquiring".into();
-        packet["game_state"] = "playing".into();
-        s.update(packet.clone());
-        packet["score"] = 17.into();
-        s.update(packet.clone());
-        assert_eq!(s.landed.unwrap().score_delta, 7);
-        assert_eq!(s.jump_history.len(), 1);
-        packet["state"] = "stopped".into();
-        packet["stop_reason"] = "控制端要求停止".into();
-        s.update(packet.clone());
-        s.update(packet);
-        s.exited(false, true, Some(0), None);
-        assert_eq!(
-            s.logs.into_iter().collect::<Vec<_>>(),
-            ["第 3 跳　已落地　分数 12　蓄力 505 ms", "控制端要求停止"]
-        );
+        for (reading, award_state) in [
+            ("acquiring", "acquiring"),
+            ("acquiring", "pausing"),
+            ("acquiring", "resuming"),
+            ("acquiring", "stopping"),
+            ("pausing", "pausing"),
+            ("resuming", "resuming"),
+            ("stopping", "stopping"),
+        ] {
+            let mut s = Console::new(None);
+            s.started(false);
+            s.mode = Mode::Stopping;
+            s.phase = "stopping".into();
+            s.update(json!({"state":"landing","target_shape":"round","last_hold_ms":505.2,"score":10}));
+            let mut packet = json!({"state":"playing","jump_uid":"round-3","last_index":3,
+                "last_result":"landed","last_hold_ms":505.2,"score":12});
+            s.update(packet.clone());
+            assert_eq!(s.phase, "stopping");
+            assert_eq!(s.tile_specs.get(1).unwrap().shape, BlockShape::Round);
+            assert_eq!(s.landed.unwrap().score_delta, 2);
+            packet["state"] = reading.into();
+            packet["game_state"] = "playing".into();
+            s.update(packet.clone());
+            packet["state"] = award_state.into();
+            packet["score"] = 17.into();
+            s.update(packet.clone());
+            assert_eq!(s.landed.unwrap().score_delta, 7);
+            assert_eq!(s.jump_history.len(), 1);
+            assert_eq!(s.phase, "stopping");
+            packet["state"] = "stopped".into();
+            packet["stop_reason"] = "控制端要求停止".into();
+            s.update(packet.clone());
+            s.update(packet);
+            s.exited(false, true, Some(0), None);
+            let mut expected = vec!["第 3 跳　已落地　分数 12　蓄力 505 ms"];
+            if award_state == "resuming" {
+                expected.push("正在恢复，重新确认游戏画面。");
+            }
+            expected.push("控制端要求停止");
+            assert_eq!(s.logs, expected);
+        }
     }
 
     #[test]
