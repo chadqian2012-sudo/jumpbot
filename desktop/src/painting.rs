@@ -4571,7 +4571,11 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
                 if aw > 0 {
                     total_w += key_action_gap + aw;
                 }
-                item_metrics.push((key, size, cap_w, action, aw));
+                // Capital runs in custom chords can carry kerning (e.g. the LT in ALT).
+                let plain = p.key.split('+').all(|part| {
+                    part.bytes().skip(1).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                });
+                item_metrics.push((key, size, cap_w, action, aw, plain));
             }
             let mut x = (r.right - total_w).max(r.left);
             let cap_h = s
@@ -4596,7 +4600,7 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
 
             let old = SelectObject(mem, s.fonts.keycap);
             SetBkMode(mem, TRANSPARENT as i32);
-            for (idx, (key, size, cap_w, action, aw)) in item_metrics.into_iter().enumerate() {
+            for (idx, (key, size, cap_w, action, aw, plain)) in item_metrics.into_iter().enumerate() {
                 if idx > 0 {
                     let d_cx = x + sep_w / 2;
                     let d_cy = cap_y + cap_h / 2;
@@ -4619,18 +4623,21 @@ pub unsafe fn shortcuts_bar(hwnd: HWND, dc: HDC) {
                 if cap_w > 4 && cap_h > 4 {
                     fill(mem, rect(cap_r.left + 1, cap_r.top + 1, cap_w - 3, 1), cap_spec);
                 }
-                // The cap already fits the measured key. It needs no second layout pass.
-                SetTextColor(mem, c.ink);
-                ExtTextOutW(
-                    mem,
-                    x + (cap_w - size.cx) / 2,
-                    cap_y + (cap_h - size.cy) / 2,
-                    ETO_CLIPPED,
-                    &cap_r,
-                    key.as_ptr(),
-                    (key.len() - 1) as u32,
-                    null(),
-                );
+                if plain {
+                    SetTextColor(mem, c.ink);
+                    ExtTextOutW(
+                        mem,
+                        x + (cap_w - size.cx) / 2,
+                        cap_y + (cap_h - size.cy) / 2,
+                        ETO_CLIPPED,
+                        &cap_r,
+                        key.as_ptr(),
+                        (key.len() - 1) as u32,
+                        null(),
+                    );
+                } else {
+                    label_wide(mem, cap_r, s.fonts.keycap, c.ink, &key, DT_CENTER);
+                }
                 x += cap_w;
                 if aw > 0 {
                     x += key_action_gap;
@@ -4918,7 +4925,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
         GetClientRect(hwnd, &mut r);
         let mut buf = [0u16; 128];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
-        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let text = &buf[..=n.max(0) as usize];
         let (bg, border, left_bar, fg) = s.current_phase_colors();
         let slide_t = if s.motion {
             s.phase_slide.value.clamp(0.0, 1.0)
@@ -5081,7 +5088,7 @@ pub unsafe fn phase_badge(hwnd: HWND, dc: HDC) {
                 (br.bottom - br.top).max(1),
             );
             let fg_fade = lerp_color(bg, fg, 0.45 + 0.55 * slide_t);
-            label(mem, tr, s.fonts.strong, fg_fade, &text, DT_CENTER);
+            label_wide(mem, tr, s.fonts.strong, fg_fade, text, DT_CENTER);
         });
     });
 }
