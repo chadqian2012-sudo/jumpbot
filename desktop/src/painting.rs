@@ -4363,41 +4363,27 @@ fn downsample_2x_row_scalar(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
 #[target_feature(enable = "avx2")]
 unsafe fn downsample_2x_row_avx2(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
     use std::arch::x86_64::*;
-    let w = dst.len();
-    let mask_rb = _mm256_set1_epi32(0x00ff_00ffu32 as i32);
-    let mask_g = _mm256_set1_epi32(0x0000_00ff);
-    let two_rb = _mm256_set1_epi32(0x0002_0002);
-    let two_g = _mm256_set1_epi32(2);
-    let even_idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
-    let mut x = 0usize;
-    while x + 4 <= w {
-        let x2 = 2 * x;
-        let a = _mm256_loadu_si256(r0.as_ptr().add(x2).cast());
-        let b = _mm256_loadu_si256(r1.as_ptr().add(x2).cast());
-
-        let rb_v = _mm256_add_epi16(_mm256_and_si256(a, mask_rb), _mm256_and_si256(b, mask_rb));
-        let rb_swap = _mm256_shuffle_epi32::<0b10_11_00_01>(rb_v);
-        let rb_sum = _mm256_add_epi16(_mm256_add_epi16(rb_v, rb_swap), two_rb);
-        let rb = _mm256_and_si256(_mm256_srli_epi16::<2>(rb_sum), mask_rb);
-
-        let ga = _mm256_and_si256(_mm256_srli_epi32::<8>(a), mask_g);
-        let gb = _mm256_and_si256(_mm256_srli_epi32::<8>(b), mask_g);
-        let g_v = _mm256_add_epi32(ga, gb);
-        let g_swap = _mm256_shuffle_epi32::<0b10_11_00_01>(g_v);
-        let g = _mm256_slli_epi32::<8>(_mm256_srli_epi32::<2>(_mm256_add_epi32(
-            _mm256_add_epi32(g_v, g_swap),
-            two_g,
-        )));
-
-        let combined = _mm256_or_si256(rb, g);
-        let packed = _mm256_permutevar8x32_epi32(combined, even_idx);
-        _mm_storeu_si128(
-            dst.as_mut_ptr().add(x).cast(),
-            _mm256_castsi256_si128(packed),
-        );
-        x += 4;
+    // Pair neighboring B, G and R bytes. The two ignored alpha bytes contribute zero.
+    let pairs = _mm256_setr_epi8(
+        0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1,
+        0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1,
+    );
+    let sum = |src: *const u32| {
+        let pixels = _mm256_loadu_si256(src.cast());
+        _mm256_maddubs_epi16(_mm256_shuffle_epi8(pixels, pairs), _mm256_set1_epi8(1))
+    };
+    let average = |i: usize| {
+        let total = _mm256_add_epi16(sum(r0.as_ptr().add(i)), sum(r1.as_ptr().add(i)));
+        _mm256_srli_epi16::<2>(_mm256_add_epi16(total, _mm256_set1_epi16(2)))
+    };
+    let mut x = 0;
+    while x + 8 <= dst.len() {
+        let packed = _mm256_packus_epi16(average(2 * x), average(2 * x + 8));
+        let pixels = _mm256_permute4x64_epi64::<0xd8>(packed);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(x).cast(), pixels);
+        x += 8;
     }
-    if x < w {
+    if x < dst.len() {
         downsample_2x_row_scalar(&r0[2 * x..], &r1[2 * x..], &mut dst[x..]);
     }
 }
@@ -4580,7 +4566,6 @@ impl DiagramBuffer {
         bloom_strength: f32,
         stage_alert: bool,
     ) {
-        let sw = px_w * 2;
         let key = BackdropKey {
             w: px_w,
             h: px_h,
@@ -4591,10 +4576,9 @@ impl DiagramBuffer {
             self.build_static_backdrop_1x(px_w, px_h, c, stage_alert);
         }
 
-        let stride = self.ss.w as usize;
         let w_u = px_w as usize;
         let h_u = px_h as usize;
-        let sw_u = sw as usize;
+        let stride = self.ss.w as usize;
         let is_dark = is_dark_colors(c);
         let (br, bg, bb) = if is_dark {
             colorref_to_dib_rgb(rgb(0x1b1916))
@@ -4615,64 +4599,58 @@ impl DiagramBuffer {
             .max(if is_dark { 0.22 } else { 0.16 });
         let bloom_peak = ((if is_dark { 42.0 } else { 28.0 }) * eff_bloom).round() as i32;
 
-        let bloom_cx = (pawn_fx * px_w as f32).round() as i64;
-        let bloom_cy = (pawn_fy * px_h as f32).round() as i64;
+        let bloom_cx = (pawn_fx * px_w as f32).round() as i32;
+        let bloom_cy = (pawn_fy * px_h as f32).round() as i32;
         let bloom_rx = (px_w as f32 * 0.18).max(6.0);
         let bloom_ry = (px_h as f32 * 0.20).max(6.0);
-        let bloom_inv_rx2 = ((256.0 * 65536.0) / (bloom_rx * bloom_rx)).round().max(1.0) as i64;
-        let bloom_inv_ry2 = ((256.0 * 65536.0) / (bloom_ry * bloom_ry)).round().max(1.0) as i64;
-        let bloom_rx_i = bloom_rx.ceil() as i64;
-        let bloom_ry_i = bloom_ry.ceil() as i64;
+        let bloom_inv_rx2 = ((256.0 * 65536.0) / (bloom_rx * bloom_rx)).round().max(1.0) as i32;
+        let bloom_inv_ry2 = ((256.0 * 65536.0) / (bloom_ry * bloom_ry)).round().max(1.0) as i32;
+        let bloom_rx_i = bloom_rx.ceil() as i32;
+        let bloom_ry_i = bloom_ry.ceil() as i32;
 
-        let by0 = (bloom_cy - bloom_ry_i).clamp(0, px_h as i64) as usize;
-        let by1 = (bloom_cy + bloom_ry_i + 1).clamp(0, px_h as i64) as usize;
-        let bx0 = (bloom_cx - bloom_rx_i).clamp(0, px_w as i64) as usize;
-        let bx1 = (bloom_cx + bloom_rx_i + 1).clamp(0, px_w as i64) as usize;
-        let apply_bloom = bloom_peak > 0 && bx0 < bx1 && by0 < by1;
+        let by0 = (bloom_cy - bloom_ry_i).clamp(0, px_h) as usize;
+        let by1 = (bloom_cy + bloom_ry_i + 1).clamp(0, px_h) as usize;
+        let bx0 = (bloom_cx - bloom_rx_i).clamp(0, px_w) as usize;
+        let bx1 = (bloom_cx + bloom_rx_i + 1).clamp(0, px_w) as usize;
+        // Both palettes leave room for the peak tint in each channel, so a signed
+        // RGB offset can be added to each pixel without carrying into its neighbor.
+        let light = std::array::from_fn::<_, 257, _>(|u2| {
+            let f = 256 - u2 as i32;
+            let bw = (((f * f) >> 8) * bloom_peak) >> 8;
+            let dr = (dr_b * bw + 128) >> 8;
+            let dg = (dg_b * bw + 128) >> 8;
+            let db = (db_b * bw + 128) >> 8;
+            (dr << 16) + (dg << 8) + db
+        });
 
-        for y in 0..h_u {
-            let src = &self.backdrop_1x[y * w_u..(y + 1) * w_u];
-            let dst0 = std::slice::from_raw_parts_mut(self.ss.bits.add((2 * y) * stride), sw_u);
-            let dst1 =
-                std::slice::from_raw_parts_mut(self.ss.bits.add((2 * y + 1) * stride), sw_u);
-
-            if apply_bloom && y >= by0 && y < by1 {
-                if bx0 > 0 {
-                    expand_2x_row(&src[..bx0], &mut dst0[..2 * bx0], &mut dst1[..2 * bx0]);
+        let pixels = std::slice::from_raw_parts_mut(self.ss.bits, 2 * stride * h_u);
+        let rows = self.backdrop_1x.chunks_exact(w_u).zip(pixels.chunks_exact_mut(2 * stride));
+        for (y, (src, pair)) in rows.enumerate() {
+            let (dst0, dst1) = pair.split_at_mut(stride);
+            if (by0..by1).contains(&y) {
+                expand_2x_row(&src[..bx0], &mut dst0[..2 * bx0], &mut dst1[..2 * bx0]);
+                let dy = y as i32 - bloom_cy;
+                let y2 = dy * dy * bloom_inv_ry2;
+                let (top, _) = dst0[2 * bx0..2 * bx1].as_chunks_mut::<2>();
+                let (bottom, _) = dst1[2 * bx0..2 * bx1].as_chunks_mut::<2>();
+                for (i, (&px, (a, b))) in src[bx0..bx1]
+                    .iter()
+                    .zip(top.iter_mut().zip(bottom))
+                    .enumerate()
+                {
+                    let dx = (bx0 + i) as i32 - bloom_cx;
+                    let u2 = (dx * dx * bloom_inv_rx2 + y2) >> 16;
+                    let lit = px.wrapping_add_signed(light[u2.min(256) as usize]);
+                    *a = [lit; 2];
+                    *b = [lit; 2];
                 }
-                let dy_b = y as i64 - bloom_cy;
-                let by_term = dy_b * dy_b * bloom_inv_ry2;
-                let mut x = bx0;
-                while x < bx1 {
-                    let mut px = *src.get_unchecked(x);
-                    let dx_b = x as i64 - bloom_cx;
-                    let b_u2 = ((dx_b * dx_b * bloom_inv_rx2 + by_term) >> 16) as i32;
-                    if b_u2 < 256 {
-                        let f = 256 - b_u2;
-                        let bw = (((f * f) >> 8) * bloom_peak) >> 8;
-                        let rr = (((px >> 16) & 0xff) as i32 + ((dr_b * bw + 128) >> 8))
-                            .clamp(0, 255) as u32;
-                        let gg = (((px >> 8) & 0xff) as i32 + ((dg_b * bw + 128) >> 8))
-                            .clamp(0, 255) as u32;
-                        let bb_u = ((px & 0xff) as i32 + ((db_b * bw + 128) >> 8))
-                            .clamp(0, 255) as u32;
-                        px = (rr << 16) | (gg << 8) | bb_u;
-                    }
-                    let x2 = 2 * x;
-                    *dst0.get_unchecked_mut(x2) = px;
-                    *dst0.get_unchecked_mut(x2 + 1) = px;
-                    *dst1.get_unchecked_mut(x2) = px;
-                    *dst1.get_unchecked_mut(x2 + 1) = px;
-                    x += 1;
-                }
-                if bx1 < w_u {
-                    expand_2x_row(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
-                }
+                expand_2x_row(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
             } else {
                 expand_2x_row(src, dst0, dst1);
             }
         }
     }
+
     unsafe fn downsample_2x(&mut self) {
         let (w, h) = (self.out.w as usize, self.out.h as usize);
         let ss_stride = self.ss.w as usize;
