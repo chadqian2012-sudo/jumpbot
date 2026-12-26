@@ -824,13 +824,11 @@ pub(crate) fn export_diag_bundle(
     let before_png = dir.join(format!("{stem}_diag_before.png"));
     let json_path = dir.join(format!("{stem}_diag.json"));
 
-    let annotated_before = annotate_before_frame(before, report)?;
-    annotated_before.write(&before_png)?;
+    annotate_before_frame(before, report)?.write(&before_png)?;
 
     let after_png = if let Some(af) = after {
         let path = dir.join(format!("{stem}_diag_after.png"));
-        let annotated_after = annotate_after_frame(af, report)?;
-        annotated_after.write(&path)?;
+        annotate_after_frame(af, report)?.write(&path)?;
         Some(path)
     } else {
         None
