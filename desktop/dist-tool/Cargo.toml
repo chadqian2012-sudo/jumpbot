@@ -1,6 +1,6 @@
 [package]
 name = "jumpbot-dist"
-version = "2.0.3-rc.4"
+version = "2.0.3-rc.5"
 edition = "2021"
 publish = false
 
