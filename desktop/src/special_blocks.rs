@@ -1630,7 +1630,7 @@ fn detect_music_box(
 ) -> Option<SpecialRefinement> {
     const MIN_WIDTH: usize = 20;
     const MIN_HEIGHT: usize = 16;
-    let [x0, y0, width, height] = clamp_roi(frame, chosen.bbox)?;
+    let [x0, y0, width, height] = chosen.bbox.map(|v| v as usize);
     if width < MIN_WIDTH || height < MIN_HEIGHT {
         return None;
     }
@@ -1688,9 +1688,9 @@ fn detect_music_box(
             .then_some((0.75 + (pink_frac + gold_frac).min(0.24)).clamp(0.0, 0.99))
     };
 
-    let confidence = signature(false)?;
-    // A merged component can borrow either colour from another platform.
+    // A merged component can borrow colours. Check the smaller face first.
     signature(true)?;
+    let confidence = signature(false)?;
     Some(SpecialRefinement {
         obscured: false,
         kind: SpecialKind::MusicBox,
