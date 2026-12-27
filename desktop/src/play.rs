@@ -278,10 +278,10 @@ impl Game<'_> {
         }
         let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
-        let (width, height) = (w.width(), w.height());
-        let visible = match CaptureRows::native(self.c, width, height) {
-            None if self.raw_scratch.bgr.capacity() >= width * height * 3 => &mut self.raw_scratch,
-            _ => &mut Frame::default(),
+        let visible = if self.raw_scratch.bgr.capacity() >= w.width() * w.height() * 3 {
+            &mut self.raw_scratch
+        } else {
+            &mut Frame::default()
         };
         if !matches!(self.capturer.capture_into(w, self.mode, visible), Ok(true)) {
             return None;
