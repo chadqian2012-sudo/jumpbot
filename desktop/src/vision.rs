@@ -4346,14 +4346,6 @@ impl Vision {
         self.detect_frame_into(frame, true, outline_cleaned, out)
     }
 
-    pub(crate) fn detect_piece_only_with_outline_cleaned(
-        &mut self,
-        frame: &Frame,
-        outline_cleaned: bool,
-    ) -> Result<Detection, String> {
-        self.detect_frame(frame, false, outline_cleaned)
-    }
-
     fn detect_frame(
         &mut self,
         frame: &Frame,
