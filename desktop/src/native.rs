@@ -80,7 +80,6 @@ pub enum Id {
 }
 use Id::*;
 const ROW_ROLLERS: [Id; 4] = [Jumps, Hit, Land, Elapsed];
-const SCALE_EPSILON: f32 = 1e-4;
 const IDS: &[(Id, &str)] = &[
     (Theme, "theme"),
     (Phase, "phase"),
@@ -465,19 +464,50 @@ unsafe fn post_coalesced_wake(parent: HWND) {
     }
 }
 
-unsafe fn dismiss_fade_surface() {
-    if let Some(surf) = FADE_SURFACE.with_borrow_mut(Option::take) {
-        // Keep the owned window stable for UI Automation. Release the bitmap between fades.
-        ShowWindow(surf.overlay, SW_HIDE);
-        let style = GetWindowLongW(surf.overlay, GWL_EXSTYLE);
-        SetWindowLongW(surf.overlay, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+unsafe fn dismiss_fade_surface() -> Option<FadeSurface> {
+    let surf = FADE_SURFACE.take()?;
+    let overlay = surf.overlay;
+    ShowWindow(overlay, SW_HIDE);
+    let style = GetWindowLongW(overlay, GWL_EXSTYLE);
+    SetWindowLongW(overlay, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+    Some(surf)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn set_opaque_alpha_avx2(pixels: &mut [u32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let mut ptr = pixels.as_mut_ptr().cast::<__m256i>();
+    let chunks = pixels.len() / 8;
+    for _ in 0..chunks {
+        let v = _mm256_loadu_si256(ptr);
+        _mm256_storeu_si256(ptr, _mm256_or_si256(v, alpha));
+        ptr = ptr.add(1);
+    }
+    for px in &mut pixels[chunks * 8..] {
+        *px |= 0xFF00_0000;
+    }
+}
+
+fn set_opaque_alpha(pixels: &mut [u32]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { set_opaque_alpha_avx2(pixels) };
+        return;
+    }
+    for px in pixels {
+        *px |= 0xFF00_0000;
     }
 }
 
 /// Renders only the dirty expanding annulus `[r_min, r_max]` into `dst` (top-down 32-bit
 /// premultiplied BGRA) with a quintic feathered edge and warm luminous amber wavefront ring.
-/// Uses integer `dist_sq` bounds + slice `.fill(0)` / `copy_from_slice` fast paths so only the
-/// narrow feathered wavefront band runs `sqrt`/`smootherstep`.
+/// Returns the tight bounding `RECT` of all modified pixels for `UpdateLayeredWindowIndirect`.
 #[allow(clippy::too_many_arguments)]
 fn render_reveal_band(
     dst: &mut [u32],
@@ -492,18 +522,32 @@ fn render_reveal_band(
     feather_half: f32,
     ring_half: f32,
     rim_glow: f32,
-) {
+) -> Option<RECT> {
     if w <= 0 || h <= 0 {
-        return;
+        return None;
     }
     let count = (w as usize).saturating_mul(h as usize);
     if dst.len() < count {
-        return;
+        return None;
     }
+    let w_usize = w as usize;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0;
+    let mut max_y = 0;
     // The radius only grows. Restore just the previous feathered band.
     let mut offset = 0;
     for span in bands.drain(..) {
         let end = offset + span.len();
+        if !span.is_empty() {
+            let y = (span.start / w_usize) as i32;
+            let x0 = (span.start % w_usize) as i32;
+            let x1 = x0 + span.len() as i32;
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x1);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y + 1);
+        }
         dst[span].copy_from_slice(&saved[offset..end]);
         offset = end;
     }
@@ -536,7 +580,7 @@ fn render_reveal_band(
         let dx_outer = (keep_sq - dy2).sqrt().ceil() as i32;
         let lx0 = (cx - dx_outer).max(0);
         let rx1 = (cx + dx_outer + 1).min(w);
-        let row_off = (y as usize) * (w as usize);
+        let row_off = (y as usize) * w_usize;
 
         let spans: [(i32, i32); 2] = if dy2 < r_min_sq {
             let dx_inner = (r_min_sq - dy2).sqrt().floor() as i32;
@@ -557,6 +601,10 @@ fn render_reveal_band(
             if mid0 >= mid1 {
                 continue;
             }
+            min_x = min_x.min(mid0);
+            max_x = max_x.max(mid1);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y + 1);
             // Fast path: carve out fully-cleared inner portion with SIMD slice .fill(0).
             let blend_spans: [(i32, i32); 2] = if let Some((cl0, cl1)) = clear_span {
                 let c0 = cl0.clamp(mid0, mid1);
@@ -636,6 +684,12 @@ fn render_reveal_band(
             }
         }
     }
+    (min_x < max_x && min_y < max_y).then_some(RECT {
+        left: min_x.max(0),
+        top: min_y.max(0),
+        right: max_x.min(w),
+        bottom: max_y.min(h),
+    })
 }
 
 unsafe fn ledger_metrics(list: HWND) -> (usize, i32, i32, f32) {
@@ -1088,6 +1142,7 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
             SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             return 1;
         }
+        let space = wp == VK_SPACE as usize;
         match msg {
             WM_MOUSEMOVE => {
                 let x = lp as i16 as i32;
@@ -1162,12 +1217,15 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 wake = true;
                 refresh_surface_hover_on_leave(parent);
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // Only the initial keydown starts an action. Repeats belong to the same press.
+            WM_KEYDOWN if id == Primary && space && lp & (1 << 30) != 0 => return 0,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_KEYDOWN if msg != WM_KEYDOWN || space => {
                 if id == Theme {
-                    let x = lp as i16 as i32;
-                    let mut cr = RECT::default();
-                    GetClientRect(h, &mut cr);
-                    THEME_SEGMENT.set(Some(x >= (cr.right - cr.left) / 2));
+                    THEME_SEGMENT.set((msg != WM_KEYDOWN).then(|| {
+                        let mut cr = RECT::default();
+                        GetClientRect(h, &mut cr);
+                        lp as i16 as i32 >= (cr.right - cr.left) / 2
+                    }));
                 }
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
@@ -1182,8 +1240,8 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
                 InvalidateRect(h, null(), 0);
                 wake = true;
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KILLFOCUS => {
-                let release_impulse = msg == WM_LBUTTONUP;
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KILLFOCUS | WM_KEYUP if msg != WM_KEYUP || space => {
+                let release_impulse = matches!(msg, WM_LBUTTONUP | WM_KEYUP);
                 SCENE.with_borrow_mut(|slot| {
                     if let Some(s) = slot {
                         let anim = s.buttons.entry(id).or_default();
@@ -1203,41 +1261,6 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
             }
             WM_SETFOCUS => {
                 InvalidateRect(h, null(), 0);
-            }
-            WM_KEYDOWN if wp == VK_SPACE as usize => {
-                if id == Theme {
-                    THEME_SEGMENT.set(None);
-                }
-                SCENE.with_borrow_mut(|slot| {
-                    if let Some(s) = slot {
-                        let anim = s.buttons.entry(id).or_default();
-                        if s.motion {
-                            anim.press.set_target(1.0);
-                        } else {
-                            anim.press.snap(1.0);
-                        }
-                    }
-                });
-                InvalidateRect(h, null(), 0);
-                wake = true;
-            }
-            WM_KEYUP if wp == VK_SPACE as usize => {
-                SCENE.with_borrow_mut(|slot| {
-                    if let Some(s) = slot {
-                        let anim = s.buttons.entry(id).or_default();
-                        let was_pressed = anim.press.target > 0.5;
-                        if s.motion {
-                            anim.press.set_target(0.0);
-                            if was_pressed {
-                                anim.press.impulse(-2.2);
-                            }
-                        } else {
-                            anim.press.snap(0.0);
-                        }
-                    }
-                });
-                InvalidateRect(h, null(), 0);
-                wake = true;
             }
             _ => {}
         }
@@ -1273,11 +1296,12 @@ unsafe extern "system" fn control_wndproc(h: HWND, msg: u32, wp: usize, lp: isiz
 }
 
 unsafe extern "system" fn fade_wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    let inactive = || FADE_SURFACE.with_borrow(Option::is_none);
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_ERASEBKGND => 1,
         WM_WINDOWPOSCHANGING if lp != 0 => {
-            if FADE_SURFACE.with_borrow(Option::is_none) {
+            if inactive() {
                 let pos = &mut *(lp as *mut WINDOWPOS);
                 pos.flags &= !SWP_SHOWWINDOW;
                 pos.flags |= SWP_HIDEWINDOW;
@@ -1286,7 +1310,7 @@ unsafe extern "system" fn fade_wndproc(h: HWND, msg: u32, wp: usize, lp: isize) 
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_SHOWWINDOW if wp != 0 => {
-            if FADE_SURFACE.with_borrow(Option::is_none) {
+            if inactive() {
                 SetWindowPos(
                     h,
                     null_mut(),
@@ -1320,7 +1344,8 @@ unsafe fn end_drag(hwnd: HWND) {
     let settled = SCENE.with_borrow_mut(|s| {
         let s = s.as_mut()?;
         let (d, _) = s.drag.take()?;
-        let need_font_snap = (s.font_scale - s.layout.scale).abs() > SCALE_EPSILON;
+        let need_font_snap =
+            painting::font_pixel_heights_differ(s.font_scale, s.layout.scale);
         let was_fast = std::mem::replace(&mut s.fast_resize, need_font_snap);
         Some((
             s.layout.pixels(s.layout.band(d)),
@@ -1365,7 +1390,7 @@ unsafe fn place_controls_region(
     let mut moved_len = 0usize;
     for &(id, _) in IDS {
         let child = GetDlgItem(hwnd, id as i32);
-        if fonts_changed {
+        if fonts_changed && matches!(id, Window | Empty | Backend | Daemon | Ledger) {
             let font = SCENE.with_borrow(|s| s.as_ref().unwrap().fonts.control(id));
             SendMessageW(child, WM_SETFONT, font as usize, 0);
             if id == Backend {
@@ -1690,7 +1715,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: usize, lp: isize) -> is
                 && GetDlgItem(h, id as i32) == lp as HWND
                 && IsWindowEnabled(lp as HWND) != 0
             {
-                PostMessageW(h, ACTION, id, lp);
+                // Queue the displayed action, not a toggle evaluated after the next worker update.
+                let action = if id == Primary as usize {
+                    GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) as usize
+                } else {
+                    0
+                };
+                PostMessageW(h, ACTION, id | (action << 16), lp);
             } else if id == Backend as usize && matches!(code, 7 | 8) && lp != 0 {
                 // CBN_DROPDOWN (7) / CBN_CLOSEUP (8): smoothly flip chevron & active border.
                 let target = if code == 7 { 1.0 } else { 0.0 };
@@ -1844,19 +1875,19 @@ struct SyncResult {
 }
 
 unsafe fn present_dirty(hwnd: HWND, res: SyncResult, dwm_ok: &mut bool) {
-    let SyncResult { parent_dirty, dirty_controls, diagram_dirty, .. } = res;
-    if (!parent_dirty && dirty_controls == 0) || IsIconic(hwnd) != 0 {
-        return;
-    }
-    if diagram_dirty
-        && *dwm_ok
-        && !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.drag.is_some() || s.fast_resize))
-        && IsWindowVisible(hwnd) != 0
-    {
-        // Render the stage before waiting for vblank so the paint can reuse it.
-        painting::prewarm_diagram(hwnd);
-        *dwm_ok = DwmFlush() == 0;
-    }
+  let SyncResult { parent_dirty, dirty_controls, diagram_dirty, .. } = res;
+  if (!parent_dirty && dirty_controls == 0) || IsIconic(hwnd) != 0 {
+      return;
+  }
+  if diagram_dirty
+      && *dwm_ok
+      && !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.drag.is_some() || s.fast_resize))
+      && IsWindowVisible(hwnd) != 0
+  {
+      // Render the stage before waiting for vblank so the paint can reuse it.
+      painting::prewarm_diagram(hwnd);
+      *dwm_ok = DwmFlush() == 0;
+  }
     if parent_dirty {
         UpdateWindow(hwnd);
     }
@@ -1882,6 +1913,8 @@ struct Fade {
     feather_half: f32,
     ring_half: f32,
     prev_r: f32,
+    needs_bg_paint: bool,
+    bg_wait_frames: u8,
 }
 
 impl Fade {
@@ -1901,7 +1934,7 @@ impl Fade {
             let size = SIZE { cx: surf.image.w, cy: surf.image.h };
             let count = size.cx as usize * size.cy as usize;
             let dst = std::slice::from_raw_parts_mut(surf.image.bits, count);
-            render_reveal_band(
+            let dirty = render_reveal_band(
                 dst,
                 &mut surf.saved,
                 &mut surf.bands,
@@ -1915,31 +1948,61 @@ impl Fade {
                 self.ring_half,
                 rim_glow,
             );
-            Some((surf.overlay, surf.image.dc, size))
+            Some((surf.overlay, surf.image.dc, size, dirty))
         });
         // Window messages from the upload can query FADE_SURFACE synchronously.
-        let Some((overlay, dc, size)) = frame else {
+        let Some((overlay, dc, size, dirty)) = frame else {
             return false;
         };
         self.prev_r = r;
-        !upload || present_fade(overlay, dc, size, &self.screen_pt)
+        if !upload {
+            return true;
+        }
+        let Some(dirty_rect) = dirty else {
+            return true;
+        };
+        present_fade(overlay, dc, size, &self.screen_pt, Some(&dirty_rect))
     }
 }
 
-unsafe fn present_fade(overlay: HWND, dc: HDC, size: SIZE, pos: &POINT) -> bool {
+unsafe fn present_fade(
+    overlay: HWND,
+    dc: HDC,
+    size: SIZE,
+    pos: &POINT,
+    dirty: Option<&RECT>,
+) -> bool {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    let src_pt = POINT::default();
+    if let Some(dirty_rect) = dirty {
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: null_mut(),
+            pptDst: pos,
+            psize: &size,
+            hdcSrc: dc,
+            pptSrc: &src_pt,
+            crKey: 0,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: dirty_rect,
+        };
+        if UpdateLayeredWindowIndirect(overlay, &info) != 0 {
+            return true;
+        }
+    }
     UpdateLayeredWindow(
         overlay,
         null_mut(),
         pos,
         &size,
         dc,
-        &POINT::default(),
+        &src_pt,
         0,
         &blend,
         ULW_ALPHA,
@@ -2409,12 +2472,12 @@ impl View {
             EnableWindow(h, on as i32);
         }
     }
-    unsafe fn end_fade(&mut self) {
+    unsafe fn end_fade(&mut self) -> Option<FadeSurface> {
         self.fade = None;
-        dismiss_fade_surface();
+        dismiss_fade_surface()
     }
     unsafe fn start_fade(&mut self, origin: Option<bool>) {
-        self.end_fade();
+        let previous = self.end_fade();
         if !self.motion || IsIconic(self.hwnd) != 0 {
             return;
         }
@@ -2443,7 +2506,11 @@ impl View {
         if fallback_dc.is_null() {
             return;
         }
-        let mut image = painting::Surface::default();
+        let (mut image, mut saved, mut bands) = previous
+            .map(|s| (s.image, s.saved, s.bands))
+            .unwrap_or_default();
+        saved.clear();
+        bands.clear();
         let ready = image.ensure(fallback_dc, w, h);
         let captured = ready
             && ((IsWindowVisible(self.hwnd) != 0
@@ -2456,9 +2523,7 @@ impl View {
         GdiFlush();
         let count = (w as usize).saturating_mul(h as usize);
         let dst_slice = std::slice::from_raw_parts_mut(image.bits, count);
-        for px in dst_slice {
-            *px |= 0xFF00_0000;
-        }
+        set_opaque_alpha(dst_slice);
 
         let mut pt = POINT { x: 0, y: 0 };
         ClientToScreen(self.hwnd, &mut pt);
@@ -2484,7 +2549,7 @@ impl View {
         }
         let style = GetWindowLongW(overlay, GWL_EXSTYLE);
         SetWindowLongW(overlay, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
-        if !present_fade(overlay, image.dc, SIZE { cx: w, cy: h }, &pt) {
+        if !present_fade(overlay, image.dc, SIZE { cx: w, cy: h }, &pt, None) {
             SetWindowLongW(overlay, GWL_EXSTYLE, style);
             return;
         }
@@ -2492,13 +2557,15 @@ impl View {
         let feather_half = 16.0 * sc;
         let ring_half = 12.0 * sc;
         // The wave starts near the top right. Reserve one width and height of feathering.
-        let strip = (w as usize + h as usize) * (2.0 * feather_half).ceil() as usize;
+        let strip = ((w as usize + h as usize) * (2.0 * feather_half).ceil() as usize).min(count);
+        saved.reserve_exact(strip);
+        bands.reserve_exact(2 * h as usize);
         FADE_SURFACE.with_borrow_mut(|slot| {
             *slot = Some(FadeSurface {
                 overlay,
                 image,
-                saved: Vec::with_capacity(strip.min(count)),
-                bands: Vec::with_capacity(2 * h as usize),
+                saved,
+                bands,
             });
         });
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
@@ -2520,6 +2587,8 @@ impl View {
             feather_half,
             ring_half,
             prev_r: start_r,
+            needs_bg_paint: false,
+            bg_wait_frames: 0,
         });
     }
     unsafe fn settle(&mut self) {
@@ -2610,7 +2679,7 @@ impl View {
             let layout = Layout::new(r.right, r.bottom, dpi, top_px, ratios, stretch);
             let colors = Colors::new(self.dark);
             let old_fonts = if let Some(s) = slot {
-                let changed = (s.font_scale - layout.scale).abs() > SCALE_EPSILON;
+                let changed = painting::font_pixel_heights_differ(s.font_scale, layout.scale);
                 s.layout = layout;
                 s.colors = colors;
                 s.log_size = self.log_size;
@@ -3012,7 +3081,7 @@ impl View {
                             next_ratios,
                             next_stretch,
                         );
-                        if (next.scale - sc.font_scale).abs() > SCALE_EPSILON {
+                        if painting::font_pixel_heights_differ(sc.font_scale, next.scale) {
                             old_fonts = Some(std::mem::replace(
                                 &mut sc.fonts,
                                 Fonts::new(next, self.log_size),
@@ -3899,9 +3968,31 @@ impl View {
         let mut end_fade = false;
         if let Some(fade) = &mut self.fade {
             let alive = FADE_SURFACE.with_borrow(Option::is_some);
-            let elapsed = self.clock.elapsed_since(fade.start_ticks);
-            if !alive || !self.motion || !fade.step(elapsed, true) {
+            if !alive || !self.motion {
                 end_fade = true;
+            } else if fade.needs_bg_paint {
+                // Allow async WM_PAINT behind the 100% opaque overlay to finish before
+                // opening the wavefront, then re-stamp t = 0 for a hitch-free frame 1.
+                let pending = GetUpdateRect(self.hwnd, null_mut(), 0) != 0;
+                if pending && fade.bg_wait_frames < 2 {
+                    fade.bg_wait_frames += 1;
+                } else {
+                    fade.needs_bg_paint = false;
+                    let t0 = QpcClock::now_ticks();
+                    fade.start_ticks = t0;
+                    self.clock.reset_to(t0);
+                    self.transition = now;
+                    SCENE.with_borrow_mut(|slot| {
+                        if let Some(sc) = slot {
+                            sc.transition = now;
+                        }
+                    });
+                }
+            } else {
+                let elapsed = self.clock.elapsed_since(fade.start_ticks);
+                if !fade.step(elapsed, true) {
+                    end_fade = true;
+                }
             }
         }
         if end_fade {
@@ -3929,7 +4020,13 @@ impl View {
         ) {
             dirty_controls |= id_bit(Theme);
         }
-        if self.text(Primary, s.primary_label()) {
+        let (action, label) = s.primary_action();
+        if self.text(Primary, label) {
+            self.end_fade();
+            // A held pointer or space bar belongs to the previous command.
+            self.send(Primary, WM_CANCELMODE, 0, 0);
+            self.send(Primary, BM_SETSTATE, 0, 0);
+            SetWindowLongPtrW(self.child(Primary), GWLP_USERDATA, action as isize);
             dirty_controls |= id_bit(Primary);
         }
         self.enabled(Primary, s.primary_enabled());
@@ -4301,7 +4398,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
             }
             match (msg.hwnd == hwnd, msg.message) {
                 (true, ACTION) if !host.closing => {
-                    let Some(id) = Id::from_raw(msg.wParam) else {
+                    let Some(id) = Id::from_raw(msg.wParam & 0xffff) else {
                         return false;
                     };
                     if v.child(id) != msg.lParam as HWND || IsWindowEnabled(v.child(id)) == 0 {
@@ -4320,6 +4417,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                             let index = v.send(Backend, CB_GETCURSEL, 0, 0) as usize;
                             if index < BACKENDS.len() {
                                 host.primary(
+                                    msg.wParam >> 16,
                                     index,
                                     v.send(Daemon, BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
                                 );
@@ -4374,21 +4472,16 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                                 hwnd,
                                 null(),
                                 null_mut(),
-                                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                                RDW_INVALIDATE | RDW_ALLCHILDREN,
                             );
-                            // Re-stamp reveal start & frame clock AFTER synchronous redraw so
-                            // frame 1 always starts at t = 0 with zero dropped frames.
+                            // Paint the new theme asynchronously behind the 100% opaque overlay;
+                            // sync_step will re-stamp t = 0 right before opening r > 0.
                             let t0 = QpcClock::now_ticks();
                             if let Some(fade) = v.fade.as_mut() {
                                 fade.start_ticks = t0;
+                                fade.needs_bg_paint = true;
+                                fade.bg_wait_frames = 0;
                             }
-                            let now = Instant::now();
-                            v.transition = now;
-                            SCENE.with_borrow_mut(|slot| {
-                                if let Some(s) = slot {
-                                    s.transition = now;
-                                }
-                            });
                             v.clock.reset_to(t0);
                         }
                         _ => {}
@@ -4478,8 +4571,8 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                         let mut scaled_to = None;
                         let board = SCENE.with_borrow_mut(|slot| {
                             let s = slot.as_mut()?;
-                            need_font_snap = (s.font_scale - s.layout.scale).abs() > SCALE_EPSILON;
-                            if (v.last_scale - s.layout.scale).abs() > SCALE_EPSILON {
+                            need_font_snap = painting::font_pixel_heights_differ(s.font_scale, s.layout.scale);
+                            if v.last_scale != s.layout.scale {
                                 scaled_to = Some(s.layout.scale);
                             }
                             let was_fast = s.fast_resize;
@@ -4605,9 +4698,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 hires.set(false);
-                if !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize))
-                    || IsIconic(hwnd) != 0
-                {
+                if IsIconic(hwnd) != 0 || !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize)) {
                     painting::idle();
                 }
                 let got = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -4629,12 +4720,6 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     let res = v.sync(&host.ui);
                     animating = res.mode;
                     present_dirty(hwnd, res, &mut dwm_ok);
-                    if msg.hwnd == hwnd
-                        && msg.message == ACTION
-                        && matches!(Id::from_raw(msg.wParam), Some(Primary | Check))
-                    {
-                        last_poll = Instant::now();
-                    }
                 }
             }
         }
@@ -4899,15 +4984,33 @@ mod tests {
             assert!(r <= a && g <= a && b <= a, "invalid premultiplied pixel: {px:#010x}");
         }
 
-        // Incremental multi-frame expansion must match a single full-frame pass bit-for-bit.
+        // Incremental multi-frame expansion must match a single full-frame pass bit-for-bit,
+        // and its returned dirty RECT must cover every modified pixel.
         let mut inc = src.clone();
         let (mut saved, mut bands) = (Vec::new(), Vec::new());
         let mut prev_r = -28.0_f32;
         for step in 1..=12 {
             let next_r = -28.0 + step as f32 * 14.0;
-            render_reveal_band(
+            let before = inc.clone();
+            let dirty = render_reveal_band(
                 &mut inc, &mut saved, &mut bands, w, h, 80, 60, prev_r, next_r, 16.0, 12.0, 0.72,
             );
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) as usize;
+                    if inc[idx] != before[idx] {
+                        let dr = dirty.expect("dirty rect must exist when pixels changed");
+                        assert!(
+                            x >= dr.left && x < dr.right && y >= dr.top && y < dr.bottom,
+                            "modified pixel ({x},{y}) outside dirty rect ({},{},{},{})",
+                            dr.left,
+                            dr.top,
+                            dr.right,
+                            dr.bottom
+                        );
+                    }
+                }
+            }
             let mut full = src.clone();
             render_reveal_band(
                 &mut full, &mut Vec::new(), &mut Vec::new(), w, h, 80, 60, -28.0, next_r, 16.0, 12.0, 0.72,
@@ -4915,6 +5018,12 @@ mod tests {
             assert_eq!(inc, full, "incremental annulus reveal must match full pass bit-for-bit");
             prev_r = next_r;
         }
+
+        // Verify AVX2 + scalar-tail opaque alpha helper matches scalar bit-for-bit.
+        let mut px_buf: Vec<u32> = (0..37u32).map(|i| i * 0x0011_0703).collect();
+        let expected: Vec<u32> = px_buf.iter().map(|&p| p | 0xFF00_0000).collect();
+        set_opaque_alpha(&mut px_buf);
+        assert_eq!(px_buf, expected);
     }
 
     #[test]

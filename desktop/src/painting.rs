@@ -8,9 +8,9 @@ use crate::{
     },
     motion::{
         breath_wave, button_label_crossfade, charge_coil, cylinder_shade_factor, ease_out_cubic,
-        impact_ring_curve, platform_rise_curve, ribbon_retract_alpha, roller_handoff_alpha,
-        rubber_band, safe_powf, scroll_rubber_band, smootherstep, spring_curve,
-        volume_squash_scale, Roller, Slot, Spring, Spring2D,
+        hover_lift_px, impact_ring_curve, platform_rise_curve, ribbon_retract_alpha,
+        roller_handoff_alpha, rubber_band, safe_powf, scroll_rubber_band, smootherstep,
+        spring_curve, volume_squash_scale, Roller, Slot, Spring, Spring2D,
     },
     native::{wide, Id},
 };
@@ -517,6 +517,15 @@ impl Layout {
         self.pixels(b)
     }
 }
+/// Include all selectable log sizes and the combo row so later edits can reuse the scale.
+pub fn font_pixel_heights_differ(a: f32, b: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return true;
+    }
+    let px_at = |h: i32, s: f32| (h as f32 * s).round() as i32;
+    (10..=21).chain([28, 34, 42]).any(|h| px_at(h, a) != px_at(h, b))
+}
+
 pub struct Fonts {
     pub body: HFONT,
     pub log: HFONT,
@@ -1234,11 +1243,11 @@ impl Scene {
                 hdr_shadow,
             );
             let pill_bg = c.chip;
-            let pill_border = lerp_color(
-                c.rule,
-                amber,
-                if self.primary_live { 0.72 } else { 0.42 },
-            );
+            let pill_border = if self.primary_live {
+                lerp_color(c.rule, amber, 0.72)
+            } else {
+                lerp_color(c.rule, c.muted, 0.35)
+            };
             chamfered_polygon(dc, pill_r, pill_cut, pill_bg, pill_border);
             if pill_w > 4 && pill_h > 6 {
                 fill(
@@ -1274,7 +1283,7 @@ impl Scene {
                 SetDCBrushColor(dc, dot_col);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
             } else {
-                let rest_dot = lerp_color(pill_bg, amber, 0.65);
+                let rest_dot = lerp_color(pill_bg, c.muted, 0.65);
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
                 SetDCPenColor(dc, rest_dot);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
@@ -4595,6 +4604,11 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
     downsample_2x_row_scalar(r0, r1, dst);
 }
 
+/// Pre-aligned stage capacity so `ss` (2x) is 1024-aligned width, 512-aligned height (min 1024x512).
+fn grow_capacity_stage(w: i32, h: i32) -> (i32, i32) {
+    ((w + 511) & !511, (h + 255) & !255)
+}
+
 impl DiagramBuffer {
     fn release_scratch(&mut self) {
         self.ss = Surface::default();
@@ -4607,8 +4621,8 @@ impl DiagramBuffer {
         self.prewarmed_frame = None;
         let area_req = (w as i64) * (h as i64);
         let area_cap = (self.out.w as i64) * (self.out.h as i64);
-        let (cw, ch) = if w > self.out.w || h > self.out.h || area_req * 2 < area_cap {
-            ((w + 127) & !127, (h + 127) & !127)
+        let (cw, ch) = if w > self.out.w || h > self.out.h || area_req * 4 < area_cap {
+            grow_capacity_stage(w, h)
         } else {
             (self.out.w, self.out.h)
         };
@@ -5481,8 +5495,10 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     .round()
                     .clamp(0.0, 2.0) as i32
             };
-            let lift_px = if !zoom && en > 0.25 {
-                (lift_f * 1.0).round() as i32
+            let lift_px = if en > 0.25 && !(is_seg_left || is_seg_right) {
+                hover_lift_px(hover, press_pos, s.layout.scale)
+                    .round()
+                    .clamp(-1.0, if zoom { 1.0 } else { 2.0 }) as i32
             } else {
                 0
             };
@@ -6882,8 +6898,9 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
                 0
             };
             let shrink = (press * s.layout.px(1) as f32).round() as i32 - pop;
+            let opt_y = s.layout.px(1);
             let bx = (r.left + s.layout.px(3) + shrink).max(r.left + 1);
-            let by = (r.top + (r.bottom - r.top - box_sz) / 2 + shrink).max(r.top + 1);
+            let by = (r.top + (r.bottom - r.top - box_sz) / 2 - opt_y + shrink).max(r.top + 1);
             let sz = (box_sz - 2 * shrink).max(8);
             let box_r = rect(bx, by, sz, sz);
             // Warm hover halo around checkbox when hovered.
@@ -6959,7 +6976,7 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
             let tx = bx + sz + s.layout.px(9);
             let tr = rect(
                 tx,
-                r.top,
+                (r.top - opt_y).max(r.top - 1),
                 (r.right - tx - s.layout.px(4)).max(1),
                 (r.bottom - r.top).max(1),
             );
@@ -7061,7 +7078,13 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             } else {
                 (hover.max(open_t) * (1.0 - press)).clamp(0.0, 1.0)
             };
-            let lift_px = (lift_f * 1.0).round() as i32;
+            let lift_px = if disabled {
+                0
+            } else {
+                hover_lift_px(hover.max(open_t), press, s.layout.scale)
+                    .round()
+                    .clamp(-1.0, 2.0) as i32
+            };
             let rest_drop = 1;
             let br = RECT {
                 left: r.left,
@@ -8222,28 +8245,43 @@ mod tests {
         let sc = l.bounds(Id::Shortcuts);
         assert_eq!((sc.top, sc.bottom - sc.top), (95, 30));
 
+        // font_pixel_heights_differ skips redundant Fonts::new when rounded pixel sizes match.
+        assert!(!font_pixel_heights_differ(1.0, 1.005));
+        assert!(font_pixel_heights_differ(1.0, 1.5));
+        assert!(font_pixel_heights_differ(1133.0 / 860.0, 1134.0 / 860.0));
+        assert!(font_pixel_heights_differ(1151.0 / 860.0, 1152.0 / 860.0));
+        assert!(font_pixel_heights_differ(f32::NAN, 1.0));
+
+        // grow_capacity_stage aligns 2x ss to 1024x512 min and keeps 1200x830 -> 1440x860 -> 1080p-150% in one bucket.
+        assert_eq!(grow_capacity_stage(350, 180), (512, 256));
+        assert_eq!(grow_capacity_stage(620, 270), (1024, 512));
+        assert_eq!(grow_capacity_stage(762, 311), (1024, 512));
+        assert_eq!(grow_capacity_stage(1004, 327), (1024, 512));
+
         unsafe {
             let screen = GetDC(null_mut());
             assert!(!screen.is_null());
             let mut db = DiagramBuffer::default();
-            assert!(db.ensure(screen, 530, 218).is_some());
+            assert!(db.ensure(screen, 620, 270).is_some());
             let (cap_w0, cap_h0) = (db.out.w, db.out.h);
             let bits0 = db.out.bits;
-            assert!(cap_w0 >= 530 && cap_h0 >= 218 && cap_w0 % 128 == 0 && cap_h0 % 128 == 0);
-            assert_eq!((db.out_w, db.out_h), (530, 218));
+            assert_eq!((cap_w0, cap_h0), (1024, 512));
+            assert_eq!((db.ss.w, db.ss.h), (2048, 1024));
+            assert_eq!((db.out_w, db.out_h), (620, 270));
 
-            // Small resize deltas within headroom must reuse existing DIBs with 0 reallocs.
-            assert!(db.ensure(screen, 545, 230).is_some());
-            assert_eq!(db.out.bits, bits0, "small grow within headroom must not reallocate DIB");
-            assert_eq!((db.out_w, db.out_h), (545, 230));
+            // Resizing 1200x830 -> 1440x860 -> 1920x1080@150% must reuse the exact same DIBs (0 reallocs).
+            assert!(db.ensure(screen, 762, 311).is_some());
+            assert_eq!(db.out.bits, bits0, "1200x830 -> 1440x860 must not reallocate DIB");
+            assert!(db.ensure(screen, 1004, 327).is_some());
+            assert_eq!(db.out.bits, bits0, "1440x860 -> 1080p-150% must not reallocate DIB");
+
             db.release_scratch();
-            assert!(db.ensure(screen, 500, 200).is_some());
-            assert_eq!(db.out.bits, bits0, "moderate shrink (>50% area) must reuse DIB");
+            assert!(db.ensure(screen, 762, 311).is_some());
+            assert_eq!(db.out.bits, bits0);
 
-            // Large shrink dropping active area < 50% of capacity shrinks cleanly.
-            assert!(db.ensure(screen, 240, 120).is_some());
-            assert!(db.out.w <= cap_w0 && db.out.h <= cap_h0);
-            assert!((db.out.w, db.out.h) != (cap_w0, cap_h0));
+            // Large shrink dropping active area < 25% of capacity shrinks cleanly to min bucket.
+            assert!(db.ensure(screen, 320, 160).is_some());
+            assert_eq!((db.out.w, db.out.h), (512, 256));
             ReleaseDC(null_mut(), screen);
         }
     }

@@ -5,7 +5,7 @@ mod motion;
 mod native;
 mod painting;
 
-use console::{Console, Mode};
+use console::{Console, Mode, PrimaryAction};
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -190,16 +190,17 @@ impl Host {
             Err(e) => self.ui.notice = e.to_string(),
         }
     }
-    fn primary(&mut self, index: usize, daemon: bool) {
-        if self.closing || !self.ui.primary_enabled() {
+    fn primary(&mut self, requested: usize, index: usize, daemon: bool) {
+        let (action, _) = self.ui.primary_action();
+        if !self.ui.primary_enabled() || requested != action as usize {
             return;
         }
-        if self.ui.mode == Mode::Idle {
+        if action == PrimaryAction::Start {
             self.start(index, daemon, false);
             return;
         }
         if let Some(session) = &mut self.session {
-            let command = if self.ui.phase == "paused" {
+            let command = if action == PrimaryAction::Resume {
                 b"resume\n".as_slice()
             } else {
                 b"pause\n"
