@@ -66,7 +66,7 @@ fn monotonic_seconds() -> Option<f64> {
 fn publish_status(dir: &Path, status: &Value) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, status)?;
+    file.write_all(&serde_json::to_vec(status)?)?;
     file.flush()?;
     file.persist(dir.join("status.json"))?;
     Ok(())
