@@ -33,6 +33,14 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, String>;
 
+// A one-pixel window change should not double the image buffers.
+fn resize_plane<T: Copy>(plane: &mut Vec<T>, n: usize, value: T) {
+    if n > plane.capacity() {
+        plane.reserve_exact(n - plane.len() + plane.len() / 64);
+    }
+    plane.resize(n, value);
+}
+
 #[derive(Clone, Default)]
 pub struct Frame {
     pub width: usize,
