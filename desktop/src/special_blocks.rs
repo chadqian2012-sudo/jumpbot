@@ -346,8 +346,10 @@ fn detect_silver_pillar(
     // Resampling can join the rim to a vertical wall through a one- or
     // two-pixel fringe. Separate those slivers before labelling the rings.
     for row in mask.chunks_exact_mut(rw) {
-        for run in row.split_mut(|&v| v == 0).filter(|run| run.len() <= 2) {
-            run.fill(0);
+        for run in row.chunk_by_mut(|&a, &b| (a == 0) == (b == 0)) {
+            if run.len() <= 2 {
+                run.fill(0);
+            }
         }
     }
 
