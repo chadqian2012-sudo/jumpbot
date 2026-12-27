@@ -301,11 +301,11 @@ impl Game<'_> {
         }
         let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
-        let visible = if self.raw_scratch.bgr.capacity() >= w.width() * w.height() * 3 {
-            &mut self.raw_scratch
-        } else {
-            &mut Frame::default()
-        };
+        let mut temp = Frame::default();
+        let visible = [&mut self.raw_scratch, &mut self.frame_scratch]
+            .into_iter()
+            .find(|f| f.bgr.capacity() >= w.width() * w.height() * 3)
+            .unwrap_or(&mut temp);
         if !matches!(self.capturer.capture_into(w, self.mode, visible), Ok(true)) {
             return None;
         }
