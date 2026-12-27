@@ -1014,34 +1014,44 @@ fn detect_convenience_store(
     let (sx, sy) = scale_factors(frame, cfg);
     let s_area = sx * sy;
 
-    let mut red_mask = vec![0u8; rw * rh];
-    let mut yel_mask = vec![0u8; rw * rh];
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let mut red_mask = Vec::new();
+    let mut yel_mask = Vec::new();
     let (mut red_cnt, mut yel_cnt) = (0usize, 0usize);
-
     for ly in 0..rh {
         let y = ry0 + ly;
         let bg_y = row_bg_at(frame, bg, y);
-        for lx in 0..rw {
-            let x = rx0 + lx;
-            let p = bgr_at(frame, x, y);
+        for (lx, &p) in pixels[y * frame.width + rx0..][..rw].iter().enumerate() {
             let [b, g, r] = p.map(i32::from);
-            if r <= b + 25 || bg_dist(p, bg_y) < 15 {
+            let dr = r - b;
+            if dr <= 25 {
                 continue;
             }
-            let (h, s, v, _) = bgr_to_hsv(p);
-            if (h <= 14 || h >= 165)
-                && s >= 110
-                && v >= 75
-                && r > g + 50
-                && r > b + 55
-                && b * 10 <= r * 5
-            {
-                red_mask[ly * rw + lx] = 255;
-                red_cnt += 1;
-            } else if (15..=35).contains(&h) && s >= 75 && v >= 95 && g > b + 15 {
-                yel_mask[ly * rw + lx] = 255;
-                yel_cnt += 1;
+            // Cross-multiply the truncated hue in bgr_to_hsv. H = 15 splits
+            // red from yellow. Negative hue truncates towards zero.
+            let dg = g - b;
+            let (mask, count) = if 2 * dg < dr {
+                // Blue at most half the red maximum already guarantees S >= 128.
+                if r < 75 || r <= g + 50 || dr <= 55 || 2 * b > r || 30 * dg <= -16 * (r - g) {
+                    continue;
+                }
+                (&mut red_mask, &mut red_cnt)
+            } else {
+                let v = r.max(g);
+                // H <= 35 on the green side and rounded S >= 75.
+                if v < 95 || dg <= 15 || 30 * dr < 25 * dg || 255 * (v - b) + v / 2 < 75 * v {
+                    continue;
+                }
+                (&mut yel_mask, &mut yel_cnt)
+            };
+            if bg_dist(p, bg_y) < 15 {
+                continue;
             }
+            if mask.is_empty() {
+                *mask = vec![0u8; rw * rh];
+            }
+            mask[ly * rw + lx] = 255;
+            *count += 1;
         }
     }
 
