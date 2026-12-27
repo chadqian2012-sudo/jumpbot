@@ -276,10 +276,6 @@ impl Mask {
         }
     }
 
-    fn trim(&mut self) {
-        self.trim_rows(0, self.height);
-    }
-
     fn active_rows(&self) -> Option<(usize, usize)> {
         let stride = self.stride;
         if stride == 0 || self.height == 0 {
@@ -297,9 +293,9 @@ impl Mask {
         Some((first, last + 1))
     }
 
-    fn invert(&mut self) {
-        self.bits.iter_mut().for_each(|word| *word = !*word);
-        self.trim();
+    fn invert(&mut self, lo: usize, hi: usize) {
+        self.bits[lo * self.stride..hi * self.stride].iter_mut().for_each(|word| *word = !*word);
+        self.trim_rows(lo, hi);
     }
 
     /// Grow a square by Chebyshev distance, doubling the covered interval at each pass.
@@ -422,12 +418,15 @@ impl Mask {
     }
 
     fn erode_with(&mut self, radius: usize, scratch: &mut Vec<u64>) {
-        if self.is_empty() {
+        let Some((first, end)) = self.active_rows() else {
             return;
-        }
-        self.invert();
+        };
+        // One empty row on each side supplies the nearest background for every column.
+        let lo = first.saturating_sub(1);
+        let hi = (end + 1).min(self.height);
+        self.invert(lo, hi);
         self.grow_with(radius, scratch);
-        self.invert();
+        self.invert(lo.saturating_sub(radius), hi.saturating_add(radius).min(self.height));
     }
 
     #[cfg(test)]
@@ -630,7 +629,7 @@ impl Mask {
         }
         // An exterior contour includes enclosed holes. The eight-connected
         // foreground has a four-connected background, including at diagonals.
-        self.invert();
+        self.invert(0, self.height);
         self.label_runs::<true>(false, &mut scratch.spans, &mut scratch.parents);
         scratch.exterior.clear();
         scratch.exterior.resize(scratch.parents.len(), false);
@@ -640,7 +639,7 @@ impl Mask {
             }
         }
         // Restore the foreground and fill only enclosed background spans.
-        self.invert();
+        self.invert(0, self.height);
         for span in &scratch.spans {
             if !scratch.exterior[root(&mut scratch.parents, span.id)] {
                 self.paint_span(span.y, span.x, span.end, true);
