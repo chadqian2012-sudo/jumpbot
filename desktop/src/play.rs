@@ -365,13 +365,13 @@ impl Game<'_> {
             })
         })
     }
-    fn ensure_artifact(&self, name: &str, frame: &Frame) -> Result<()> {
+    fn artifact_path(&self, name: &str) -> Result<PathBuf> {
         let dir = self.debug_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        frame.write(&dir.join(name))
+        Ok(dir.join(name))
     }
-    fn debug(&self, name: &str, f: &Frame) {
-        if let Err(e) = self.ensure_artifact(name, f) {
+    fn debug(&self, name: &str, write: impl FnOnce(PathBuf) -> Result<()>) {
+        if let Err(e) = self.artifact_path(name).and_then(write) {
             eprintln!("{e}")
         }
     }
@@ -964,14 +964,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
             } else {
                 format!("after_{:02}.png", i - 1)
             };
-            game.ensure_artifact(&name, &annotated(&f, &d))?;
+            annotated(f, &d).write_owned(&game.artifact_path(&name)?)?;
         } else {
             let name = if o.samples == 0 {
                 "probe.png".into()
             } else {
                 format!("sample_{i:03}.png")
             };
-            game.ensure_artifact(&name, &raw)?
+            raw.write_owned(&game.artifact_path(&name)?)?
         }
         if i + 1 < count {
             game.ctl.sleep(
@@ -1479,7 +1479,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
             };
             if state == ScreenState::UnknownDark && game.status["state"] != phase {
-                game.debug("last_unrecognized_dark.png", &f);
+                game.debug("last_unrecognized_dark.png", |p| f.write(&p));
             }
             game.report(phase, json!({"game_state":phase,"stop_reason":reason}));
             attempts = 0;
@@ -1579,7 +1579,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     "fail_{}.png",
                     chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
                 ),
-                &f,
+                |p| f.write(&p),
             );
             let reason = if stale {
                 "重玩后仍是上一局的画面，请确认新棋盘已出现"
@@ -1877,6 +1877,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if let Some(waited) = bonus_wait {
             landed.score_ms += waited.as_secs_f64() * 1000.;
         }
+        drop(dwell_reread);
         let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
             landed.replace_with_dead_frame(dead_frame);
             None
@@ -1895,7 +1896,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if o.save_debug {
             game.debug(
                 &format!("jump_{:04}_before.png", records.index + 1),
-                &annotated(&f, &d),
+                |p| annotated(f.clone(), &d).write_owned(&p),
             )
         }
         if landed.result == "landed" {
@@ -1943,9 +1944,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             } else {
                 outcome.result
             };
-            game.debug(&format!("{tag}_{id}_before.png"), &f);
+            game.debug(&format!("{tag}_{id}_before.png"), |p| f.write(&p));
             if let Some(after) = &landed.frame {
-                game.debug(&format!("{tag}_{id}_after.png"), after)
+                game.debug(&format!("{tag}_{id}_after.png"), |p| after.write(&p))
             }
             let diag_report = build_diag_report(
                 tag,

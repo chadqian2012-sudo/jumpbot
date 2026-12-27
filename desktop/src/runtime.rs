@@ -148,7 +148,7 @@ pub fn run() -> Result<()> {
                 println!("{row}");
                 if let Some(dir) = &o.out_dir {
                     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                    annotated(&capture, &d).write_owned(&dir.join(format!(
+                    annotated(capture, &d).write_owned(&dir.join(format!(
                         "{}_annotated.png",
                         path.file_stem().unwrap_or_default().to_string_lossy()
                     )))?;
@@ -285,12 +285,11 @@ impl<'a> JumpTiming<'a> {
     }
 }
 
-pub(crate) fn annotated(f: &Frame, d: &Detection) -> Frame {
-    let mut image = f.clone();
+pub(crate) fn annotated(mut f: Frame, d: &Detection) -> Frame {
     let mut mark = |x: i32, y: i32, color: [u8; 3]| {
         if x >= 0 && y >= 0 && (x as usize) < f.width && (y as usize) < f.height {
             let i = (y as usize * f.width + x as usize) * 3;
-            image.bgr[i..i + 3].copy_from_slice(&color)
+            f.bgr[i..i + 3].copy_from_slice(&color)
         }
     };
     let items = [
@@ -311,7 +310,7 @@ pub(crate) fn annotated(f: &Frame, d: &Detection) -> Frame {
             mark(x as i32, y as i32 + i, color)
         }
     }
-    image
+    f
 }
 fn selftest(cfg: &Config, vision: &mut Vision) -> Result<()> {
     let f = Frame {
