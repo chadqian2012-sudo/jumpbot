@@ -713,7 +713,8 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
     if parent.is_null() {
         return;
     }
-    let mut dirty_rects: Vec<RECT> = Vec::new();
+    let mut dirty_rects = [RECT::default(); 10];
+    let mut dirty_len = 0usize;
     let mut wake = false;
     SCENE.with_borrow_mut(|slot| {
         let Some(s) = slot else { return };
@@ -733,7 +734,9 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
                     s.card_hover[i].snap(target);
                 }
                 if !s.motion && (prev == Some(i) || next_card == Some(i)) {
-                    dirty_rects.extend_from_slice(&s.layout.card_frame_dirty_rects(i));
+                    let rects = s.layout.card_frame_dirty_rects(i);
+                    dirty_rects[dirty_len..dirty_len + 4].copy_from_slice(&rects);
+                    dirty_len += 4;
                 }
             }
             if s.motion {
@@ -742,16 +745,18 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
         }
         if s.hovered_metric_row != next_row {
             if let Some(old_row) = s.hovered_metric_row {
-                dirty_rects.push(s.layout.metric_row_pixels(old_row));
+                dirty_rects[dirty_len] = s.layout.metric_row_pixels(old_row);
+                dirty_len += 1;
             }
             if let Some(new_row) = next_row {
-                dirty_rects.push(s.layout.metric_row_pixels(new_row));
+                dirty_rects[dirty_len] = s.layout.metric_row_pixels(new_row);
+                dirty_len += 1;
             }
             s.hovered_metric_row = next_row;
         }
     });
-    for r in dirty_rects {
-        RedrawWindow(parent, &r, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    for r in &dirty_rects[..dirty_len] {
+        RedrawWindow(parent, r, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     if wake {
         post_coalesced_wake(parent);
@@ -1351,7 +1356,8 @@ unsafe fn place_controls_region(
     fonts_changed: bool,
     parent_dirty: Option<RECT>,
 ) {
-    let mut moved: Vec<(Id, HWND, RECT)> = Vec::with_capacity(IDS.len());
+    let mut moved_buf = [(Theme, null_mut(), RECT::default()); IDS.len()];
+    let mut moved_len = 0usize;
     for &(id, _) in IDS {
         let child = GetDlgItem(hwnd, id as i32);
         if fonts_changed {
@@ -1365,9 +1371,11 @@ unsafe fn place_controls_region(
         }
         let r = layout.bounds(id);
         if previous.is_none_or(|old| EqualRect(&old.bounds(id), &r) == 0) {
-            moved.push((id, child, r));
+            moved_buf[moved_len] = (id, child, r);
+            moved_len += 1;
         }
     }
+    let moved = &moved_buf[..moved_len];
     // Keep the same content in view when a divider or the notice changes its height.
     let ledger_tail = (!fonts_changed)
         .then(|| {
@@ -1383,7 +1391,7 @@ unsafe fn place_controls_region(
         let mut hdwp = BeginDeferWindowPos(moved.len() as i32);
         if !hdwp.is_null() {
             let mut ok = true;
-            for &(_, child, r) in &moved {
+            for &(_, child, r) in moved {
                 hdwp = DeferWindowPos(
                     hdwp,
                     child,
@@ -1404,7 +1412,7 @@ unsafe fn place_controls_region(
             }
         }
         if !batched {
-            for &(_, child, r) in &moved {
+            for &(_, child, r) in moved {
                 MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
             }
         }
@@ -1432,7 +1440,7 @@ unsafe fn place_controls_region(
         .map_or(null(), |r| r as *const RECT);
     RedrawWindow(hwnd, dirty_ptr, null_mut(), RDW_INVALIDATE | RDW_NOCHILDREN);
     let fast_resize = SCENE.with_borrow(|s| s.as_ref().is_some_and(|sc| sc.fast_resize));
-    for &(id, child, _) in &moved {
+    for &(id, child, _) in moved {
         if fast_resize {
             if IsWindowVisible(child) != 0 {
                 InvalidateRect(child, null(), 0);
@@ -1983,6 +1991,7 @@ struct View {
     log_size: i32,
     last_scale: f32,
     wide_scratch: Vec<u16>,
+    fmt_scratch: String,
     dark: bool,
     manual: bool,
     motion: bool,
@@ -2039,7 +2048,8 @@ impl View {
             log_epoch: 0,
             log_size: prefs.log_size,
             last_scale: 0.0,
-            wide_scratch: Vec::new(),
+            wide_scratch: Vec::with_capacity(64),
+            fmt_scratch: String::with_capacity(64),
             dark,
             manual: prefs.manual_theme,
             motion: system_motion(),
@@ -2238,97 +2248,71 @@ impl View {
     unsafe fn send(&self, id: Id, msg: u32, wp: usize, lp: isize) -> isize {
         SendMessageW(self.child(id), msg, wp, lp)
     }
+    unsafe fn text_fmt(&mut self, id: Id, args: std::fmt::Arguments<'_>) {
+        use std::fmt::Write;
+        let mut buf = std::mem::take(&mut self.fmt_scratch);
+        buf.clear();
+        let _ = buf.write_fmt(args);
+        self.text(id, &buf);
+        self.fmt_scratch = buf;
+    }
     unsafe fn text(&mut self, id: Id, s: &str) {
-        if self.text.get(&id).is_none_or(|old| old != s) {
-            if is_roller(id) {
-                let animate = self.motion && self.text.contains_key(&id);
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        scene.rollers.entry(id).or_default().set(s, animate);
+        let previous = self.text.get(&id).map(String::as_str);
+        if previous == Some(s) {
+            return;
+        }
+        let roller = is_roller(id);
+        if roller {
+            let animate = self.motion && previous.is_some();
+            SCENE.with_borrow_mut(|scene| {
+                if let Some(scene) = scene {
+                    scene.rollers.entry(id).or_default().set(s, animate);
+                }
+            });
+        } else if id == Phase {
+            let prev = previous.unwrap_or("");
+            SCENE.with_borrow_mut(|scene| {
+                if let Some(scene) = scene {
+                    let target_w = painting::measure_phase_pill_width(&scene.fonts, scene.layout, s);
+                    if !prev.is_empty() {
+                        prev.clone_into(&mut scene.phase_prev_text);
                     }
-                });
-                SetWindowTextW(self.child(id), wide(s).as_ptr());
-                self.text.insert(id, s.into());
-                InvalidateRect(self.child(id), null(), 0);
-                return;
-            }
-            if id == Phase {
-                let prev = self.text.get(&Phase).cloned().unwrap_or_default();
-                let had_prev = !prev.is_empty();
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        let target_w =
-                            painting::measure_phase_pill_width(&scene.fonts, scene.layout, s);
-                        if had_prev {
-                            scene.phase_prev_text = prev;
-                        }
-                        if self.motion && had_prev {
-                            scene.phase_slide.snap(0.0);
-                            scene.phase_slide.set_target(1.0);
-                            scene.phase_pill_w.set_target(target_w);
-                        } else {
-                            scene.phase_slide.snap(1.0);
-                            scene.phase_pill_w.snap(target_w);
-                        }
+                    if self.motion && !prev.is_empty() {
+                        scene.phase_slide.snap(0.0);
+                        scene.phase_slide.set_target(1.0);
+                        scene.phase_pill_w.set_target(target_w);
+                    } else {
+                        scene.phase_slide.snap(1.0);
+                        scene.phase_pill_w.snap(target_w);
                     }
-                });
-            }
-            if id == PhaseNote && self.text.contains_key(&PhaseNote) {
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        if self.motion {
-                            scene.phase_note_slide.snap(0.0);
-                            scene.phase_note_slide.set_target(1.0);
-                        } else {
-                            scene.phase_note_slide.snap(1.0);
-                        }
-                    }
-                });
-            }
-            if id == ActualBackend && self.text.contains_key(&ActualBackend) {
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        if self.motion {
-                            scene.backend_fade.snap(0.0);
-                            scene.backend_fade.set_target(1.0);
-                        } else {
-                            scene.backend_fade.snap(1.0);
-                        }
-                    }
-                });
-            }
-            if id == Kernel && self.text.contains_key(&Kernel) {
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        if self.motion {
-                            scene.kernel_fade.snap(0.0);
-                            scene.kernel_fade.set_target(1.0);
-                        } else {
-                            scene.kernel_fade.snap(1.0);
-                        }
-                    }
-                });
-            }
-            if id == Notice && !s.is_empty() {
-                SCENE.with_borrow_mut(|scene| {
-                    if let Some(scene) = scene {
-                        if self.motion {
-                            scene.notice_anim.snap(0.0);
-                            scene.notice_anim.set_target(1.0);
-                        } else {
-                            scene.notice_anim.snap(1.0);
-                        }
-                    }
-                });
-            }
-            SetWindowTextW(self.child(id), wide(s).as_ptr());
-            self.text.insert(id, s.into());
-            if matches!(
-                id,
-                Phase | PhaseNote | ActualBackend | Kernel | Notice | Shortcuts
-            ) {
-                InvalidateRect(self.child(id), null(), 0);
-            }
+                }
+            });
+        } else if matches!(id, PhaseNote | ActualBackend | Kernel | Notice) {
+            SCENE.with_borrow_mut(|slot| {
+                let Some(scene) = slot else { return };
+                let fade = match id {
+                    PhaseNote if previous.is_some() => &mut scene.phase_note_slide,
+                    ActualBackend if previous.is_some() => &mut scene.backend_fade,
+                    Kernel if previous.is_some() => &mut scene.kernel_fade,
+                    Notice if !s.is_empty() => &mut scene.notice_anim,
+                    _ => return,
+                };
+                if self.motion {
+                    fade.snap(0.0);
+                    fade.set_target(1.0);
+                } else {
+                    fade.snap(1.0);
+                }
+            });
+        }
+        self.wide_scratch.clear();
+        self.wide_scratch.extend(s.encode_utf16());
+        self.wide_scratch.push(0);
+        let child = self.child(id);
+        SetWindowTextW(child, self.wide_scratch.as_ptr());
+        s.clone_into(self.text.entry(id).or_default());
+        if roller || matches!(id, Phase | PhaseNote | ActualBackend | Kernel | Notice | Shortcuts) {
+            InvalidateRect(child, null(), 0);
         }
     }
     unsafe fn visible(&self, id: Id, show: bool) {
@@ -2669,7 +2653,7 @@ impl View {
                     card_hover: [Spring::card(0.0); 4],
                     hovered_card: None,
                     hovered_metric_row: None,
-                    metric_row_flash: [Spring::pulse(0.0); 4],
+                    metric_row_flash: [Spring::new(0.0, 0.26, 0.96); 4],
                     cadence_bars: [CadenceBar::default(); CADENCE_HISTORY_CAP],
                     cadence_len: 0,
                     cadence_seq: 0,
@@ -2812,9 +2796,15 @@ impl View {
         let list = self.child(Ledger);
         let tail = ledger_anchor(list);
         self.log_size = (self.log_size + delta).clamp(10, 20);
+        let btn_id = if delta < 0 { LogSmaller } else { LogLarger };
         let (old, font) = SCENE.with_borrow_mut(|scene| {
             let scene = scene.as_mut().unwrap();
             scene.log_size = self.log_size;
+            scene
+                .buttons
+                .entry(btn_id)
+                .or_default()
+                .trigger_flash(self.motion);
             let font = Fonts::log(scene.layout, self.log_size);
             (std::mem::replace(&mut scene.fonts.log, font), font)
         });
@@ -2825,6 +2815,7 @@ impl View {
         self.log_metrics();
         ledger_restore_scroll(list, tail);
         InvalidateRect(list, null(), 0);
+        InvalidateRect(self.child(btn_id), null(), 0);
         let allow_smaller = self.log_size > 10;
         let allow_larger = self.log_size < 20;
         if allow_smaller {
@@ -3032,14 +3023,17 @@ impl View {
             (self.last_jumps_val, next_jumps_val),
             (Some(prev), Some(next)) if next > prev
         );
-        let hit_bumped = matches!(
-            (self.last_hit_rate, next_hit_rate),
-            (Some(prev), Some(next)) if (next - prev).abs() > 0.05
-        );
-        let land_bumped = matches!(
-            (self.last_land_rate, next_land_rate),
-            (Some(prev), Some(next)) if (next - prev).abs() > 0.05
-        );
+        let had_prev_jumps = self.last_jumps_val.is_some_and(|j| j > 0);
+        let hit_bumped = had_prev_jumps
+            && matches!(
+                (self.last_hit_rate, next_hit_rate),
+                (Some(prev), Some(next)) if (next - prev).abs() > 0.05
+            );
+        let land_bumped = had_prev_jumps
+            && matches!(
+                (self.last_land_rate, next_land_rate),
+                (Some(prev), Some(next)) if (next - prev).abs() > 0.05
+            );
         self.last_score_val = next_score_val;
         self.last_jumps_val = next_jumps_val;
         self.last_hit_rate = next_hit_rate;
@@ -3077,7 +3071,8 @@ impl View {
         let mut stage_spot_moving = false;
         let mut target_size_moving = false;
         let mut dirty_dividers = [None; 3];
-        let mut dirty_card_frames: Vec<RECT> = Vec::new();
+        let mut dirty_card_frames = [RECT::default(); 16];
+        let mut dirty_card_frame_len = 0usize;
         let mut dirty_metric_rows: [Option<RECT>; 4] = [None; 4];
         let mut dirty_sparkline = None;
         let mut dirty_top_pill = None;
@@ -3648,7 +3643,10 @@ impl View {
                     } else {
                         scene.card_hover[i].snap(scene.card_hover[i].target);
                     }
-                    dirty_card_frames.extend_from_slice(&scene.layout.card_frame_dirty_rects(i));
+                    let rects = scene.layout.card_frame_dirty_rects(i);
+                    dirty_card_frames[dirty_card_frame_len..dirty_card_frame_len + 4]
+                        .copy_from_slice(&rects);
+                    dirty_card_frame_len += 4;
                     if scene.motion && !scene.card_hover[i].settled() {
                         cards_moving = true;
                     }
@@ -3746,8 +3744,8 @@ impl View {
             InvalidateRect(self.hwnd, &rect, 0);
             any_dirty = true;
         }
-        for rect in dirty_card_frames {
-            InvalidateRect(self.hwnd, &rect, 0);
+        for rect in &dirty_card_frames[..dirty_card_frame_len] {
+            InvalidateRect(self.hwnd, rect, 0);
             any_dirty = true;
         }
         for rect in dirty_metric_rows.into_iter().flatten() {
@@ -3863,22 +3861,19 @@ impl View {
             (Hit, "hit_rate"),
             (Land, "landing_rate"),
         ] {
-            let text = st[key].as_f64().map(|v| {
-                if matches!(id, Hit | Land) {
-                    format!("{v:.1}%")
-                } else {
-                    format!("{v:.0}")
-                }
-            });
-            self.text(id, text.as_deref().unwrap_or("—"));
+            match st[key].as_f64() {
+                Some(v) if matches!(id, Hit | Land) => self.text_fmt(id, format_args!("{v:.1}%")),
+                Some(v) => self.text_fmt(id, format_args!("{v:.0}")),
+                None => self.text(id, "—"),
+            }
         }
         let elapsed_sec = s.elapsed(now).map(|v| v as u64);
         if self.last_elapsed_sec != Some(elapsed_sec) {
             self.last_elapsed_sec = Some(elapsed_sec);
             match elapsed_sec {
-                Some(n) => self.text(
+                Some(n) => self.text_fmt(
                     Elapsed,
-                    &format!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
+                    format_args!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
                 ),
                 None => self.text(Elapsed, "—"),
             }
@@ -3902,22 +3897,21 @@ impl View {
                 "—"
             },
         );
-        self.text(
+        self.text_fmt(
             Shortcuts,
-            &format!(
+            format_args!(
                 "{} 暂停  /  F8 停止",
                 st["pause_hotkey"].as_str().unwrap_or("Alt+P")
             ),
         );
         self.text(Window, &s.window());
-        self.text(
-            Countdown,
-            &st["countdown_s"]
-                .as_f64()
-                .filter(|_| matches!(s.phase.as_str(), "countdown" | "resuming"))
-                .map(|v| format!("{v:.1} s"))
-                .unwrap_or_else(|| "—".into()),
-        );
+        match st["countdown_s"]
+            .as_f64()
+            .filter(|_| matches!(s.phase.as_str(), "countdown" | "resuming"))
+        {
+            Some(v) => self.text_fmt(Countdown, format_args!("{v:.1} s")),
+            None => self.text(Countdown, "—"),
+        }
         if self.log_epoch != s.log_epoch || self.log_sequence > s.log_sequence {
             self.send(Ledger, LB_RESETCONTENT, 0, 0);
             self.log_sequence = 0;

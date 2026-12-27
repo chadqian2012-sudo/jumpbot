@@ -209,11 +209,15 @@ pub(crate) fn clear_dark_board(f: &Frame, d: &Detection, cfg: &Config) -> bool {
 pub(crate) fn segments(row: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut offset = 0;
     std::iter::from_fn(move || {
+        while row[offset..].starts_with(&[0; 16]) {
+            offset += 16;
+        }
         let l = offset + row[offset..].iter().position(|v| *v != 0)?;
-        offset = row[l..]
-            .iter()
-            .position(|v| *v == 0)
-            .map_or(row.len(), |n| l + n);
+        offset = l;
+        while row[offset..].starts_with(&[row[l]; 16]) {
+            offset += 16;
+        }
+        offset += row[offset..].iter().position(|v| *v == 0).unwrap_or(row.len() - offset);
         Some((l, offset - 1))
     })
 }
@@ -904,37 +908,48 @@ fn face_center_on_mask(
         .map(|r| (r.x, r.y, r.top_width))
 }
 
-fn face_center_with_spans(
-    parts: &crate::regions::BlockRegionsRef<'_>,
+struct FaceMask<'a> {
+    parts: &'a crate::regions::BlockRegionsRef<'a>,
     id: usize,
-    stats: [i32; 5],
-    slope: f64,
-    mask: &mut Vec<u8>,
-) -> Option<FaceCenterResult> {
-    let [_, by, bw, bh, _] = stats.map(|v| v as usize);
-    let w = parts.width;
-    let needed = w * bh;
-    if mask.len() < needed {
-        mask.resize(needed, 0);
-    }
-    struct ClearOnDrop<'a> {
-        parts: &'a crate::regions::BlockRegionsRef<'a>,
-        id: usize,
-        by: usize,
-        mask: &'a mut [u8],
-    }
-    impl Drop for ClearOnDrop<'_> {
-        fn drop(&mut self) {
+    by: usize,
+    mask: &'a mut [u8],
+    shadow_stripped: bool,
+}
+
+impl Drop for FaceMask<'_> {
+    fn drop(&mut self) {
+        if self.shadow_stripped {
+            self.mask.fill(0);
+        } else {
             self.parts.fill_component(self.id, self.by, 0, self.mask);
         }
     }
-    parts.fill_component(id, by, 1, &mut mask[..needed]);
-    let guard = ClearOnDrop {
-        parts,
-        id,
-        by,
-        mask: &mut mask[..needed],
-    };
+}
+
+fn face_mask<'a>(
+    parts: &'a crate::regions::BlockRegionsRef<'a>,
+    id: usize,
+    scratch: &'a mut Vec<u8>,
+) -> FaceMask<'a> {
+    let [_, by, _, bh, _] = parts.stats[id].map(|v| v as usize);
+    let n = parts.width * bh;
+    if n > scratch.len() {
+        crate::resize_plane(scratch, n, 0);
+    }
+    let mask = &mut scratch[..n];
+    parts.fill_component(id, by, 1, mask);
+    FaceMask { parts, id, by, mask, shadow_stripped: false }
+}
+
+fn face_center_with_spans(
+    parts: &crate::regions::BlockRegionsRef<'_>,
+    id: usize,
+    slope: f64,
+    mask: &mut Vec<u8>,
+) -> Option<FaceCenterResult> {
+    let [_, by, bw, bh, _] = parts.stats[id].map(|v| v as usize);
+    let w = parts.width;
+    let guard = face_mask(parts, id, mask);
     face_center_on_mask_ext(guard.mask, w, by, bw, bh, slope, None)
 }
 
@@ -2828,36 +2843,8 @@ fn find_target(
             continue;
         }
 
-        let needed = parts.width * (bh as usize);
-        if scratch.face_mask.len() < needed {
-            scratch.face_mask.resize(needed, 0);
-        }
-        struct ClearOnDrop<'a> {
-            parts: &'a crate::regions::BlockRegionsRef<'a>,
-            id: usize,
-            by: usize,
-            mask: &'a mut [u8],
-            dirty_full: bool,
-        }
-        impl Drop for ClearOnDrop<'_> {
-            fn drop(&mut self) {
-                if self.dirty_full {
-                    self.mask.fill(0);
-                } else {
-                    self.parts.fill_component(self.id, self.by, 0, self.mask);
-                }
-            }
-        }
-        parts.fill_component(id, by as usize, 1, &mut scratch.face_mask[..needed]);
-        let mut guard = ClearOnDrop {
-            parts: &parts,
-            id,
-            by: by as usize,
-            mask: &mut scratch.face_mask[..needed],
-            dirty_full: false,
-        };
+        let mut guard = face_mask(&parts, id, scratch.face_mask);
 
-        let mut shadow_stripped = false;
         let mut bottle_shadow = false;
         if !row_bg.is_empty() {
             match strip_ground_shadow(
@@ -2883,14 +2870,13 @@ fn find_target(
                     area: narea,
                     bottle_shadow: is_bottle,
                 } => {
-                    guard.dirty_full = true;
                     bx = nbx as i32;
                     by = nby as i32;
                     bw = nbw as i32;
                     bh = nbh as i32;
                     area = narea as i32;
                     bottle_shadow = is_bottle;
-                    shadow_stripped = true;
+                    guard.shadow_stripped = true;
                 }
             }
         }
@@ -3038,7 +3024,7 @@ fn find_target(
             along,
             cross_ratio: cross / along.abs().max(1.0),
             model: face.model,
-            shadow_stripped,
+            shadow_stripped: guard.shadow_stripped,
             bottle_shadow,
         });
     }
@@ -3104,7 +3090,7 @@ fn find_target(
             {
                 return None;
             }
-            let face = face_center_with_spans(&parts, id, stats, slope, scratch.face_mask)?;
+            let face = face_center_with_spans(&parts, id, slope, scratch.face_mask)?;
             (face.model == "ellipse" && face.top_width >= low_gate * width
                 && face.top_width <= cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x
                 && reachable(face.x, face.y)).then_some(Block {
@@ -5295,7 +5281,7 @@ mod tests {
         let mut scratch = Vec::new();
         for (i, (x, y, half_height)) in diamonds.into_iter().enumerate() {
             let id = i + 1;
-            let actual = face_center_with_spans(&spans, id, spans.stats[id], 0.5774, &mut scratch)
+            let actual = face_center_with_spans(&spans, id, 0.5774, &mut scratch)
                 .map(|face| (face.x, face.y, face.top_width));
             let reference = face_center(&regions, id, regions.stats[id], 0.5774);
             let width = 2. * half_height * (1. / 0.5774);
@@ -6376,7 +6362,7 @@ mod tests {
         assert!(diag.shadow_stripped, "ground shadow should be stripped");
         assert!(
             face_mask.iter().all(|&b| b == 0),
-            "ClearOnDrop must clear shifted rows in face_mask"
+            "FaceMask must clear shifted rows in face_mask"
         );
     }
 

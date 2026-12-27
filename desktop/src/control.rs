@@ -80,6 +80,9 @@ impl State {
     fn admits(&self, g: u64, ready: bool) -> bool {
         self.generation == g && !self.pause && !self.stopped && !(ready && self.needs_resume)
     }
+    pub(crate) fn clock_running(&self) -> bool {
+        self.acknowledged.is_none() && !self.stopped
+    }
     fn paused_for(&self, now: Instant) -> Duration {
         self.paused_time
             + self
@@ -227,7 +230,7 @@ impl Controls {
     }
     pub(crate) fn acknowledge(&self) {
         let mut s = self.state();
-        if !s.stopped && s.pause && s.acknowledged.is_none() {
+        if s.pause && s.clock_running() {
             s.acknowledged = Some(Instant::now());
             s.pause_count += 1
         }
@@ -266,7 +269,7 @@ impl Controls {
             _ if s.needs_resume && phase != "waiting_window" => "resuming",
             _ => phase,
         };
-        json!({"state":phase,"alive":phase!="stopped","paused":s.pause,"landing_pause_reason":s.landing_pause_reason,"pause_count":s.pause_count,"control_generation":s.generation,"hotkey_registered":s.registered,"hotkey_error":s.error,"pause_total_s":paused.as_secs_f64(),"elapsed_running":round_start.is_some() && phase!="stopped" && s.acknowledged.is_none() && !s.stopped,"active_elapsed_s":elapsed.as_secs_f64()})
+        json!({"state":phase,"alive":phase!="stopped","paused":s.pause,"landing_pause_reason":s.landing_pause_reason,"pause_count":s.pause_count,"control_generation":s.generation,"hotkey_registered":s.registered,"hotkey_error":s.error,"pause_total_s":paused.as_secs_f64(),"elapsed_running":round_start.is_some() && phase!="stopped" && s.clock_running(),"active_elapsed_s":elapsed.as_secs_f64()})
     }
     pub(crate) fn sleep(&self, g: u64, t: Duration) {
         self.shared.wait(Some(g), t);

@@ -7,9 +7,10 @@ use crate::{
         TileSpecs, CADENCE_HISTORY_CAP, MAX_BLOCK_REL_SIZE, MIN_BLOCK_REL_SIZE,
     },
     motion::{
-        breath_wave, charge_coil, ease_out_cubic, impact_ring_curve, platform_rise_curve,
-        ribbon_retract_alpha, rubber_band, safe_powf, scroll_rubber_band, smootherstep,
-        spring_curve, volume_squash_scale, Roller, Slot, Spring, Spring2D,
+        breath_wave, charge_coil, cylinder_shade_factor, ease_out_cubic, impact_ring_curve,
+        platform_rise_curve, ribbon_retract_alpha, roller_handoff_alpha, rubber_band, safe_powf,
+        scroll_rubber_band, smootherstep, spring_curve, volume_squash_scale, Roller, Slot, Spring,
+        Spring2D,
     },
     native::{wide, Id},
 };
@@ -396,9 +397,9 @@ impl Layout {
         let right_width = self.w - self.right() - 24;
         let row_top = ml.rows_top + row_idx as i32 * ml.row_step;
         self.pixels(rect(
-            self.right() + 14,
+            self.right() + 10,
             row_top + 1,
-            (right_width - 28).max(4),
+            (right_width - 20).max(4),
             (ml.row_step - 2).max(16),
         ))
     }
@@ -410,8 +411,10 @@ impl Layout {
     }
     pub fn entry_bar_pixels(self) -> [RECT; 6] {
         let left_split = self.position(Divider::LeftRow);
+        let right_split = self.position(Divider::RightRow);
         let act = self.activity_layout();
         let right_width = self.w - self.right() - 24;
+        let act_top = right_split + 12;
         [
             self.top_stripe_pixels(),
             self.pixels(rect(24, 130, self.w - 48, 4)),
@@ -419,10 +422,10 @@ impl Layout {
             self.pixels(rect(self.right(), self.top, 80, 5)),
             self.pixels(rect(24, left_split + 12, 80, 5)),
             self.pixels(rect(
-                self.right() + 16,
-                act.rule_y - 1,
-                (right_width - 32).max(4),
-                3,
+                self.right(),
+                act_top,
+                right_width.max(4),
+                (act.rule_y + 2 - act_top).max(4),
             )),
         ]
     }
@@ -474,7 +477,7 @@ impl Layout {
         let b = match id {
             Theme => rect(w - 158, 11, 134, 32),
             Shortcuts => rect(w - 336, 91, 312, 32),
-            Notice => rect(24, 138, w - 48, 32),
+            Notice => rect(24, 140, w - 48, 30),
             Phase => logical_rect(self.status_layout().phase_badge),
             PhaseNote => logical_rect(self.status_layout().phase_note),
             Window => logical_rect(self.status_layout().window_label),
@@ -948,7 +951,7 @@ fn metric_row_bg_tint(s: &Scene, row_idx: usize) -> u32 {
         bg = lerp_color(
             bg,
             accent_amber(c),
-            (if is_dark { 0.14 } else { 0.11 }) * flash,
+            (if is_dark { 0.14 } else { 0.065 }) * flash,
         );
     }
     bg
@@ -1545,29 +1548,71 @@ impl Scene {
 
             if idx == 3 {
                 let act = l.activity_layout();
+                let act_p = if self.motion {
+                    spring_curve((entry_s - 0.135).max(0.0), 0.34, 0.86).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                // Restrained 48x2px top accent bar unifying ACTIVITY with cards 0..2 without competing.
+                let act_bar_w = (48.0 * act_p).round() as i32;
+                if act_bar_w > 0 {
+                    let act_bar_h = l.px(2).max(2);
+                    fill(
+                        dc,
+                        rect(card_px.left, card_px.top, l.px(act_bar_w), act_bar_h),
+                        lerp_color(c.rule, c.ink, if is_dark { 0.62 } else { 0.72 }),
+                    );
+                }
                 let title_px = l.pixels_logical(act.title);
                 if hits(title_px) {
                     label(dc, title_px, f.strong, c.ink, cn, DT_LEFT);
                 }
                 let sub_px = l.pixels_logical(act.subtitle);
                 if hits(sub_px) {
-                    let act_label = if self.log_count > 0 && act.subtitle.w >= 84 {
-                        format!("ACTIVITY · {}", self.log_count)
+                    let act_label = if self.log_count > 0 && act.subtitle.w >= 96 {
+                        format!("// ACTIVITY · {}", self.log_count)
                     } else {
-                        "ACTIVITY".to_owned()
+                        "// ACTIVITY".to_owned()
                     };
-                    label(dc, sub_px, f.small, c.muted, &act_label, DT_LEFT);
+                    if self.fast_resize {
+                        label(dc, sub_px, f.small, c.muted, &act_label, DT_LEFT);
+                    } else {
+                        let slash_col =
+                            lerp_color(c.muted, amber, if is_dark { 0.72 } else { 0.80 });
+                        let slash = [b'/' as u16, b'/' as u16, 0];
+                        let sz = text_size(dc, f.small, &slash);
+                        let slash_w = sz.cx.min(sub_px.right - sub_px.left).max(1);
+                        label_wide(
+                            dc,
+                            rect(sub_px.left, sub_px.top, slash_w, sub_px.bottom - sub_px.top),
+                            f.small,
+                            slash_col,
+                            &slash,
+                            DT_LEFT,
+                        );
+                        let rest_x = sub_px.left + slash_w;
+                        if rest_x < sub_px.right {
+                            label(
+                                dc,
+                                rect(
+                                    rest_x,
+                                    sub_px.top,
+                                    sub_px.right - rest_x,
+                                    sub_px.bottom - sub_px.top,
+                                ),
+                                f.small,
+                                c.muted,
+                                &act_label[2..],
+                                DT_LEFT,
+                            );
+                        }
+                    }
                 }
-                let act_p = if self.motion {
-                    spring_curve((entry_s - 0.135).max(0.0), 0.34, 0.86).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let rw = ((w - 32).max(0) as f32 * act_p).round() as i32;
+                let rw = ((w - 36).max(0) as f32 * act_p).round() as i32;
                 if rw > 0 {
                     fill(
                         dc,
-                        rect(l.px(x + 16), l.px(act.rule_y), l.px(rw), 1),
+                        rect(l.px(x + 18), l.px(act.rule_y), l.px(rw), 1),
                         c.rule,
                     );
                 }
@@ -1603,7 +1648,7 @@ impl Scene {
                     );
                 }
             }
-            draw_eyebrow(x + 17, y + 8, w - 34, 19, en);
+            draw_eyebrow(x + 18, y + 8, w - 36, 19, en);
             text(x + 16, y + 26, w - 34, 30, f.section, c.ink, cn);
             match idx {
                 0 => {
@@ -1682,33 +1727,34 @@ impl Scene {
                     if st.show_telemetry && !self.footer_telemetry.is_empty() {
                         let tel_r = l.pixels_logical(st.telemetry);
                         if hits(tel_r) {
-                            let wtext = wide(&self.footer_telemetry);
-                            let sz = text_size(dc, f.small, &wtext);
-                            let pad_r = l.px(2);
-                            let max_w = (tel_r.right - tel_r.left - pad_r).max(8);
-                            let dot_r = l.px(2).max(1);
-                            let dot_gap = l.px(6).max(4);
-                            if sz.cx + dot_gap + dot_r * 2 <= max_w {
-                                let d_cx = tel_r.right - pad_r - sz.cx - dot_gap;
-                                let d_cy = (tel_r.top + tel_r.bottom) / 2;
-                                let dot_col = if self.stage_alert { alert_col } else { amber };
-                                SetDCPenColor(dc, dot_col);
-                                SetDCBrushColor(dc, dot_col);
-                                Ellipse(
-                                    dc,
-                                    d_cx - dot_r,
-                                    d_cy - dot_r,
-                                    d_cx + dot_r + 1,
-                                    d_cy + dot_r + 1,
-                                );
-                            }
-                            let tr = RECT {
-                                left: tel_r.left,
-                                top: tel_r.top,
-                                right: (tel_r.right - pad_r).max(tel_r.left + 1),
-                                bottom: tel_r.bottom,
-                            };
-                            label_wide(dc, tr, f.small, c.muted, &wtext, DT_RIGHT);
+                            with_wide_scratch(&self.footer_telemetry, |wtext| {
+                                let sz = text_size(dc, f.small, wtext);
+                                let pad_r = l.px(2);
+                                let max_w = (tel_r.right - tel_r.left - pad_r).max(8);
+                                let dot_r = l.px(2).max(1);
+                                let dot_gap = l.px(6).max(4);
+                                if sz.cx + dot_gap + dot_r * 2 <= max_w {
+                                    let d_cx = tel_r.right - pad_r - sz.cx - dot_gap;
+                                    let d_cy = (tel_r.top + tel_r.bottom) / 2;
+                                    let dot_col = if self.stage_alert { alert_col } else { amber };
+                                    SetDCPenColor(dc, dot_col);
+                                    SetDCBrushColor(dc, dot_col);
+                                    Ellipse(
+                                        dc,
+                                        d_cx - dot_r,
+                                        d_cy - dot_r,
+                                        d_cx + dot_r + 1,
+                                        d_cy + dot_r + 1,
+                                    );
+                                }
+                                let tr = RECT {
+                                    left: tel_r.left,
+                                    top: tel_r.top,
+                                    right: (tel_r.right - pad_r).max(tel_r.left + 1),
+                                    bottom: tel_r.bottom,
+                                };
+                                label_wide(dc, tr, f.small, c.muted, wtext, DT_RIGHT);
+                            });
                         }
                     }
                 }
@@ -1897,11 +1943,13 @@ impl Scene {
                             let pip_alpha =
                                 (if self.hovered_metric_row == Some(i) { 0.55 } else { 0.0_f32 })
                                     .max(0.85 * rf);
-                            fill(
-                                dc,
-                                rect(row_bg_r.left, pip_y, l.px(2).max(2), pip_h),
-                                lerp_color(row_tint, amber, pip_alpha),
-                            );
+                            if pip_alpha > 0.06 {
+                                fill(
+                                    dc,
+                                    rect(row_bg_r.left, pip_y, l.px(2).max(2), pip_h),
+                                    lerp_color(row_tint, amber, pip_alpha),
+                                );
+                            }
                         }
                         let row_r = rect(
                             row_left,
@@ -2464,9 +2512,18 @@ impl Scene {
         let amber_accent = accent_amber(c);
         let stage_floor = if is_dark { rgb(0x1b1916) } else { rgb(0xf4f0e5) };
         let shadow_ink = if is_dark { rgb(0x070605) } else { rgb(0x4c4539) };
-        let pt = |x: f32, y: f32| POINT {
-            x: ((bounds.left as f32 + x) * scale).round() as i32,
-            y: ((bounds.top as f32 + y) * scale).round() as i32,
+        let pt_f = |x: f32, y: f32| {
+            (
+                (bounds.left as f32 + x) * scale,
+                (bounds.top as f32 + y) * scale,
+            )
+        };
+        let pt = |x: f32, y: f32| {
+            let (px, py) = pt_f(x, y);
+            POINT {
+                x: px.round() as i32,
+                y: py.round() as i32,
+            }
         };
         let ground = |along: f32| {
             (
@@ -2912,46 +2969,40 @@ impl Scene {
                         pt(x + dr * 1.02, y + b_depth + dr_y * 1.02),
                         base_ring_col,
                     );
-                    face(
-                        &[
-                            pt(x - dr, y),
-                            pt(x - dr, y + b_depth),
-                            pt(x + dr, y + b_depth),
-                            pt(x + dr, y),
-                        ],
-                        col_left,
+                    // Smooth studio-lit cylindrical wall strips conforming to the elliptical base arc.
+                    let strips: usize = if self.fast_resize { 3 } else { 7 };
+                    let spec_target = lerp_color(
+                        col_top,
+                        rgb(0xfffdf8),
+                        (if is_dark { 0.12 } else { 0.30 }) * (1.0 - fade),
                     );
-                    face(
-                        &[
-                            pt(x + dr * 0.12, y),
-                            pt(x + dr * 0.12, y + b_depth),
-                            pt(x + dr, y + b_depth),
-                            pt(x + dr, y),
-                        ],
-                        col_right,
-                    );
-                    if !self.fast_resize {
-                        let spec_band = lerp_color(col_left, col_top, 0.62);
+                    let spec_gain = if is_dark { 0.52 } else { 0.62 };
+                    for i in 0..strips {
+                        let t0 = -std::f32::consts::PI
+                            + std::f32::consts::PI * (i as f32 / strips as f32);
+                        let t1 = -std::f32::consts::PI
+                            + std::f32::consts::PI * ((i + 1) as f32 / strips as f32);
+                        let tm = 0.5 * (t0 + t1);
+                        let (diff, spec) = cylinder_shade_factor(tm);
+                        let wall_col = lerp_color(col_right, col_left, diff);
+                        let strip_col = lerp_color(wall_col, spec_target, spec * spec_gain);
+                        let x0 = x + dr * t0.cos();
+                        let xm = x + dr * tm.cos();
+                        let x1 = x + dr * t1.cos();
+                        let y0_b = y + b_depth - dr_y * t0.sin();
+                        let ym_b = y + b_depth - dr_y * tm.sin();
+                        let y1_b = y + b_depth - dr_y * t1.sin();
                         face(
                             &[
-                                pt(x - dr * 0.72, y),
-                                pt(x - dr * 0.72, y + b_depth),
-                                pt(x - dr * 0.34, y + b_depth),
-                                pt(x - dr * 0.34, y),
+                                pt(x0, y),
+                                pt(x1, y),
+                                pt(x1, y1_b),
+                                pt(xm, ym_b),
+                                pt(x0, y0_b),
                             ],
-                            spec_band,
+                            strip_col,
                         );
                     }
-                    oval(
-                        pt(x - dr, y + b_depth - dr_y),
-                        pt(x + dr, y + b_depth + dr_y),
-                        col_right,
-                    );
-                    oval(
-                        pt(x - dr * 0.72, y + b_depth - dr_y * 0.85),
-                        pt(x + dr * 0.12, y + b_depth + dr_y * 0.95),
-                        col_left,
-                    );
                     oval(pt(x - dr, y - dr_y), pt(x + dr, y + dr_y), col_top);
                     if !self.fast_resize {
                         SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -3190,7 +3241,11 @@ impl Scene {
                 let ret_col = lerp_color(
                     col_top,
                     amber_accent,
-                    (0.38 + 0.38 * charge_t) * (1.0 - fade),
+                    (if is_dark {
+                        0.54 + 0.34 * charge_t
+                    } else {
+                        0.44 + 0.38 * charge_t
+                    }) * (1.0 - fade),
                 );
                 match shape {
                     BlockShape::Round => {
@@ -3209,6 +3264,16 @@ impl Scene {
                                 pt(x + inlay_rx, y + inlay_ry),
                                 well_col,
                             );
+                            if !is_dark {
+                                // Crisp front-lip inner catchlight bevel in light theme.
+                                stroke_ellipse(
+                                    x,
+                                    y + 0.65,
+                                    inlay_rx * 0.95,
+                                    lerp_color(col_top, rgb(0xffffff), 0.78 * (1.0 - fade)),
+                                    1,
+                                );
+                            }
                             stroke_ellipse(
                                 x,
                                 y,
@@ -3216,7 +3281,7 @@ impl Scene {
                                 lerp_color(
                                     col_top,
                                     if is_dark { shadow_ink } else { rim_outline },
-                                    (if is_dark { 0.44 } else { 0.45 }) * (1.0 - fade),
+                                    (if is_dark { 0.44 } else { 0.48 }) * (1.0 - fade),
                                 ),
                                 1,
                             );
@@ -3288,7 +3353,7 @@ impl Scene {
                                 lerp_color(
                                     col_top,
                                     rgb(0xffffff),
-                                    (if is_dark { 0.26 } else { 0.72 }) * (1.0 - fade),
+                                    (if is_dark { 0.26 } else { 0.82 }) * (1.0 - fade),
                                 ),
                             );
                             MoveToEx(dc, i_l.x, i_l.y, null_mut());
@@ -3435,7 +3500,7 @@ impl Scene {
                 let samples = [
                     160u64, 149, 138, 127, 116, 105, 94, 83, 72, 61, 50, 39, 28, 18, 9, 0,
                 ];
-                let mut pts_ribbon = [POINT::default(); RIBBON_N];
+                let mut pts_ribbon = [(0.0_f32, 0.0_f32); RIBBON_N];
                 for (idx, ms) in samples.into_iter().enumerate() {
                     let past = if ms == 0 {
                         pose
@@ -3444,43 +3509,36 @@ impl Scene {
                     };
                     let past_along = past.camera + past.along - pose.camera;
                     let (gx, gy) = ground(past_along);
-                    pts_ribbon[idx] = pt(gx, gy - past.lift * h);
+                    pts_ribbon[idx] = pt_f(gx, gy - past.lift * h);
                 }
-                for pass in 0..2 {
-                    for idx in 1..RIBBON_N {
-                        let prev = pts_ribbon[idx - 1];
-                        let p = pts_ribbon[idx];
-                        let frac = idx as f32 / (RIBBON_N - 1) as f32;
-                        let f2 = safe_powf(frac, 1.80);
-                        let (col, thick) = if pass == 0 {
-                            (
-                                lerp_color(stage_floor, amber_accent, 0.42 * f2),
-                                ((aa_stroke as f32) * (1.65 + 2.80 * frac)).round().max(2.0)
-                                    as i32,
-                            )
-                        } else {
-                            let core_target = lerp_color(
-                                amber_accent,
-                                rgb(0xfff6dc),
-                                0.38 * frac * frac,
-                            );
-                            (
-                                lerp_color(stage_floor, core_target, 0.18 + 0.82 * f2),
-                                ((aa_stroke as f32) * (0.90 + 1.55 * frac)).round().max(1.0)
-                                    as i32,
-                            )
-                        };
-                        if thick <= 1 {
-                            SelectObject(dc, GetStockObject(DC_PEN));
-                            SetDCPenColor(dc, col);
-                            MoveToEx(dc, prev.x, prev.y, null_mut());
-                            LineTo(dc, p.x, p.y);
-                        } else if let Some(_guard) = PenGuard::round_solid(dc, thick, col) {
-                            MoveToEx(dc, prev.x, prev.y, null_mut());
-                            LineTo(dc, p.x, p.y);
-                        }
-                    }
-                }
+                let aa_f = (scale / self.layout.scale.max(0.5)).clamp(1.0, 3.0);
+                // Zero-handle tapered outer glow + inner core flight ribbon (stock DC_BRUSH/DC_PEN).
+                fill_tapered_ribbon(
+                    dc,
+                    &pts_ribbon,
+                    amber_accent,
+                    rgb(0xfff6dc),
+                    stage_floor,
+                    aa_f * 0.75,
+                    aa_f * 2.15,
+                    0.44,
+                    0.0,
+                    1.65,
+                    0.0,
+                );
+                fill_tapered_ribbon(
+                    dc,
+                    &pts_ribbon,
+                    amber_accent,
+                    rgb(0xfff6dc),
+                    stage_floor,
+                    aa_f * 0.35,
+                    aa_f * 1.15,
+                    1.0,
+                    0.16,
+                    1.65,
+                    0.38,
+                );
                 // 5 lightweight anti-aliased spark motes trailing gently along the flight arc.
                 if !self.fast_resize && pose.flight_progress > 0.06 {
                     for (m_idx, (ms_off, perp_y, drift_x)) in [
@@ -3527,7 +3585,10 @@ impl Scene {
                 }
                 // Warm radial glow + luminous leading spark beneath the airborne pawn.
                 if pose.flight_progress > 0.04 && pose.flight_progress < 0.96 {
-                    let lead = pts_ribbon[RIBBON_N - 1];
+                    let lead = POINT {
+                        x: pts_ribbon[RIBBON_N - 1].0.round() as i32,
+                        y: pts_ribbon[RIBBON_N - 1].1.round() as i32,
+                    };
                     let glow_outer = (scale * 6.4).round().max(4.0) as i32;
                     let glow_mid = (scale * 3.6).round().max(2.0) as i32;
                     let spark_core = (scale * 1.6).round().max(1.0) as i32;
@@ -3554,16 +3615,17 @@ impl Scene {
                 let impact_boost = 1.0 + 0.16 * pose.landing_energy.clamp(0.0, 1.5);
                 let (_, land_shape, land_rel) = self.resolve_tile_geometry(jump.to, pose.target_tile);
                 let land_tw = tile * land_rel;
-                // Graceful 0.14s post-touchdown flight ribbon tail retraction into (lx, ly).
-                let retract_a = ribbon_retract_alpha(post_s, 0.14);
+                // Graceful 0.16s post-touchdown flight ribbon tail absorption into (lx, ly), zero handle allocs.
+                const RETRACT_DUR: f32 = 0.16;
+                let retract_a = ribbon_retract_alpha(post_s, RETRACT_DUR);
                 if retract_a > 0.02 {
                     const RETRACT_N: usize = 12;
-                    let rp = (post_s / 0.14).clamp(0.0, 1.0);
-                    let tail_span = (150.0 * (1.0 - 0.65 * rp)).max(24.0);
-                    let mut pts_ret = [POINT::default(); RETRACT_N];
+                    let rp = (post_s / RETRACT_DUR).clamp(0.0, 1.0);
+                    let tail_span = (155.0 * (1.0 - 0.62 * rp)).max(26.0);
+                    let mut pts_ret = [(0.0_f32, 0.0_f32); RETRACT_N];
                     for (idx, dst) in pts_ret.iter_mut().enumerate() {
                         if idx == RETRACT_N - 1 {
-                            *dst = pt(lx, ly);
+                            *dst = pt_f(lx, ly);
                         } else {
                             let u = 1.0 - idx as f32 / (RETRACT_N - 1) as f32;
                             let ms_back = (u * tail_span).round() as u64;
@@ -3572,47 +3634,37 @@ impl Scene {
                             );
                             let past_along = past.camera + past.along - pose.camera;
                             let (px, py) = ground(past_along);
-                            *dst = pt(px, py - past.lift * h);
+                            *dst = pt_f(px, py - past.lift * h);
                         }
                     }
-                    let thick_scale = 0.55 + 0.45 * retract_a;
-                    for pass in 0..2 {
-                        for idx in 1..RETRACT_N {
-                            let prev = pts_ret[idx - 1];
-                            let p = pts_ret[idx];
-                            let frac = idx as f32 / (RETRACT_N - 1) as f32;
-                            let f2 = safe_powf(frac, 1.80) * retract_a;
-                            let (col, thick) = if pass == 0 {
-                                (
-                                    lerp_color(stage_floor, amber_accent, 0.40 * f2),
-                                    ((aa_stroke as f32) * (1.50 + 2.40 * frac) * thick_scale)
-                                        .round()
-                                        .max(1.0) as i32,
-                                )
-                            } else {
-                                let core_target = lerp_color(
-                                    amber_accent,
-                                    rgb(0xfff6dc),
-                                    0.32 * frac * frac,
-                                );
-                                (
-                                    lerp_color(stage_floor, core_target, (0.14 + 0.78 * f2).clamp(0.0, 1.0)),
-                                    ((aa_stroke as f32) * (0.85 + 1.35 * frac) * thick_scale)
-                                        .round()
-                                        .max(1.0) as i32,
-                                )
-                            };
-                            if thick <= 1 {
-                                SelectObject(dc, GetStockObject(DC_PEN));
-                                SetDCPenColor(dc, col);
-                                MoveToEx(dc, prev.x, prev.y, null_mut());
-                                LineTo(dc, p.x, p.y);
-                            } else if let Some(_guard) = PenGuard::round_solid(dc, thick, col) {
-                                MoveToEx(dc, prev.x, prev.y, null_mut());
-                                LineTo(dc, p.x, p.y);
-                            }
-                        }
-                    }
+                    let aa_f = (scale / self.layout.scale.max(0.5)).clamp(1.0, 3.0);
+                    let thick_scale = 0.58 + 0.42 * retract_a;
+                    fill_tapered_ribbon(
+                        dc,
+                        &pts_ret,
+                        amber_accent,
+                        rgb(0xfff6dc),
+                        stage_floor,
+                        aa_f * 0.65 * thick_scale,
+                        aa_f * 1.95 * thick_scale,
+                        0.48 * retract_a,
+                        0.0,
+                        1.35,
+                        0.0,
+                    );
+                    fill_tapered_ribbon(
+                        dc,
+                        &pts_ret,
+                        amber_accent,
+                        rgb(0xfff6dc),
+                        stage_floor,
+                        aa_f * 0.32 * thick_scale,
+                        aa_f * 1.10 * thick_scale,
+                        retract_a,
+                        0.14,
+                        1.35,
+                        0.42,
+                    );
                 }
                 // Outward touchdown dust motes scaled to landed block width.
                 if post_s < 0.26 {
@@ -4053,6 +4105,140 @@ impl Scene {
         }
     }
 }
+fn ribbon_normal(pts: &[(f32, f32)], idx: usize) -> Option<(f32, f32)> {
+    let n = pts.len();
+    if n < 2 || idx >= n {
+        return None;
+    }
+    let (tx, ty) = if idx == 0 {
+        (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1)
+    } else if idx + 1 == n {
+        (pts[n - 1].0 - pts[n - 2].0, pts[n - 1].1 - pts[n - 2].1)
+    } else {
+        let ax = pts[idx + 1].0 - pts[idx - 1].0;
+        let ay = pts[idx + 1].1 - pts[idx - 1].1;
+        if ax * ax + ay * ay > 1e-4 {
+            (ax, ay)
+        } else {
+            (pts[idx].0 - pts[idx - 1].0, pts[idx].1 - pts[idx - 1].1)
+        }
+    };
+    let len = tx.hypot(ty);
+    if !len.is_finite() || len < 1e-4 {
+        None
+    } else {
+        Some((-ty / len, tx / len))
+    }
+}
+
+/// Renders a smoothly tapered anti-aliased ribbon using stock `DC_BRUSH`/`DC_PEN` quad strips
+/// plus circular joint caps (0 GDI pen allocations per frame).
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_tapered_ribbon(
+    dc: HDC,
+    pts: &[(f32, f32)],
+    base_col: u32,
+    tip_col: u32,
+    stage_floor: u32,
+    half_w_start: f32,
+    half_w_end: f32,
+    alpha_scale: f32,
+    alpha_floor: f32,
+    power: f32,
+    tip_warm_boost: f32,
+) {
+    let n = pts.len();
+    if n < 2 || !alpha_scale.is_finite() || alpha_scale <= 0.005 {
+        return;
+    }
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    let inv_n = 1.0 / (n - 1) as f32;
+    let mut drew_first = false;
+    for idx in 1..n {
+        let p0 = pts[idx - 1];
+        let p1 = pts[idx];
+        if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+            continue;
+        }
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let seg_len = dx.hypot(dy);
+        if !seg_len.is_finite() || seg_len < 0.25 {
+            continue;
+        }
+        let seg_n = (-dy / seg_len, dx / seg_len);
+        let n0 = ribbon_normal(pts, idx - 1)
+            .filter(|&(nx, ny)| nx * seg_n.0 + ny * seg_n.1 > 0.15)
+            .unwrap_or(seg_n);
+        let n1 = ribbon_normal(pts, idx)
+            .filter(|&(nx, ny)| nx * seg_n.0 + ny * seg_n.1 > 0.15)
+            .unwrap_or(seg_n);
+
+        let frac0 = (idx - 1) as f32 * inv_n;
+        let frac1 = idx as f32 * inv_n;
+        let frac_mid = 0.5 * (frac0 + frac1);
+        let r0 = (half_w_start + (half_w_end - half_w_start) * frac0).max(0.35);
+        let r1 = (half_w_start + (half_w_end - half_w_start) * frac1).max(0.35);
+
+        let f_pow = safe_powf(frac_mid, power);
+        let target = if tip_warm_boost > 0.0 {
+            lerp_color(base_col, tip_col, (tip_warm_boost * frac_mid * frac_mid).clamp(0.0, 1.0))
+        } else {
+            base_col
+        };
+        let blend = ((alpha_floor + (1.0 - alpha_floor) * f_pow) * alpha_scale).clamp(0.0, 1.0);
+        let col = lerp_color(stage_floor, target, blend);
+        SetDCPenColor(dc, col);
+        SetDCBrushColor(dc, col);
+
+        if !drew_first {
+            drew_first = true;
+            let cap0 = r0.round() as i32;
+            if cap0 >= 1 {
+                let c0x = p0.0.round() as i32;
+                let c0y = p0.1.round() as i32;
+                Ellipse(dc, c0x - cap0, c0y - cap0, c0x + cap0 + 1, c0y + cap0 + 1);
+            }
+        }
+        let quad = [
+            POINT {
+                x: (p0.0 + n0.0 * r0).round() as i32,
+                y: (p0.1 + n0.1 * r0).round() as i32,
+            },
+            POINT {
+                x: (p1.0 + n1.0 * r1).round() as i32,
+                y: (p1.1 + n1.1 * r1).round() as i32,
+            },
+            POINT {
+                x: (p1.0 - n1.0 * r1).round() as i32,
+                y: (p1.1 - n1.1 * r1).round() as i32,
+            },
+            POINT {
+                x: (p0.0 - n0.0 * r0).round() as i32,
+                y: (p0.1 - n0.1 * r0).round() as i32,
+            },
+        ];
+        Polygon(dc, quad.as_ptr(), 4);
+        let cap1 = r1.round() as i32;
+        if cap1 >= 1 {
+            let c1x = p1.0.round() as i32;
+            let c1y = p1.1.round() as i32;
+            Ellipse(dc, c1x - cap1, c1y - cap1, c1x + cap1 + 1, c1y + cap1 + 1);
+        }
+    }
+}
+
+fn with_wide_scratch<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut buf = WIDE_SCRATCH.take();
+    buf.clear();
+    buf.extend(s.encode_utf16());
+    buf.push(0);
+    let result = f(&buf);
+    WIDE_SCRATCH.set(buf);
+    result
+}
+
 pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
@@ -4066,7 +4252,7 @@ unsafe fn text_size(dc: HDC, font: HFONT, text: &[u16]) -> SIZE {
 }
 
 unsafe fn label(dc: HDC, r: RECT, font: HFONT, color: u32, s: &str, align: u32) {
-    label_wide(dc, r, font, color, &wide(s), align);
+    with_wide_scratch(s, |w| label_wide(dc, r, font, color, w, align));
 }
 
 unsafe fn label_wide(dc: HDC, mut r: RECT, font: HFONT, color: u32, s: &[u16], align: u32) {
@@ -4683,11 +4869,13 @@ thread_local! {
     static BACKBUF: RefCell<Surface> = RefCell::default();
     static DIAGRAM_BUF: RefCell<DiagramBuffer> = RefCell::default();
     static LEDGER_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    static WIDE_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn release_buffers() {
     BACKBUF.take();
     DIAGRAM_BUF.take();
+    WIDE_SCRATCH.take();
 }
 
 // Retain the displayed image for immediate resize previews. The supersampling
@@ -5328,7 +5516,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let stop_cue = lerp_color(accent_alert(c), amber, 0.34);
             let disabled_fill = lerp_color(c.panel, c.chip, if is_dark_theme { 0.52 } else { 0.58 });
             let disabled_border = lerp_color(c.panel, c.rule, if is_dark_theme { 0.68 } else { 0.72 });
-            let disabled_text = lerp_color(c.panel, c.muted, if is_dark_theme { 0.62 } else { 0.68 });
+            let disabled_text = lerp_color(c.muted, c.ink, if is_dark_theme { 0.14 } else { 0.08 });
 
             let active_rest_fill = if dark_hero {
                 if is_dark_theme { rgb(0x2d2a24) } else { rgb(0x1f1d19) }
@@ -5494,11 +5682,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                 && btn_w >= s.layout.px(74)
                 || (show_copy_check && btn_w >= s.layout.px(44));
             if has_vector_icon {
-                let old_f = SelectObject(dc, font);
-                let wtxt = wide(&text);
-                let mut sz = SIZE::default();
-                GetTextExtentPoint32W(dc, wtxt.as_ptr(), (wtxt.len() - 1) as i32, &mut sz);
-                SelectObject(dc, old_f);
+                let sz = with_wide_scratch(&text, |wtxt| text_size(dc, font, wtxt));
                 let icon_w = if show_copy_check {
                     s.layout.px(9).max(7)
                 } else {
@@ -5771,6 +5955,22 @@ unsafe fn draw_idle_score_bar(dc: HDC, r: RECT, s: &Scene) {
     }
 }
 
+fn leading_materialize_alpha(id: Id, roller: &Roller) -> Option<f32> {
+    if id == Id::Elapsed || !matches!(roller.slots.get(1), Some(Slot::Digit(_))) {
+        return None;
+    }
+    let Some(Slot::Digit(sp0)) = roller.slots.first() else {
+        return None;
+    };
+    let v0 = if sp0.value.is_finite() { sp0.value } else { sp0.target };
+    if !sp0.settled() && (-0.002..0.998).contains(&v0) && sp0.target >= 0.99 {
+        let frac0 = v0.clamp(0.0, 1.0);
+        Some(smootherstep(0.0, 0.72, frac0))
+    } else {
+        None
+    }
+}
+
 unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     let c = s.colors;
     let bg = match id {
@@ -5881,7 +6081,7 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     let cap_h = (tm.tmAscent - tm.tmInternalLeading).max(line_h * 2 / 3);
     // Clean separation travel paired with mid-point dissolve eliminates digit stacking & caption crowding.
     let travel = if id == Id::Score {
-        ((cap_h as f32) * 0.86).min((box_h as f32 * 0.48).max(8.0))
+        ((cap_h as f32) * 1.02).min((box_h as f32 * 0.64).max(10.0))
     } else {
         ((cap_h as f32) * 0.94).min((box_h as f32 * 0.56).max(8.0))
     };
@@ -5902,6 +6102,7 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
     } else {
         0.0
     };
+    let is_dark = is_dark_colors(c);
     let tint = flash_t.max(spin_t);
     let base_ink = if id == Id::Countdown {
         accent_amber(c)
@@ -5909,23 +6110,33 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
         c.ink
     };
     let active_ink = if tint > 0.01 {
-        lerp_color(base_ink, accent_amber(c), tint)
+        if !is_dark && id == Id::Score {
+            // Keep rolling Score digits crisp on cream paper via deep burnished amber cap.
+            lerp_color(base_ink, rgb(0x9a5600), tint.min(0.45))
+        } else {
+            lerp_color(base_ink, accent_amber(c), tint)
+        }
     } else {
         base_ink
     };
 
     let bar_h = s.layout.px(2).max(2);
+    let bar_inset = s.layout.px(3).max(3);
+    let bar_y = (clip_bottom - bar_inset - bar_h).max(r.top);
     let digit_clip_bottom = if id == Id::Score {
-        (clip_bottom - bar_h - s.layout.px(2)).max(clip_top + 1)
+        (bar_y - s.layout.px(1).max(1)).max(clip_top + 1)
     } else {
         clip_bottom
     };
-    if id == Id::Score && flash_t > 0.02 && total_w > 4 {
-        let draw_w = total_w.max(s.layout.px(32)).min((r.right - r.left).max(4));
-        let bar_y = (clip_bottom - bar_h).max(r.top);
+    if id == Id::Score && flash_t > 0.08 && total_w > 4 {
+        let norm_flash = ((flash_t - 0.08) / 0.72).clamp(0.0, 1.0);
+        let full_w = total_w.max(s.layout.px(32)).min((r.right - r.left).max(4));
+        let draw_w = ((full_w as f32) * (0.24 + 0.76 * ease_out_cubic(norm_flash)))
+            .round()
+            .clamp(4.0, full_w as f32) as i32;
         let amber = accent_amber(c);
-        let alpha = (flash_t * 1.10).clamp(0.0, 1.0);
-        let bar_col = lerp_color(bg, amber, 0.72 * alpha);
+        let alpha = (norm_flash * 1.12).clamp(0.0, 1.0);
+        let bar_col = lerp_color(bg, amber, (if is_dark { 0.74 } else { 0.68 }) * alpha);
         fill(dc, rect(r.left, bar_y, draw_w, bar_h), bar_col);
         let tip_w = s.layout.px(4).max(2).min(draw_w);
         fill(
@@ -5935,29 +6146,9 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
         );
     }
 
-    // Detect newly appearing leading digit (e.g. "0.0%" -> "100.0%" or "9" -> "10")
-    // so we suppress phantom leading zeros ("000.0%" / "00") while smoothly materializing.
-    let leading_materialize_vis: Option<f32> = if id != Id::Elapsed
-        && matches!(roller.slots.get(1), Some(Slot::Digit(_)))
-    {
-        if let Some(Slot::Digit(sp0)) = roller.slots.first() {
-            let v0 = if sp0.value.is_finite() { sp0.value } else { sp0.target };
-            if !sp0.settled()
-                && (v0 - v0.round()).abs() >= 0.002
-                && (v0.floor() as i32) == 0
-                && sp0.target >= 0.99
-            {
-                let frac0 = (v0 - v0.floor()).clamp(0.0, 1.0);
-                Some(smootherstep(0.0, 0.72, frac0))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // Detect newly appearing leading digit (e.g. "0.0%" -> "100.0%" or "9" -> "10"),
+    // including frame-0 at v0 == 0.0 before the first spring step, so phantom leading zeros never flash.
+    let leading_materialize_vis = leading_materialize_alpha(id, roller);
 
     for (slot_idx, (slot, &slot_w)) in roller.slots.iter().zip(widths).enumerate() {
         match slot {
@@ -6004,7 +6195,8 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                 } else {
                     spring.target
                 };
-                if spring.settled() || (v - v.round()).abs() < 0.002 {
+                let suppress_leading_zero = slot_idx == 0 && leading_materialize_vis.is_some();
+                if !suppress_leading_zero && (spring.settled() || (v - v.round()).abs() < 0.002) {
                     let d_val = (v.round() as i32).rem_euclid(10);
                     let d = char::from_digit(d_val as u32, 10).unwrap_or('0');
                     // In jumps like "0.0%" -> "100.0%", materialize the newly inserted tens '0'
@@ -6034,21 +6226,19 @@ unsafe fn draw_roller(dc: HDC, r: RECT, id: Id, hwnd_item: HWND, s: &Scene) {
                     let y0 = base_y - (frac * travel).round() as i32;
                     let y1 = base_y + (rem * travel).round() as i32;
 
-                    let suppress_leading_zero = slot_idx == 0 && leading_materialize_vis.is_some();
                     if suppress_leading_zero {
                         let in_vis = leading_materialize_vis.unwrap_or(1.0);
                         if in_vis > 0.02 {
                             draw_digit(d1, y1, lerp_color(bg, active_ink, in_vis));
                         }
                     } else {
-                        // Continuous crossfade handoff (~28% visible at midpoint) with zero collision or blank blink.
-                        let fade0 = safe_powf((frac / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
-                        let fade1 = safe_powf((rem / 0.62).clamp(0.0, 1.0), 1.50).clamp(0.0, 1.0);
-                        if fade0 < 0.99 {
-                            draw_digit(d0, y0, lerp_color(active_ink, bg, fade0));
+                        // Non-colliding quintic digit handoff via motion::roller_handoff_alpha.
+                        let (out_alpha, in_alpha) = roller_handoff_alpha(frac);
+                        if out_alpha > 0.02 {
+                            draw_digit(d0, y0, lerp_color(bg, active_ink, out_alpha));
                         }
-                        if fade1 < 0.99 {
-                            draw_digit(d1, y1, lerp_color(active_ink, bg, fade1));
+                        if in_alpha > 0.02 {
+                            draw_digit(d1, y1, lerp_color(bg, active_ink, in_alpha));
                         }
                     }
                 }
@@ -6078,11 +6268,7 @@ pub unsafe fn measure_phase_pill_width(fonts: &Fonts, layout: Layout, text: &str
     if dc.is_null() {
         return 116.0;
     }
-    let old = SelectObject(dc, fonts.strong);
-    let wtxt = wide(text);
-    let mut sz = SIZE::default();
-    GetTextExtentPoint32W(dc, wtxt.as_ptr(), (wtxt.len() - 1) as i32, &mut sz);
-    SelectObject(dc, old);
+    let sz = with_wide_scratch(text, |wtxt| text_size(dc, fonts.strong, wtxt));
     ReleaseDC(null_mut(), dc);
     let logical_text_w = sz.cx as f32 / layout.scale.max(0.25);
     (logical_text_w + 52.0).clamp(88.0, 154.0)
@@ -6390,10 +6576,18 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
         } else {
             1.0
         };
+        let right_align = id == Id::Kernel;
         with_backbuffer(dc, r, |mem| {
             fill(mem, r, c.panel);
             if text.is_empty() || text == "—" {
-                label_wide(mem, r, s.fonts.small, c.muted, wtext, DT_LEFT);
+                label_wide(
+                    mem,
+                    r,
+                    s.fonts.small,
+                    c.muted,
+                    wtext,
+                    if right_align { DT_RIGHT } else { DT_LEFT },
+                );
                 return;
             }
             let sz = text_size(mem, s.fonts.small, wtext);
@@ -6406,7 +6600,12 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
             let chip_w = (sz.cx + 2 * pad_x + dot_extra).min((r.right - r.left).max(8));
             let chip_h = (r.bottom - r.top - s.layout.px(2)).max(15);
             let chip_y = r.top + ((r.bottom - r.top) - chip_h) / 2;
-            let chip_r = rect(r.left, chip_y, chip_w, chip_h);
+            let chip_x = if right_align {
+                (r.right - chip_w).max(r.left)
+            } else {
+                r.left
+            };
+            let chip_r = rect(chip_x, chip_y, chip_w, chip_h);
             let target_bg = if is_pending {
                 lerp_color(c.panel, c.chip, 0.72)
             } else {
@@ -6545,7 +6744,7 @@ pub unsafe fn notice_banner(hwnd: HWND, dc: HDC) {
                 lerp_color(banner_bg, accent, anim_t),
             );
             // Semantic status icon (stroked checkmark for Success, luminous dot for Alert/Info).
-            let icon_cx = br.left + bar_w + s.layout.px(12);
+            let icon_cx = br.left + bar_w + s.layout.px(14);
             let icon_cy = (br.top + br.bottom) / 2;
             let icon_col = lerp_color(banner_bg, accent, anim_t);
             if tone == NoticeTone::Success {
@@ -7037,6 +7236,7 @@ unsafe fn draw_parsed_jump_row(
     parsed: ParsedJumpLog<'_>,
 ) {
     let c = s.colors;
+    let is_dark = is_dark_colors(c);
     let usable_w = (right_x - left_x).max(1);
     let hold_w = s.layout.px(78).min(usable_w * 35 / 100);
     let col_alpha = ((0.25 + 0.75 * ease) * vis_fade).clamp(0.0, 1.0);
@@ -7044,7 +7244,12 @@ unsafe fn draw_parsed_jump_row(
     let outcome_col = if parsed.outcome.contains("结束") || parsed.outcome.contains("失败") {
         lerp_color(row_bg, accent_alert(c), col_alpha)
     } else if parsed.outcome.contains("落地") {
-        lerp_color(row_bg, accent_sage(c), col_alpha)
+        let landed_col = if is_dark {
+            lerp_color(accent_sage(c), rgb(0xd8f3e2), 0.28)
+        } else {
+            accent_sage(c)
+        };
+        lerp_color(row_bg, landed_col, col_alpha)
     } else {
         fg
     };
@@ -7053,8 +7258,9 @@ unsafe fn draw_parsed_jump_row(
     } else {
         lerp_color(row_bg, lerp_color(c.ink, accent_amber(c), 0.28), col_alpha)
     };
+    let tabular_idx_w = with_wide_scratch("第 99 跳", |w| text_size(mem, s.fonts.small, w).cx);
     if usable_w >= s.layout.px(248) {
-        let idx_w = s.layout.px(54).min(usable_w / 4);
+        let idx_w = s.layout.px(54).max(tabular_idx_w + s.layout.px(2)).min(usable_w / 4);
         let out_w = s.layout.px(56).min(usable_w / 4);
         let gap = s.layout.px(6).max(4);
         let mut x = left_x;
@@ -7073,11 +7279,35 @@ unsafe fn draw_parsed_jump_row(
             DT_RIGHT,
         );
     } else if usable_w >= s.layout.px(168) {
-        let gap = s.layout.px(6).max(4);
-        let compact_hold_w = s.layout.px(68).min(usable_w * 38 / 100);
-        let left_w = (usable_w - compact_hold_w - gap).max(20);
-        let summary = format!("{}  {}  {}", parsed.index, parsed.outcome, parsed.score);
-        label(mem, rect(left_x, top_y, left_w, row_h), s.fonts.log, fg, &summary, DT_LEFT);
+        let gap = s.layout.px(5).max(3);
+        let compact_hold_w = s.layout.px(66).min(usable_w * 36 / 100);
+        let left_limit = (right_x - compact_hold_w - gap).max(left_x + 20);
+        let left_w = left_limit - left_x;
+        let idx_w = s
+            .layout
+            .px(48)
+            .max(tabular_idx_w + s.layout.px(2))
+            .min(left_w * 42 / 100);
+        let out_w = s.layout.px(44).min((left_w - idx_w - gap).max(12));
+        let mut x = left_x;
+        label(mem, rect(x, top_y, idx_w, row_h), s.fonts.small, muted_fg, parsed.index, DT_LEFT);
+        x += idx_w + gap;
+        let rem_after_idx = (left_limit - x).max(0);
+        if rem_after_idx > out_w + gap + 18 {
+            label(mem, rect(x, top_y, out_w, row_h), s.fonts.log, outcome_col, parsed.outcome, DT_LEFT);
+            x += out_w + gap;
+            label(
+                mem,
+                rect(x, top_y, (left_limit - x).max(12), row_h),
+                s.fonts.log,
+                score_col,
+                parsed.score,
+                DT_LEFT,
+            );
+        } else if rem_after_idx > 10 {
+            let tail = format!("{}  {}", parsed.outcome, parsed.score);
+            label(mem, rect(x, top_y, rem_after_idx, row_h), s.fonts.log, fg, &tail, DT_LEFT);
+        }
         label(
             mem,
             rect(right_x - compact_hold_w, top_y, compact_hold_w, row_h),
@@ -7123,9 +7353,9 @@ pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
         let scroll_px = eff_scroll.round() as i32;
         let sb_geom = ledger_scrollbar_geometry(hwnd, s.layout, raw_scroll);
         let right_margin = if sb_geom.is_some() {
-            s.layout.px(12).max(10)
+            s.layout.px(15).max(13)
         } else {
-            s.layout.px(6).max(4)
+            s.layout.px(8).max(6)
         };
         let c = s.colors;
         let is_dark_theme = is_dark_colors(c);
@@ -7827,6 +8057,14 @@ mod tests {
             let alert_fast = make_scene(true, true, 0.0, true);
             alert_fast.draw(dib.dc, full);
 
+            // Exercise zero-handle midflight ribbon & 0.06s post-touchdown retraction + 7-strip MachinedDrum.
+            let mut midflight_scene = make_scene(true, false, 0.0, false);
+            midflight_scene.landing = Some(Jump::next(None, now - Duration::from_millis(160)));
+            midflight_scene.draw(dib.dc, full);
+            let mut retract_scene = make_scene(false, false, 0.0, false);
+            retract_scene.landing = Some(Jump::next(None, now - Duration::from_millis(380)).with_bullseye(true));
+            retract_scene.draw(dib.dc, full);
+
             assert!(
                 light_luma > dark_luma + 100.0,
                 "light_luma={light_luma:.1} dark_luma={dark_luma:.1}"
@@ -7835,5 +8073,87 @@ mod tests {
             drop(dib);
             release_buffers();
         }
+    }
+
+    #[test]
+    fn v4_metric_row_gutter_wide_scratch_and_ribbon_normal_invariants() {
+        for dpi in [96u32, 120, 144, 192] {
+            let l = Layout::new(1200, 830, dpi, 144, DEFAULT_RATIOS, [0; 3]);
+            let label_left = l.px(l.right() + 18);
+            let pip_w = l.px(2).max(2);
+            for row in 0..4 {
+                let r = l.metric_row_pixels(row);
+                let gutter = label_left - (r.left + pip_w);
+                assert!(
+                    gutter >= l.px(5),
+                    "dpi={dpi} row={row} gutter={gutter}px must keep clean separation from label"
+                );
+            }
+        }
+
+        // WIDE_SCRATCH matches wide() bit-for-bit and reuses its allocation across repeated calls.
+        let mut first_ptr = std::ptr::null();
+        with_wide_scratch("蓄力 420 ms · 连击 ×3", |buf| {
+            assert_eq!(buf, wide("蓄力 420 ms · 连击 ×3").as_slice());
+            first_ptr = buf.as_ptr();
+        });
+        with_wide_scratch("// RUN STATUS", |buf| {
+            assert_eq!(buf, wide("// RUN STATUS").as_slice());
+            assert_eq!(
+                buf.as_ptr(),
+                first_ptr,
+                "WIDE_SCRATCH should reuse existing buffer without reallocating"
+            );
+        });
+        release_buffers();
+
+        // ribbon_normal returns unit perpendicular normals and guards degenerate points.
+        assert_eq!(ribbon_normal(&[], 0), None);
+        assert_eq!(ribbon_normal(&[(1.0, 2.0)], 0), None);
+        assert_eq!(ribbon_normal(&[(5.0, 5.0), (5.0, 5.0)], 0), None);
+        let arc = [(0.0_f32, 0.0_f32), (10.0, -4.0), (20.0, 0.0)];
+        for idx in 0..arc.len() {
+            let (nx, ny) = ribbon_normal(&arc, idx).expect("valid arc normal");
+            let len = nx.hypot(ny);
+            assert!((len - 1.0).abs() < 1e-4, "idx={idx} len={len}");
+        }
+        let mid_n = ribbon_normal(&arc, 1).unwrap();
+        assert!(mid_n.0.abs() < 1e-4 && (mid_n.1 - 1.0).abs() < 1e-4, "mid_n={mid_n:?}");
+    }
+
+    #[test]
+    fn v5_hig_notice_symmetry_entry_bar_and_activity_grid_invariants() {
+        for (w, h, dpi) in [(720, 560, 96u32), (1200, 830, 96), (1440, 860, 144)] {
+            let l = Layout::new(w, h, dpi, 178, DEFAULT_RATIOS, [0; 3]);
+            let nb = l.bounds(Id::Notice);
+            let hero_rule_y = l.px(132);
+            let cards_top = l.px(178);
+            let gap_above = nb.top - hero_rule_y;
+            let gap_below = cards_top - nb.bottom;
+            assert!(
+                (gap_above - gap_below).abs() <= 1,
+                "({w}x{h} dpi={dpi}) Notice vertical symmetry broken: above={gap_above} below={gap_below}"
+            );
+            let board = l.diagram_pixels();
+            let act_entry = l.entry_bar_pixels()[5];
+            assert!(act_entry.right > act_entry.left && act_entry.bottom > act_entry.top);
+            assert_eq!(
+                unsafe { IntersectRect(&mut RECT::default(), &act_entry, &board) },
+                0,
+                "({w}x{h} dpi={dpi}) ACTIVITY entry bar must not intersect diorama"
+            );
+        }
+
+        // Frame-0 of "0.0%" -> "100.0%" (sp0.value == 0.0 before first spring step) must suppress phantom "000.0%".
+        let mut r = Roller::default();
+        r.set("0.0%", false);
+        r.set("100.0%", true);
+        assert_eq!(leading_materialize_alpha(Id::Land, &r), Some(0.0));
+        assert_eq!(leading_materialize_alpha(Id::Elapsed, &r), None);
+        r.step(0.04);
+        let mid = leading_materialize_alpha(Id::Land, &r).expect("mid-roll leading materialize");
+        assert!(mid > 0.0 && mid <= 1.0, "mid={mid}");
+        r.snap();
+        assert_eq!(leading_materialize_alpha(Id::Land, &r), None);
     }
 }

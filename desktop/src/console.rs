@@ -1058,7 +1058,7 @@ pub fn metrics_footer_layout(
     let max_backend_w = (chips_w * 56 / 100).max(36);
     let max_kernel_w = (chips_w - max_backend_w).max(36);
     let backend_chip_w = max_backend_w.min(126);
-    let kernel_chip_w = max_kernel_w.min(104);
+    let kernel_chip_w = max_kernel_w.min(68);
 
     let rule_y = right_split - 50;
     let row_y = right_split - 43;
@@ -1100,7 +1100,7 @@ pub fn metrics_body_layout(
     let avail = (footer.rule_y - score_y).max(128);
     let score_gap = if avail >= 220 {
         10
-    } else if avail >= 165 {
+    } else if avail >= 150 {
         6
     } else {
         4
@@ -1109,26 +1109,16 @@ pub fn metrics_body_layout(
         .clamp(52, 68)
         .min((avail - score_gap - 84).max(52));
 
-    let (score_caption, score_value, sparkline) = if inner_w >= 240 {
-        let score_w = (inner_w * 45 / 100).clamp(110, 192);
-        let score_caption = LogicalRect::new(inner_x, caption_y, score_w, caption_h);
-        let score_value = LogicalRect::new(inner_x, score_y, score_w, score_h);
-        let spark_x = score_value.right() + 12;
-        let spark_w = (inner_r - spark_x).max(0);
-        let sparkline = LogicalRect::new(
-            spark_x,
-            caption_y,
-            spark_w,
-            score_value.bottom() - caption_y,
-        );
-        (score_caption, score_value, sparkline)
+    let score_w = if inner_w >= 240 {
+        (inner_w * 45 / 100).clamp(110, 192)
     } else {
-        let score_caption = LogicalRect::new(inner_x, caption_y, inner_w, caption_h);
-        let score_value = LogicalRect::new(inner_x, score_y, inner_w, score_h);
-        let sparkline =
-            LogicalRect::new(inner_r, caption_y, 0, score_value.bottom() - caption_y);
-        (score_caption, score_value, sparkline)
+        inner_w
     };
+    let score_caption = LogicalRect::new(inner_x, caption_y, score_w, caption_h);
+    let score_value = LogicalRect::new(inner_x, score_y, score_w, score_h);
+    let spark_x = (score_value.right() + 12).min(inner_r);
+    let spark_h = (score_value.bottom() - caption_y - 2).max(24);
+    let sparkline = LogicalRect::new(spark_x, caption_y, inner_r - spark_x, spark_h);
 
     let rows_top = score_value.bottom() + score_gap;
     let row_step = ((footer.rule_y - rows_top) / 4).max(20);
@@ -1156,15 +1146,15 @@ pub fn controls_layout(left_width: i32, left_split: i32, window_h: i32) -> Contr
     let card_h = (card_bottom - body).max(158);
     let extra = (card_h - 158).max(0);
 
-    let top_pad = (extra / 4).min(16);
+    let top_pad = (extra / 5).min(14);
     let label_y = body + 56 + top_pad;
     let label_h = 15;
-    let combo_y = label_y + label_h + if extra >= 20 { 3 } else { 2 };
+    let combo_y = label_y + label_h + 4;
     let row_h = if extra >= 12 { 34 } else { 32 };
     let row_gap = 8 + (extra / 4).min(16);
     let btn_h = (38 + (extra / 12).min(4)).min(42);
     let ideal_btn_y = combo_y + row_h + row_gap;
-    let max_btn_y = (card_bottom - 7 - btn_h).max(combo_y + row_h + 6);
+    let max_btn_y = (card_bottom - 10 - btn_h).max(combo_y + row_h + 6);
     let btn_y = ideal_btn_y.min(max_btn_y);
 
     let inner_x = 42;
@@ -1210,11 +1200,11 @@ pub fn activity_header_layout(
     let smaller_w = 31;
     let copy_w = 62;
 
-    let larger_btn = LogicalRect::new(card_r - 16 - larger_w, btn_y, larger_w, btn_h);
+    let larger_btn = LogicalRect::new(card_r - 18 - larger_w, btn_y, larger_w, btn_h);
     let smaller_btn = LogicalRect::new(larger_btn.x - smaller_w, btn_y, smaller_w, btn_h);
     let copy_btn = LogicalRect::new(smaller_btn.x - 8 - copy_w, btn_y, copy_w, btn_h);
 
-    let title = LogicalRect::new(right_x + 16, card_y + 7, 68, 28);
+    let title = LogicalRect::new(right_x + 18, card_y + 7, 68, 28);
     let sub_x = title.right() + 6;
     let sub_w = (copy_btn.x - 8 - sub_x).max(20);
     let subtitle = LogicalRect::new(sub_x, card_y + 9, sub_w, 24);
@@ -1223,9 +1213,9 @@ pub fn activity_header_layout(
     let ledger_y = rule_y + 8;
     let ledger_bottom = window_h - 34;
     let ledger = LogicalRect::new(
-        right_x + 16,
+        right_x + 18,
         ledger_y,
-        (right_width - 32).max(40),
+        (right_width - 36).max(40),
         (ledger_bottom - ledger_y).max(24),
     );
 
@@ -1949,6 +1939,15 @@ mod tests {
                             ctrl.daemon_check.h,
                         );
                         assert_eq!(ctrl.backend_combo.h, 180);
+                        assert!(
+                            ctrl.backend_combo.y - ctrl.backend_label.bottom() >= 4,
+                            "compact label-to-combo gap too tight at {pw}x{ph} top={top} lsplit={left_split}"
+                        );
+                        assert!(ctrl.primary_btn.y - combo_visual.bottom() >= 6);
+                        assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 7);
+                        if ctrl_card_b - (left_split + 12) >= 164 {
+                            assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 10);
+                        }
                         for r in [
                             ctrl.backend_label,
                             combo_visual,
@@ -1993,7 +1992,16 @@ mod tests {
                         assert!(!mb.score_caption.intersects(mb.sparkline));
                         assert!(!mb.score_value.intersects(mb.sparkline));
                         assert_eq!(mb.sparkline.y, top + 56);
-                        assert_eq!(mb.sparkline.bottom(), mb.score_value.bottom());
+                        assert_eq!(mb.sparkline.bottom(), mb.score_value.bottom() - 2);
+                        let avail = mb.footer.rule_y - mb.score_value.y;
+                        let score_gap = mb.rows_top - mb.score_value.bottom();
+                        if avail >= 150 {
+                            assert!(score_gap >= 6, "expected score_gap >= 6 at avail={avail}, got {score_gap}");
+                            assert!(mb.rows_top - mb.sparkline.bottom() >= 8);
+                        } else {
+                            assert!(score_gap >= 4);
+                            assert!(mb.rows_top - mb.sparkline.bottom() >= 6);
+                        }
                         if right_w - 36 >= 240 {
                             assert!(mb.sparkline.w > 0);
                             assert_eq!(mb.score_value.right() + 12, mb.sparkline.x);
@@ -2011,6 +2019,8 @@ mod tests {
                         assert!(f.backend_label.right() + 4 <= f.backend_chip.x);
                         assert!(f.backend_chip.right() + 8 <= f.kernel_label.x);
                         assert!(f.kernel_label.right() + 4 <= f.kernel_chip.x);
+                        assert!(f.kernel_chip.w <= 68);
+                        assert_eq!(f.kernel_chip.right(), metrics_card_r - 18);
                         for r in [f.backend_label, f.backend_chip, f.kernel_label, f.kernel_chip] {
                             assert!(r.w > 0 && r.h > 0);
                             assert!(r.x >= right_x && r.right() <= metrics_card_r);
@@ -2049,6 +2059,10 @@ mod tests {
                                 );
                             }
                         }
+                        assert_eq!(act.title.x, right_x + 18);
+                        assert_eq!(act.ledger.x, right_x + 18);
+                        assert_eq!(act.ledger.right(), act_card_r - 18);
+                        assert_eq!(act.larger_btn.right(), act_card_r - 18);
                         assert_eq!(act.copy_btn.w, 62);
                         assert_eq!(act.smaller_btn.w, 31);
                         assert_eq!(act.larger_btn.w, 31);

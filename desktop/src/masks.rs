@@ -379,25 +379,9 @@ fn cpu_with_pool(
     simd: bool,
     pool: Option<&crate::screen::WorkPool>,
 ) -> Pair {
-    let mut piece = Vec::new();
-    let mut block = Vec::new();
-    cpu_with_pool_into(
-        frame,
-        [0, 0],
-        bg,
-        table,
-        rows,
-        simd,
-        pool,
-        &mut piece,
-        &mut block,
-    );
-    (piece, block)
-}
-
-#[cfg(any(feature = "cuda", feature = "opencl"))]
-fn cpu(frame: &Frame, bg: &[u8], table: &Tables, rows: [usize; 2], simd: bool) -> Pair {
-    cpu_with_pool(frame, bg, table, rows, simd, None)
+    let mut pair = Pair::default();
+    cpu_with_pool_into(frame, [0, 0], bg, table, rows, simd, pool, &mut pair.0, &mut pair.1);
+    pair
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -546,7 +530,14 @@ impl Masks {
     }
 
     #[cfg(any(feature = "cuda", feature = "opencl"))]
-    fn select(&mut self, f: &Frame, rows: [usize; 2], bg: &mut Vec<u8>) -> Option<Pair> {
+    fn select(
+        &mut self,
+        f: &Frame,
+        rows: [usize; 2],
+        bg: &mut Vec<u8>,
+        piece: &mut Vec<u8>,
+        block: &mut Vec<u8>,
+    ) -> Option<Pair> {
         if self.gpu.devices.is_none() {
             let mut devices = Vec::new();
             if self.gpu.cuda && matches!(self.mode, Mode::Auto | Mode::Cuda) {
@@ -567,7 +558,8 @@ impl Masks {
             return None;
         }
         background_into(f, &mut self.left, &mut self.right, bg);
-        let expected = cpu(f, bg, &self.table, rows, false);
+        // Only the scalar reference may borrow the outputs. Each device validates into fresh masks.
+        cpu_with_pool_into(f, [0, 0], bg, &self.table, rows, false, None, piece, block);
         let mut limit_ms = f64::INFINITY;
         if self.mode == Mode::Auto {
             let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
@@ -604,7 +596,7 @@ impl Masks {
         let mut validated = None;
         devices.retain_mut(|device| {
             let result = device.compute(f, bg, rows).and_then(|got| {
-                if got != expected {
+                if got.0 != *piece || got.1 != *block {
                     return Err("mask mismatch against CPU".into());
                 }
                 validated = (!compare).then_some(got);
@@ -626,6 +618,8 @@ impl Masks {
             self.last = devices[0].kind();
             return Some(pair);
         }
+        piece.clear();
+        block.clear();
         self.gpu.chosen = fastest_device(devices, limit_ms);
         if self.mode == Mode::Auto {
             let selected = self
@@ -668,7 +662,7 @@ impl Masks {
             let selecting = self.selects_gpu_this_frame();
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
             if selecting {
-                if let Some(pair) = self.select(f, rows, bg) {
+                if let Some(pair) = self.select(f, rows, bg, piece_out, block_out) {
                     (*piece_out, *block_out) = pair;
                     return Ok(());
                 }
