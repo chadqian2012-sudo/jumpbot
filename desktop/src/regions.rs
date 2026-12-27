@@ -798,7 +798,7 @@ impl Mask {
         count
     }
 
-    fn component_stats(&self, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
+    pub(crate) fn component_stats(&self, scratch: &mut RegionScratch) -> Vec<[i32; 5]> {
         self.label_runs::<true>(true, &mut scratch.spans, &mut scratch.parents);
         let count = Self::compact(&mut scratch.parents);
         let mut stats = Vec::with_capacity(count + 1);

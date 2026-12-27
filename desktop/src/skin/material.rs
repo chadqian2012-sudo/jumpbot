@@ -290,16 +290,13 @@ pub(super) fn recover_heads(
     let sub_y0 = sub_y as i32;
     let sub_x1 = (sub_x + b_w) as i32;
     let sub_y1 = (sub_y + b_h) as i32;
-    let has_interior_candidate = {
-        let spans = mask.spans_with(region_scratch);
-        spans.stats.iter().skip(1).any(|&[bx, by, bw, bh, _]| {
-            inside(Rect::new(bx, by, bw, bh), roi.size())
-                && bx < sub_x1
-                && bx + bw > sub_x0
-                && by < sub_y1
-                && by + bh > sub_y0
-        })
-    };
+    let has_interior_candidate = mask.component_stats(region_scratch).iter().skip(1).any(|&[bx, by, bw, bh, _]| {
+        inside(Rect::new(bx, by, bw, bh), roi.size())
+            && bx < sub_x1
+            && bx + bw > sub_x0
+            && by < sub_y1
+            && by + bh > sub_y0
+    });
     if !has_interior_candidate {
         mask.recycle(&mut mat_scratch.mask_bits);
         if !gold_only {
@@ -1245,17 +1242,15 @@ pub(super) fn visit_bodies(
         sub.open_rect(r_sub, morph_scratch);
         sub.close_rect(r_sub, morph_scratch);
         let min_foot_y = f64::from(sel_height) * sel_min_foot;
-        let can_have_substantial = !sub.is_empty() && {
-            let spans = sub.spans_with(region_scratch);
-            spans.stats.iter().skip(1).any(|&[bx, by, bw, bh, _]| {
+        let can_have_substantial = !sub.is_empty() && sub.component_stats(region_scratch).iter().skip(1)
+            .any(|&[bx, by, bw, bh, _]| {
                 f64::from(bw) / d >= 0.55
                     && f64::from(bh) / d >= 1.15
                     && f64::from(by) <= d * 0.35
                     && f64::from(by + bh + roi.y + origin_y) >= min_foot_y
                     && f64::from(bx + roi.x) <= cx
                     && f64::from(bx + bw + roi.x) >= cx
-            })
-        };
+            });
         cache.can_have_substantial = can_have_substantial;
         planes.push(m3);
         if repair > 3 {
@@ -1303,13 +1298,10 @@ pub(super) fn visit_bodies(
         if plane.is_empty() || planes[..idx].iter().any(|prev| prev == plane) {
             continue;
         }
-        let has_candidate = {
-            let spans = plane.spans_with(region_scratch);
-            spans.stats.iter().skip(1).any(|&[bx, by, bw, bh, _]| {
-                let b = Rect::new(bx, by, bw, bh);
-                inside(b, roi.size()) && accept_bounds(b + roi.tl())
-            })
-        };
+        let has_candidate = plane.component_stats(region_scratch).iter().skip(1).any(|&[bx, by, bw, bh, _]| {
+            let b = Rect::new(bx, by, bw, bh);
+            inside(b, roi.size()) && accept_bounds(b + roi.tl())
+        });
         if !has_candidate {
             continue;
         }
