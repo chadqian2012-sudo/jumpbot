@@ -596,6 +596,14 @@ pub fn roller_handoff_alpha(frac: f32) -> (f32, f32) {
     )
 }
 
+/// Outgoing and incoming primary labels use staggered fades.
+pub fn button_label_crossfade(t: f32) -> (f32, f32) {
+    (
+        1.0 - smootherstep(0.08, 0.50, t),
+        smootherstep(0.30, 0.88, t),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slot {
     Digit(Spring),
@@ -1636,6 +1644,38 @@ mod tests {
             assert!(o.max(inc) > 0.34, "opacity trough too dim at f={f}: out={o} in={inc}");
             assert!(o <= prev_out + 1e-6, "outgoing increased at f={f}: {prev_out} -> {o}");
             assert!(inc >= prev_in - 1e-6, "incoming decreased at f={f}: {prev_in} -> {inc}");
+            prev_out = o;
+            prev_in = inc;
+        }
+    }
+
+    #[test]
+    fn button_label_crossfade_is_monotonic_finite_guarded_and_cleanly_separated() {
+        assert_eq!(button_label_crossfade(-0.5), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(0.0), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(1.0), (0.0, 1.0));
+        assert_eq!(button_label_crossfade(1.5), (0.0, 1.0));
+        assert_eq!(button_label_crossfade(f32::NAN), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(f32::INFINITY), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(f32::NEG_INFINITY), (1.0, 0.0));
+
+        // Exact window endpoints and midpoint separation.
+        assert_eq!(button_label_crossfade(0.08), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(0.30).1, 0.0);
+        let (out_mid, in_mid) = button_label_crossfade(0.50);
+        assert_eq!(out_mid, 0.0);
+        assert!(in_mid > 0.20 && in_mid < 0.35, "in_mid={in_mid}");
+        assert_eq!(button_label_crossfade(0.88), (0.0, 1.0));
+
+        // Monotonicity across [0.0, 1.0].
+        let mut prev_out = 1.0_f32;
+        let mut prev_in = 0.0_f32;
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let (o, inc) = button_label_crossfade(t);
+            assert!((0.0..=1.0).contains(&o) && (0.0..=1.0).contains(&inc));
+            assert!(o <= prev_out + 1e-6, "outgoing increased at t={t}: {prev_out} -> {o}");
+            assert!(inc >= prev_in - 1e-6, "incoming decreased at t={t}: {prev_in} -> {inc}");
             prev_out = o;
             prev_in = inc;
         }

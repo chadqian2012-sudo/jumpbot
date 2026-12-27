@@ -7,15 +7,15 @@ use crate::{
         TileSpecs, CADENCE_HISTORY_CAP, MAX_BLOCK_REL_SIZE, MIN_BLOCK_REL_SIZE,
     },
     motion::{
-        breath_wave, charge_coil, cylinder_shade_factor, ease_out_cubic, impact_ring_curve,
-        platform_rise_curve, ribbon_retract_alpha, roller_handoff_alpha, rubber_band, safe_powf,
-        scroll_rubber_band, smootherstep, spring_curve, volume_squash_scale, Roller, Slot, Spring,
-        Spring2D,
+        breath_wave, button_label_crossfade, charge_coil, cylinder_shade_factor, ease_out_cubic,
+        impact_ring_curve, platform_rise_curve, ribbon_retract_alpha, roller_handoff_alpha,
+        rubber_band, safe_powf, scroll_rubber_band, smootherstep, spring_curve,
+        volume_squash_scale, Roller, Slot, Spring, Spring2D,
     },
     native::{wide, Id},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -476,7 +476,7 @@ impl Layout {
         let Self { w, .. } = self;
         let b = match id {
             Theme => rect(w - 158, 11, 134, 32),
-            Shortcuts => rect(w - 336, 91, 312, 32),
+            Shortcuts => rect(w - 336, 95, 312, 30),
             Notice => rect(24, 140, w - 48, 30),
             Phase => logical_rect(self.status_layout().phase_badge),
             PhaseNote => logical_rect(self.status_layout().phase_note),
@@ -808,6 +808,8 @@ pub struct Scene {
     pub phase_beacon_active: bool,
     pub top_sheen_active: bool,
     pub primary_live: bool,
+    pub primary_slide: Spring,
+    pub primary_prev_text: String,
     pub conn_state: ConnState,
     pub log_count: usize,
     pub countdown_ratio: Option<f32>,
@@ -1216,7 +1218,7 @@ impl Scene {
 
             text(59, 11, 132, 33, f.latin, c.ink, "J U M P B O T");
 
-            // Sculpted chamfered "运行控制" pill with 2-stop studio bevel, top specular & active beacon.
+            // Refined studio chamfered "运行控制" nav chip (calm surface, subtle amber rim & beacon).
             let pill_r = l.pixels(rect(192, 13, 98, 29));
             let pill_cut = l.px(6).max(3);
             let pill_w = (pill_r.right - pill_r.left).max(1);
@@ -1231,29 +1233,21 @@ impl Scene {
                 ),
                 hdr_shadow,
             );
-            let pill_bot = lerp_color(AMBER, rgb(0xd98700), 0.22);
-            let pill_top = lerp_color(AMBER, rgb(0xffcf66), 0.28);
-            chamfered_polygon(
-                dc,
-                pill_r,
-                pill_cut,
-                pill_bot,
-                lerp_color(AMBER, rgb(0xb87300), 0.28),
+            let pill_bg = c.chip;
+            let pill_border = lerp_color(
+                c.rule,
+                amber,
+                if self.primary_live { 0.72 } else { 0.42 },
             );
+            chamfered_polygon(dc, pill_r, pill_cut, pill_bg, pill_border);
             if pill_w > 4 && pill_h > 6 {
-                let half_h = (pill_h / 2).max(2);
-                fill(
-                    dc,
-                    rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 2).max(1), half_h),
-                    pill_top,
-                );
                 fill(
                     dc,
                     rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 3).max(1), 1),
-                    lerp_color(AMBER, rgb(0xfffefa), 0.50),
+                    lerp_color(pill_bg, rgb(0xfffefa), if is_dark { 0.14 } else { 0.75 }),
                 );
             }
-            // Subtle active breathing beacon dot inside the "运行控制" pill.
+            // Active breathing beacon dot inside the calm "运行控制" chip.
             let bx = pill_r.left + l.px(11);
             let by = (pill_r.top + pill_r.bottom) / 2;
             let bd_r = l.px(2).max(2);
@@ -1270,17 +1264,17 @@ impl Scene {
                     0.75
                 };
                 let ring_r = bd_r + l.px(2).max(1);
-                let ring_col = lerp_color(AMBER, rgb(0x171714), 0.26 + 0.34 * pulse);
+                let ring_col = lerp_color(pill_bg, amber, 0.28 + 0.36 * pulse);
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
                 SetDCPenColor(dc, ring_col);
                 Ellipse(dc, bx - ring_r, by - ring_r, bx + ring_r + 1, by + ring_r + 1);
                 SelectObject(dc, GetStockObject(DC_BRUSH));
-                let dot_col = lerp_color(rgb(0x171714), rgb(0x20683c), 0.35 + 0.30 * pulse);
+                let dot_col = lerp_color(amber, rgb(0xfff6dc), 0.18 * pulse);
                 SetDCPenColor(dc, dot_col);
                 SetDCBrushColor(dc, dot_col);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
             } else {
-                let rest_dot = lerp_color(AMBER, rgb(0x171714), 0.52);
+                let rest_dot = lerp_color(pill_bg, amber, 0.65);
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
                 SetDCPenColor(dc, rest_dot);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
@@ -1292,7 +1286,7 @@ impl Scene {
                 (pill_w - l.px(21)).max(1),
                 pill_h,
             );
-            label(dc, pill_tr, f.strong, rgb(0x171714), "运行控制", DT_CENTER);
+            label(dc, pill_tr, f.strong, c.ink, "运行控制", DT_CENTER);
 
             draw_eyebrow(24, 60, 310, 24, "//  JUMP CONSOLE");
             text(22, 82, 430, 48, f.title, c.ink, "跳一跳控制台");
@@ -1865,7 +1859,11 @@ impl Scene {
                             for slot in 0..n_slots {
                                 let bx = start_x + slot as i32 * (bar_w + gap);
                                 if slot < offset {
-                                    fill(dc, rect(bx, base_y - pip_h, bar_w, pip_h), pip_col);
+                                    fill(
+                                        dc,
+                                        rect(bx, base_y - pip_h - l.px(2), bar_w, pip_h),
+                                        pip_col,
+                                    );
                                 } else {
                                     let idx_bar = slot - offset;
                                     let bar = self.cadence_bars[idx_bar];
@@ -2119,12 +2117,13 @@ impl Scene {
         if self.fast_resize {
             let mut stretched = false;
             DIAGRAM_BUF.with(|cell| {
-                if let Ok(mut buf) = cell.try_borrow_mut() {
-                    if self.drag.is_some() {
-                        buf.release_scratch();
-                    }
-                    if !buf.out.dc.is_null() && buf.last_dark == is_dark_theme {
-                        let (sw, sh) = (buf.out.w, buf.out.h);
+                if let Ok(buf) = cell.try_borrow() {
+                    if !buf.out.dc.is_null()
+                        && buf.out_w > 0
+                        && buf.out_h > 0
+                        && buf.last_dark == is_dark_theme
+                    {
+                        let (sw, sh) = (buf.out_w, buf.out_h);
                         let old_mode = SetStretchBltMode(dc, COLORONCOLOR);
                         let (sx, sy, sw_src, sh_src, dx, dy, dw, dh) =
                             if sw > 6 && sh > 6 && px_w >= 6 && px_h >= 6 {
@@ -2220,7 +2219,6 @@ impl Scene {
                     buf.last_dark = is_dark_theme;
                 }
                 if prewarm_only {
-                    GdiFlush();
                     buf.prewarmed_frame = Some(prewarm_tag);
                     true
                 } else {
@@ -4467,6 +4465,8 @@ struct BackdropKey {
 struct DiagramBuffer {
     ss: Surface,
     out: Surface,
+    out_w: i32,
+    out_h: i32,
     cache: Option<DiagramCacheKey>,
     prewarmed_frame: Option<(Instant, i32, i32, bool, u64, u32)>,
     last_dark: bool,
@@ -4602,8 +4602,25 @@ impl DiagramBuffer {
     unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
         self.prewarmed_frame = None;
-        (self.ss.ensure(dc, w * 2, h * 2) && self.out.ensure(dc, w, h))
-            .then_some((self.ss.dc, self.out.dc))
+        let area_req = (w as i64) * (h as i64);
+        let area_cap = (self.out.w as i64) * (self.out.h as i64);
+        let need_alloc = self.out.dc.is_null()
+            || self.ss.dc.is_null()
+            || w > self.out.w
+            || h > self.out.h
+            || (area_cap > 0 && area_req * 2 < area_cap);
+        if need_alloc {
+            let cap_w = ((w + 127) & !127).max(64);
+            let cap_h = ((h + 127) & !127).max(64);
+            if !(self.ss.ensure(dc, cap_w * 2, cap_h * 2) && self.out.ensure(dc, cap_w, cap_h)) {
+                self.out_w = 0;
+                self.out_h = 0;
+                return None;
+            }
+        }
+        self.out_w = w;
+        self.out_h = h;
+        Some((self.ss.dc, self.out.dc))
     }
 
     fn build_static_backdrop_1x(&mut self, px_w: i32, px_h: i32, c: Colors, stage_alert: bool) {
@@ -4844,29 +4861,40 @@ impl DiagramBuffer {
                     *a = [lit; 2];
                     *b = [lit; 2];
                 }
-                expand_2x_row(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
+                expand_2x_row(
+                    &src[bx1..],
+                    &mut dst0[2 * bx1..2 * w_u],
+                    &mut dst1[2 * bx1..2 * w_u],
+                );
             } else {
-                expand_2x_row(src, dst0, dst1);
+                expand_2x_row(src, &mut dst0[..2 * w_u], &mut dst1[..2 * w_u]);
             }
         }
     }
 
     unsafe fn downsample_2x(&mut self) {
-        let (w, h) = (self.out.w as usize, self.out.h as usize);
+        let (w, h) = (self.out_w as usize, self.out_h as usize);
+        let out_stride = self.out.w as usize;
         let ss_stride = self.ss.w as usize;
-        debug_assert_eq!((ss_stride, self.ss.h as usize), (2 * w, 2 * h));
+        if w == 0 || h == 0 || w > out_stride || 2 * w > ss_stride || h > self.out.h as usize {
+            return;
+        }
         GdiFlush();
-        let src = std::slice::from_raw_parts(self.ss.bits, 4 * w * h);
-        let dst = std::slice::from_raw_parts_mut(self.out.bits, w * h);
-        for (pair, row) in src.chunks_exact(4 * w).zip(dst.chunks_exact_mut(w)) {
+        let src = std::slice::from_raw_parts(self.ss.bits, 2 * ss_stride * h);
+        let dst = std::slice::from_raw_parts_mut(self.out.bits, out_stride * h);
+        for (pair, row) in src
+            .chunks_exact(2 * ss_stride)
+            .zip(dst.chunks_exact_mut(out_stride))
+        {
             let (r0, r1) = pair.split_at(ss_stride);
-            downsample_2x_row(r0, r1, row);
+            downsample_2x_row(&r0[..2 * w], &r1[..2 * w], &mut row[..w]);
         }
     }
 }
 
 thread_local! {
     static BACKBUF: RefCell<Surface> = RefCell::default();
+    static BACKBUF_FULL_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static DIAGRAM_BUF: RefCell<DiagramBuffer> = RefCell::default();
     static LEDGER_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static WIDE_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
@@ -4874,15 +4902,31 @@ thread_local! {
 
 pub fn release_buffers() {
     BACKBUF.take();
+    BACKBUF_FULL_SIZE.set((0, 0));
     DIAGRAM_BUF.take();
     WIDE_SCRATCH.take();
 }
 
-// Retain the displayed image for immediate resize previews. The supersampling
-// and window scratch surfaces have no readers between paints.
+// Called when minimized to release large scratch surfaces while retaining the displayed output.
 pub fn idle() {
     BACKBUF.take();
+    BACKBUF_FULL_SIZE.set((0, 0));
     DIAGRAM_BUF.with_borrow_mut(DiagramBuffer::release_scratch);
+}
+
+/// Fast zero-`PrintWindow` copy of the last full-window parent backbuffer when dimensions match.
+#[allow(dead_code)]
+pub unsafe fn blit_backbuf_to_dc(dst: HDC, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 || BACKBUF_FULL_SIZE.get() != (w, h) {
+        return false;
+    }
+    BACKBUF.with(|cell| {
+        let Ok(buf) = cell.try_borrow() else { return false };
+        if buf.dc.is_null() || buf.w < w || buf.h < h {
+            return false;
+        }
+        BitBlt(dst, 0, 0, w, h, buf.dc, 0, 0, SRCCOPY) != 0
+    })
 }
 
 /// Render the animated stage before waiting for the next compositor tick.
@@ -4947,6 +4991,7 @@ unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
     BACKBUF.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
             if let Some(mem) = buf.backbuffer(dc, w, h) {
+                BACKBUF_FULL_SIZE.set((0, 0));
                 let saved = SaveDC(mem);
                 if SetWindowOrgEx(mem, r.left, r.top, null_mut()) != 0 {
                     draw(mem);
@@ -4981,6 +5026,13 @@ unsafe fn paint_region(scene: &Scene, dc: HDC, dirty: RECT) {
         return;
     }
     with_backbuffer(dc, dirty, |target| scene.draw(target, dirty));
+    if dirty.left == 0
+        && dirty.top == 0
+        && dirty.right == scene.layout.px(scene.layout.w)
+        && dirty.bottom == scene.layout.px(scene.layout.h)
+    {
+        BACKBUF_FULL_SIZE.set((dirty.right, dirty.bottom));
+    }
 }
 
 pub unsafe fn paint(hwnd: HWND) {
@@ -5681,6 +5733,34 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let has_vector_icon = matches!(id, Id::Primary | Id::Stop | Id::Check)
                 && btn_w >= s.layout.px(74)
                 || (show_copy_check && btn_w >= s.layout.px(44));
+            let draw_btn_label = |tr: RECT, align: u32| {
+                let t = s.primary_slide.value;
+                if id == Id::Primary
+                    && s.motion
+                    && t.is_finite()
+                    && t < 0.99
+                    && !s.primary_prev_text.is_empty()
+                    && s.primary_prev_text != text
+                {
+                    let (out_a, in_a) = button_label_crossfade(t);
+                    let shift = s.layout.px(4) as f32;
+                    let saved_lbl = SaveDC(dc);
+                    IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
+                    if out_a > 0.02 {
+                        let out_dy = -(t.clamp(0.0, 1.0) * shift).round() as i32;
+                        let out_r = rect(tr.left, tr.top + out_dy, tr.right - tr.left, tr.bottom - tr.top);
+                        label(dc, out_r, font, lerp_color(base, text_color, out_a), &s.primary_prev_text, align);
+                    }
+                    if in_a > 0.02 {
+                        let in_dy = ((1.0 - t.clamp(0.0, 1.0)) * shift).round() as i32;
+                        let in_r = rect(tr.left, tr.top + in_dy, tr.right - tr.left, tr.bottom - tr.top);
+                        label(dc, in_r, font, lerp_color(base, text_color, in_a), &text, align);
+                    }
+                    RestoreDC(dc, saved_lbl);
+                } else {
+                    label(dc, tr, font, text_color, &text, align);
+                }
+            };
             if has_vector_icon {
                 let sz = with_wide_scratch(&text, |wtxt| text_size(dc, font, wtxt));
                 let icon_w = if show_copy_check {
@@ -5794,9 +5874,9 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     (br.right - (gx + icon_w + gap) - s.layout.px(2)).max(1),
                     btn_h.max(1),
                 );
-                label(dc, tr, font, text_color, &text, DT_LEFT);
+                draw_btn_label(tr, DT_LEFT);
             } else {
-                label(dc, br, font, text_color, &text, DT_CENTER);
+                draw_btn_label(br, DT_CENTER);
             }
             if focus {
                 let inset = s.layout.px(if zoom { 2 } else { 3 });
@@ -6612,7 +6692,7 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
                 c.chip
             };
             let target_border = if is_gpu {
-                lerp_color(c.rule, amber, 0.78)
+                lerp_color(c.rule, amber, 0.52)
             } else if is_active_cpu {
                 lerp_color(c.rule, sage, 0.50)
             } else {
@@ -7233,6 +7313,7 @@ unsafe fn draw_parsed_jump_row(
     ease: f32,
     vis_fade: f32,
     selected: bool,
+    tabular_idx_w: i32,
     parsed: ParsedJumpLog<'_>,
 ) {
     let c = s.colors;
@@ -7258,7 +7339,6 @@ unsafe fn draw_parsed_jump_row(
     } else {
         lerp_color(row_bg, lerp_color(c.ink, accent_amber(c), 0.28), col_alpha)
     };
-    let tabular_idx_w = with_wide_scratch("第 99 跳", |w| text_size(mem, s.fonts.small, w).cx);
     if usable_w >= s.layout.px(248) {
         let idx_w = s.layout.px(54).max(tabular_idx_w + s.layout.px(2)).min(usable_w / 4);
         let out_w = s.layout.px(56).min(usable_w / 4);
@@ -7366,6 +7446,9 @@ pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
             if count > 0 {
                 let first = (scroll_px / item_h - 1).clamp(0, count);
                 let last = ((scroll_px + h) / item_h + 2).clamp(0, count);
+                // Hoist tabular jump-index measurement once per paint instead of per visible row.
+                let tabular_idx_w =
+                    with_wide_scratch("第 99 跳", |wt| text_size(mem, s.fonts.small, wt).cx);
                 LEDGER_WBUF.with_borrow_mut(|buf| {
                     for idx in first..last {
                         let row_top = r.top + idx * item_h - scroll_px;
@@ -7468,7 +7551,7 @@ pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
                         if let Some(parsed) = parse_jump_log(&line_str) {
                             draw_parsed_jump_row(
                                 mem, s, text_l, text_r, row_top, item_h, row_bg, fg, ease,
-                                vis_fade, selected, parsed,
+                                vis_fade, selected, tabular_idx_w, parsed,
                             );
                         } else {
                             let mut tr = rect(text_l, row_top, (text_r - text_l).max(1), item_h);
@@ -7918,6 +8001,8 @@ mod tests {
                     phase_beacon_active: charging > 0.0,
                     top_sheen_active: charging > 0.0,
                     primary_live: charging > 0.0,
+                    primary_slide: Spring::snappy(1.0),
+                    primary_prev_text: String::new(),
                     conn_state: ConnState::Connected,
                     log_count: 4,
                     countdown_ratio: None,
@@ -8155,5 +8240,36 @@ mod tests {
         assert!(mid > 0.0 && mid <= 1.0, "mid={mid}");
         r.snap();
         assert_eq!(leading_materialize_alpha(Id::Land, &r), None);
+    }
+
+    #[test]
+    fn v6_diagram_buffer_grows_with_headroom_and_shortcuts_baseline_aligned() {
+        let l = Layout::new(1200, 830, 96, 144, DEFAULT_RATIOS, [0; 3]);
+        let sc = l.bounds(Id::Shortcuts);
+        assert_eq!((sc.top, sc.bottom - sc.top), (95, 30));
+
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let mut db = DiagramBuffer::default();
+            assert!(db.ensure(screen, 530, 218).is_some());
+            let (cap_w0, cap_h0) = (db.out.w, db.out.h);
+            let bits0 = db.out.bits;
+            assert!(cap_w0 >= 530 && cap_h0 >= 218 && cap_w0 % 128 == 0 && cap_h0 % 128 == 0);
+            assert_eq!((db.out_w, db.out_h), (530, 218));
+
+            // Small resize deltas within headroom must reuse existing DIBs with 0 reallocs.
+            assert!(db.ensure(screen, 545, 230).is_some());
+            assert_eq!(db.out.bits, bits0, "small grow within headroom must not reallocate DIB");
+            assert_eq!((db.out_w, db.out_h), (545, 230));
+            assert!(db.ensure(screen, 500, 200).is_some());
+            assert_eq!(db.out.bits, bits0, "moderate shrink (>50% area) must reuse DIB");
+
+            // Large shrink dropping active area < 50% of capacity shrinks cleanly.
+            assert!(db.ensure(screen, 240, 120).is_some());
+            assert!(db.out.w <= cap_w0 && db.out.h <= cap_h0);
+            assert!((db.out.w, db.out.h) != (cap_w0, cap_h0));
+            ReleaseDC(null_mut(), screen);
+        }
     }
 }

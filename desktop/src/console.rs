@@ -1146,7 +1146,8 @@ pub fn controls_layout(left_width: i32, left_split: i32, window_h: i32) -> Contr
     let card_h = (card_bottom - body).max(158);
     let extra = (card_h - 158).max(0);
 
-    let top_pad = (extra / 5).min(14);
+    let top_pad = (extra / 4).min(14);
+    let bottom_pad = (10 + extra / 6).min(18);
     let label_y = body + 56 + top_pad;
     let label_h = 15;
     let combo_y = label_y + label_h + 4;
@@ -1154,7 +1155,7 @@ pub fn controls_layout(left_width: i32, left_split: i32, window_h: i32) -> Contr
     let row_gap = 8 + (extra / 4).min(16);
     let btn_h = (38 + (extra / 12).min(4)).min(42);
     let ideal_btn_y = combo_y + row_h + row_gap;
-    let max_btn_y = (card_bottom - 10 - btn_h).max(combo_y + row_h + 6);
+    let max_btn_y = (card_bottom - bottom_pad - btn_h).max(combo_y + row_h + 6);
     let btn_y = ideal_btn_y.min(max_btn_y);
 
     let inner_x = 42;
@@ -1945,7 +1946,10 @@ mod tests {
                         );
                         assert!(ctrl.primary_btn.y - combo_visual.bottom() >= 6);
                         assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 7);
-                        if ctrl_card_b - (left_split + 12) >= 164 {
+                        let ctrl_card_h = ctrl_card_b - (left_split + 12);
+                        if ctrl_card_h >= 206 {
+                            assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 18);
+                        } else if ctrl_card_h >= 164 {
                             assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 10);
                         }
                         for r in [
