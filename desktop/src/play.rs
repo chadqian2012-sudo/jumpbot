@@ -66,10 +66,17 @@ fn monotonic_seconds() -> Option<f64> {
 fn publish_status(dir: &Path, status: &Value) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, status)?;
+    file.write_all(&serde_json::to_vec(status)?)?;
     file.flush()?;
     file.persist(dir.join("status.json"))?;
     Ok(())
+}
+// Interim and replay panels may show different scores before the board changes.
+#[derive(Default)]
+struct FinishedBoard {
+    session: (isize, u32, u64),
+    takeoff: Option<(i32, Aim)>,
+    panels: [Option<i32>; 2],
 }
 struct Game<'a> {
     o: &'a Options,
@@ -84,7 +91,8 @@ struct Game<'a> {
     frame_period: Duration,
     round_start: Option<Duration>,
     observed_window: Option<(u64, Window)>,
-    // A daemon can begin another timed round before the menu has disappeared.
+    // A daemon round can end before the menu or the previous board disappears.
+    finished_board: Option<FinishedBoard>,
     pressed_button: Option<((isize, u32, bool), i64)>,
     status: Value,
 }
@@ -294,25 +302,27 @@ impl Game<'_> {
         &mut self,
         w: &Window,
         pending: &mut Option<Reference>,
+        scratch: &mut Detection,
     ) -> Option<Overlay> {
         if self.mode != CaptureMode::Screen || !w.is_foreground() {
             return None;
         }
         let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
-        let visible = if self.raw_scratch.bgr.capacity() >= w.width() * w.height() * 3 {
-            &mut self.raw_scratch
-        } else {
-            &mut Frame::default()
-        };
+        let mut temp = Frame::default();
+        let visible = [&mut self.raw_scratch, &mut self.frame_scratch]
+            .into_iter()
+            .find(|f| f.bgr.capacity() >= w.width() * w.height() * 3)
+            .unwrap_or(&mut temp);
         if !matches!(self.capturer.capture_into(w, self.mode, visible), Ok(true)) {
             return None;
         }
         let [wx, wy, _, _] = w.client_rect;
         self.vision.reset_prior();
-        let owner = hidden_piece_in_frames(self.vision, self.c, &raw, visible, |[l, t, r, b]| {
-            w.overlap([wx + l, wy + t, wx + r, wy + b])
-        });
+        let owner =
+            hidden_piece_in_frames(self.vision, self.c, raw, visible, scratch, |[l, t, r, b]| {
+                w.overlap([wx + l, wy + t, wx + r, wy + b])
+            });
         self.vision.reset_prior();
         let owner = owner?;
         (w.still_current().ok()? && w.is_foreground()).then_some(owner)
@@ -365,13 +375,13 @@ impl Game<'_> {
             })
         })
     }
-    fn ensure_artifact(&self, name: &str, frame: &Frame) -> Result<()> {
+    fn artifact_path(&self, name: &str) -> Result<PathBuf> {
         let dir = self.debug_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        frame.write(&dir.join(name))
+        Ok(dir.join(name))
     }
-    fn debug(&self, name: &str, f: &Frame) {
-        if let Err(e) = self.ensure_artifact(name, f) {
+    fn debug(&self, name: &str, write: impl FnOnce(PathBuf) -> Result<()>) {
+        if let Err(e) = self.artifact_path(name).and_then(write) {
             eprintln!("{e}")
         }
     }
@@ -463,8 +473,14 @@ impl Game<'_> {
                 .min(until.saturating_duration_since(start));
         }
         // A pause may still finish the first foreground observation of a sent jump.
-        let can_finish =
-            || reference_deadline.is_none() && start.elapsed() < timeout && w.is_foreground();
+        let initial = || reference_deadline.is_none() && start.elapsed() < timeout;
+        let can_finish = || initial() && w.is_foreground();
+        let wait = |ctl: &Controls, delay: Duration| {
+            let current = ctl.generation();
+            if current == g || initial() {
+                ctl.sleep(current, delay.min(deadline.saturating_sub(start.elapsed())));
+            }
+        };
         let mut last_score = None;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
@@ -511,10 +527,7 @@ impl Game<'_> {
                     anchor = None;
                     stable = 0;
                     last_score = None;
-                    self.ctl.sleep(
-                        self.ctl.generation(),
-                        ms(200.).min(deadline.saturating_sub(start.elapsed())),
-                    );
+                    wait(&self.ctl, ms(200.));
                     continue;
                 }
             };
@@ -577,11 +590,7 @@ impl Game<'_> {
             } else {
                 ms(self.c.f("settle_poll_ms"))
             };
-            self.ctl.sleep(
-                self.ctl.generation(),
-                poll.max(self.frame_period)
-                    .min(deadline.saturating_sub(start.elapsed())),
-            );
+            wait(&self.ctl, poll.max(self.frame_period));
         }
         let t = Instant::now();
         // Later HUD reads may advance the score without replacing the retained frame.
@@ -764,23 +773,21 @@ fn occlusion_message(id: u32) -> String {
 fn hidden_piece_in_frames(
     vision: &mut Vision,
     cfg: &Config,
-    game: &Frame,
+    mut game: Frame,
     visible: &Frame,
+    detection: &mut Detection,
     covering: impl FnOnce([i32; 4]) -> Option<Overlay>,
 ) -> Option<Overlay> {
-    if !game.valid()
-        || !visible.valid()
-        || (game.width, game.height) != (visible.width, visible.height)
-    {
+    if !visible.valid() || (game.width, game.height) != (visible.width, visible.height) {
         return None;
     }
     let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
-    let reference = normalized.as_ref().unwrap_or(game);
-    let mut detection = vision
-        .detect_piece_only_with_outline_cleaned(reference, rows.outline_cleaned())
+    let reference = normalized.as_ref().unwrap_or(&game);
+    vision
+        .detect_frame_into(reference, false, rows.outline_cleaned(), detection)
         .ok()?;
     crate::runtime::map_detection_to_capture(
-        &mut detection,
+        detection,
         game.width as f64 / reference.width as f64,
         rows,
     );
@@ -802,14 +809,16 @@ fn hidden_piece_in_frames(
     }
     vision.reset_prior();
     let mut scaled = normalized.unwrap_or_default();
+    // The raw comparison is complete. Reuse its same-size storage for any visible border.
     let (resized, vis_rows) = visible
-        .resized_for_recognition_into(cfg, &mut Frame::default(), &mut scaled)
+        .resized_for_recognition_into(cfg, &mut game, &mut scaled)
         .ok()?;
+    drop(game);
     let screen = if resized { &scaled } else { visible };
     vision
-        .detect_frame_into(screen, false, vis_rows.outline_cleaned(), &mut detection)
+        .detect_frame_into(screen, false, vis_rows.outline_cleaned(), detection)
         .ok()?;
-    detection.piece.is_none().then_some(owner)
+    detection.piece.take().is_none().then_some(owner)
 }
 
 fn same_window(a: &Window, b: &Window) -> bool {
@@ -964,14 +973,14 @@ fn diagnostics(game: &mut Game<'_>) -> Result<()> {
             } else {
                 format!("after_{:02}.png", i - 1)
             };
-            game.ensure_artifact(&name, &annotated(&f, &d))?;
+            annotated(f, &d).write_owned(&game.artifact_path(&name)?)?;
         } else {
             let name = if o.samples == 0 {
                 "probe.png".into()
             } else {
                 format!("sample_{i:03}.png")
             };
-            game.ensure_artifact(&name, &raw)?
+            raw.write_owned(&game.artifact_path(&name)?)?
         }
         if i + 1 < count {
             game.ctl.sleep(
@@ -1291,7 +1300,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         && cfg.f("press_bias_ratio") == 0.
         && cfg.f("low_ratio_trim_ratio") == 0.;
     let mut acquisition = Instant::now();
-    let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
     let per_band = o.calib_per_band.max(1);
@@ -1397,26 +1405,30 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         };
         let session = (w.hwnd, w.pid, g);
-        if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
+        let owner = score_window.or_else(|| game.finished_board.as_ref().map(|b| b.session));
+        if owner.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
             score_window = None;
-            finished_board = None;
+            game.finished_board = None;
             records.resync(None);
         }
         let state = game.screen.state(&f, cfg)?;
-        if state.is_result() && finished_board.is_none() {
+        let dead = state.is_result();
+        if dead {
             score_window.get_or_insert(session);
-            finished_board = game
-                .screen
-                .result_score(&f)
-                .filter(|&s| s > 0)
-                .map(|s| (s, None));
+            let panel = usize::from(matches!(state, ScreenState::Restart(_)));
+            let board = game.finished_board.get_or_insert(FinishedBoard {
+                session,
+                ..Default::default()
+            });
+            if board.panels[panel].is_none() {
+                board.panels[panel] = game.screen.result_score(&f).filter(|&s| s > 0);
+            }
         }
         if let ScreenState::Start(p) | ScreenState::Restart(p) = state {
             missing_under_overlay = None;
             previous_confirm = None;
             ripple_wait_start = None;
             game.vision.reset_prior();
-            let dead = state.is_result();
             game.report(
                 "acquiring",
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
@@ -1439,7 +1451,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 {
                     PressOutcome::Sent => {
                         if !dead {
-                            finished_board = None;
+                            game.finished_board = None;
                         }
                         game.pressed_button = Some((button, 0));
                         score_window = Some(session);
@@ -1479,7 +1491,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
             };
             if state == ScreenState::UnknownDark && game.status["state"] != phase {
-                game.debug("last_unrecognized_dark.png", &f);
+                game.debug("last_unrecognized_dark.png", |p| std::mem::take(&mut f).write_owned(&p));
             }
             game.report(phase, json!({"game_state":phase,"stop_reason":reason}));
             attempts = 0;
@@ -1494,7 +1506,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
-        let curr_score = if pair.is_some() || (score_window.is_none() && !overlay) {
+        let preview = score_window.is_none() && game.status["score"].is_null();
+        let curr_score = if pair.is_some() || (preview && game.finished_board.is_none() && !overlay) {
             dark_score.or_else(|| game.screen.score(&f, cfg))
         } else {
             None
@@ -1502,16 +1515,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if overlay {
             records.interrupt();
             game.vision.reset_prior();
-        } else if score_window.is_none() {
-            score_window = Some(session);
-            records.resync(curr_score);
         }
         // A frozen previous board can pass both stability reads. Its score is
         // evidence against a replay, never the new game's scoring baseline.
-        let stale = finished_board.is_some_and(|(score, previous)| {
-            curr_score == Some(score)
-                && pair.is_some_and(|(aim, _)| previous.is_none() || aim.confirmed(previous, cfg))
-        });
+        let stale = match (&game.finished_board, curr_score, pair) {
+            (Some(board), Some(score), Some((aim, _))) => match board.takeoff {
+                Some((old, pos)) if old == score => aim.confirmed(Some(pos), cfg),
+                _ => board.panels.contains(&Some(score)),
+            },
+            _ => false,
+        };
         let game_state = if stale {
             "waiting_new_board"
         } else if d.piece.is_none() {
@@ -1522,6 +1535,17 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             "playing"
         };
         let pair = pair.filter(|_| !stale);
+        // Before the first press, keep the displayed score through a conflicting
+        // sample. Only the confirmed takeoff can set the scoring baseline.
+        let preview_score = if score_window.is_some() || stale {
+            json!(records.prev)
+        } else if preview
+            || (pair.is_some() && previous_confirm.is_some_and(|prev| prev.score == curr_score))
+        {
+            json!(curr_score)
+        } else {
+            game.status["score"].take()
+        };
         let shape = pair.map(|_| {
             use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
             if game.vision.last_target_diag().is_some_and(|diag| {
@@ -1540,7 +1564,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         game.report("acquiring", json!({
             "piece_source": d.piece.as_ref().map(|p| p.source),
             "piece_shape_score": d.piece.as_ref().map(|p| p.shape_score),
-            "game_state": game_state, "stop_reason": "", "score": records.prev, "streak": records.streak,
+            "game_state": game_state, "stop_reason": "", "score": preview_score, "streak": records.streak,
             "target_shape": shape, "target_size_ratio": size
         }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
@@ -1558,7 +1582,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if !retry && d.piece.is_none() && overlay {
                 let (since, pending) =
                     missing_under_overlay.get_or_insert_with(|| (Instant::now(), None));
-                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending) {
+                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending, &mut d) {
                     if game.ctl.guard(g, true).is_ok() {
                         return Err(occlusion_message(id));
                     }
@@ -1579,7 +1603,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     "fail_{}.png",
                     chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
                 ),
-                &f,
+                |p| std::mem::take(&mut f).write_owned(&p),
             );
             let reason = if stale {
                 "重玩后仍是上一局的画面，请确认新棋盘已出现"
@@ -1783,7 +1807,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
-            let pending = match game.hidden_piece_overlay(&w, &mut reference) {
+            if let Some(prior) = landing.detect.take() {
+                scratch = prior;
+            }
+            let pending = match game.hidden_piece_overlay(&w, &mut reference, &mut scratch) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
                     true
@@ -1805,9 +1832,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             if let Some(frame) = landing.frame.take() {
                 game.frame_scratch = frame;
-            }
-            if let Some(prior) = landing.detect.take() {
-                scratch = prior;
             }
             observation = game.settle(&w, g, scores, &f, &mut scratch, reference_deadline);
         }
@@ -1877,6 +1901,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if let Some(waited) = bonus_wait {
             landed.score_ms += waited.as_secs_f64() * 1000.;
         }
+        drop(dwell_reread);
         let closed_loop = if let Some(dead_frame) = dead_dwell_frame {
             landed.replace_with_dead_frame(dead_frame);
             None
@@ -1895,7 +1920,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if o.save_debug {
             game.debug(
                 &format!("jump_{:04}_before.png", records.index + 1),
-                &annotated(&f, &d),
+                |p| annotated(f.clone(), &d).write_owned(&p),
             )
         }
         if landed.result == "landed" {
@@ -1924,9 +1949,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 death_streak = 0
             }
         }
-        finished_board = takeoff_score
+        game.finished_board = takeoff_score
             .filter(|_| landed.result == "dead")
-            .map(|score| (score, Some(aim)));
+            .map(|score| FinishedBoard {
+                session,
+                takeoff: Some((score, aim)),
+                ..Default::default()
+            });
         let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,
@@ -1943,9 +1972,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             } else {
                 outcome.result
             };
-            game.debug(&format!("{tag}_{id}_before.png"), &f);
+            game.debug(&format!("{tag}_{id}_before.png"), |p| f.write(&p));
             if let Some(after) = &landed.frame {
-                game.debug(&format!("{tag}_{id}_after.png"), after)
+                game.debug(&format!("{tag}_{id}_after.png"), |p| after.write(&p))
             }
             let diag_report = build_diag_report(
                 tag,
@@ -2119,6 +2148,7 @@ pub(crate) fn run(
         frame_period: refresh_period(),
         round_start: None,
         observed_window: None,
+        finished_board: None,
         pressed_button: None,
         status: json!({}),
     };
@@ -2189,9 +2219,10 @@ mod tests {
         let piece = vision.detect_piece_only(&game).unwrap().piece.unwrap();
         let [x, y, w, h] = piece.bbox;
         let mut visible = game.clone();
+        let mut scratch = Detection::default();
         let mut check = |screen: &Frame, pid| {
             vision.reset_prior();
-            hidden_piece_in_frames(&mut vision, &cfg, &game, screen, |bounds| {
+            hidden_piece_in_frames(&mut vision, &cfg, game.clone(), screen, &mut scratch, |bounds| {
                 assert_eq!(bounds, [x, y, x + w, y + h]);
                 pid
             })

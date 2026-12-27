@@ -409,6 +409,12 @@ pub enum Mode {
     Selftest,
     Stopping,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryAction {
+    Start = 1,
+    Pause,
+    Resume,
+}
 pub struct Console {
     pub ready: bool,
     pub mode: Mode,
@@ -473,11 +479,11 @@ impl Console {
             && (self.phase == "playing"
                 || (self.phase == "acquiring" && self.status["game_state"] == "playing"))
     }
-    pub fn primary_label(&self) -> &str {
+    pub fn primary_action(&self) -> (PrimaryAction, &'static str) {
         match (self.mode, self.phase.as_str()) {
-            (Mode::Idle, _) => "启动脚本",
-            (_, "paused") => "恢复运行",
-            _ => "暂停运行",
+            (Mode::Idle, _) => (PrimaryAction::Start, "启动脚本"),
+            (_, "paused") => (PrimaryAction::Resume, "恢复运行"),
+            _ => (PrimaryAction::Pause, "暂停运行"),
         }
     }
     pub fn update(&mut self, s: Value) {
@@ -1146,7 +1152,8 @@ pub fn controls_layout(left_width: i32, left_split: i32, window_h: i32) -> Contr
     let card_h = (card_bottom - body).max(158);
     let extra = (card_h - 158).max(0);
 
-    let top_pad = (extra / 5).min(14);
+    let top_pad = (extra / 4).min(14);
+    let bottom_pad = (10 + extra / 6).min(18);
     let label_y = body + 56 + top_pad;
     let label_h = 15;
     let combo_y = label_y + label_h + 4;
@@ -1154,7 +1161,7 @@ pub fn controls_layout(left_width: i32, left_split: i32, window_h: i32) -> Contr
     let row_gap = 8 + (extra / 4).min(16);
     let btn_h = (38 + (extra / 12).min(4)).min(42);
     let ideal_btn_y = combo_y + row_h + row_gap;
-    let max_btn_y = (card_bottom - 10 - btn_h).max(combo_y + row_h + 6);
+    let max_btn_y = (card_bottom - bottom_pad - btn_h).max(combo_y + row_h + 6);
     let btn_y = ideal_btn_y.min(max_btn_y);
 
     let inner_x = 42;
@@ -1945,7 +1952,10 @@ mod tests {
                         );
                         assert!(ctrl.primary_btn.y - combo_visual.bottom() >= 6);
                         assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 7);
-                        if ctrl_card_b - (left_split + 12) >= 164 {
+                        let ctrl_card_h = ctrl_card_b - (left_split + 12);
+                        if ctrl_card_h >= 206 {
+                            assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 18);
+                        } else if ctrl_card_h >= 164 {
                             assert!(ctrl.primary_btn.bottom() <= ctrl_card_b - 10);
                         }
                         for r in [
@@ -2409,5 +2419,51 @@ mod tests {
         // Next session start clears tile_specs cleanly.
         c.started(false);
         assert_eq!(c.tile_specs, TileSpecs::new());
+    }
+
+    #[test]
+    fn controls_form_row_aligns_daemon_check_to_backend_combo_centerline() {
+        for (pw, ph, dpi) in [
+            (700, 550, 96),
+            (720, 560, 96),
+            (720, 560, 144),
+            (1040, 700, 96),
+            (1200, 830, 96),
+            (1200, 830, 144),
+            (1440, 860, 96),
+            (1440, 860, 192),
+        ] {
+            let scale = (dpi as f32 / 96.0)
+                .min(pw as f32 / 860.0)
+                .min(ph as f32 / 640.0);
+            let w = (pw as f32 / scale).round() as i32;
+            let h = (ph as f32 / scale).round() as i32;
+            let col = (32 + ((w - 64) as f32 * 0.58).round() as i32)
+                .clamp(32 + 380, w - 32 - 304);
+            let left_w = col - 32;
+
+            for top in [144, 178] {
+                let lrow_lo = top + 210;
+                let lrow_hi = h - 194;
+                let left_split =
+                    (top + ((h - 24 - top) as f32 * 0.66).round() as i32).clamp(lrow_lo, lrow_hi);
+                let ctrl = controls_layout(left_w, left_split, h);
+
+                let card_h = ((h - 24) - (left_split + 12)).max(158);
+                let expected_closed_h = if card_h - 158 >= 12 { 34 } else { 32 };
+
+                assert_eq!(ctrl.daemon_check.y, ctrl.backend_combo.y);
+                assert_eq!(ctrl.daemon_check.h, expected_closed_h);
+                assert_eq!(
+                    ctrl.daemon_check.y * 2 + ctrl.daemon_check.h,
+                    ctrl.backend_combo.y * 2 + expected_closed_h
+                );
+                assert_eq!(ctrl.backend_combo.y - ctrl.backend_label.bottom(), 4);
+                let expected_gap = if left_w >= 440 { 16 } else { 14 };
+                assert_eq!(ctrl.daemon_check.x - ctrl.backend_combo.right(), expected_gap);
+                assert_eq!(ctrl.daemon_check.right(), 24 + left_w - 18);
+                assert!(ctrl.primary_btn.y >= ctrl.daemon_check.bottom() + 6);
+            }
+        }
     }
 }

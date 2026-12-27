@@ -7,10 +7,10 @@ use crate::{
         TileSpecs, CADENCE_HISTORY_CAP, MAX_BLOCK_REL_SIZE, MIN_BLOCK_REL_SIZE,
     },
     motion::{
-        breath_wave, charge_coil, cylinder_shade_factor, ease_out_cubic, impact_ring_curve,
-        platform_rise_curve, ribbon_retract_alpha, roller_handoff_alpha, rubber_band, safe_powf,
-        scroll_rubber_band, smootherstep, spring_curve, volume_squash_scale, Roller, Slot, Spring,
-        Spring2D,
+        breath_wave, button_label_crossfade, charge_coil, cylinder_shade_factor, ease_out_cubic,
+        hover_lift_px, impact_ring_curve, platform_rise_curve, ribbon_retract_alpha,
+        roller_handoff_alpha, rubber_band, safe_powf, scroll_rubber_band, smootherstep,
+        spring_curve, volume_squash_scale, Roller, Slot, Spring, Spring2D,
     },
     native::{wide, Id},
 };
@@ -476,7 +476,7 @@ impl Layout {
         let Self { w, .. } = self;
         let b = match id {
             Theme => rect(w - 158, 11, 134, 32),
-            Shortcuts => rect(w - 336, 91, 312, 32),
+            Shortcuts => rect(w - 336, 95, 312, 30),
             Notice => rect(24, 140, w - 48, 30),
             Phase => logical_rect(self.status_layout().phase_badge),
             PhaseNote => logical_rect(self.status_layout().phase_note),
@@ -517,6 +517,15 @@ impl Layout {
         self.pixels(b)
     }
 }
+/// Include all selectable log sizes and the combo row so later edits can reuse the scale.
+pub fn font_pixel_heights_differ(a: f32, b: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return true;
+    }
+    let px_at = |h: i32, s: f32| (h as f32 * s).round() as i32;
+    (10..=21).chain([28, 34, 42]).any(|h| px_at(h, a) != px_at(h, b))
+}
+
 pub struct Fonts {
     pub body: HFONT,
     pub log: HFONT,
@@ -808,6 +817,8 @@ pub struct Scene {
     pub phase_beacon_active: bool,
     pub top_sheen_active: bool,
     pub primary_live: bool,
+    pub primary_slide: Spring,
+    pub primary_prev_text: String,
     pub conn_state: ConnState,
     pub log_count: usize,
     pub countdown_ratio: Option<f32>,
@@ -1216,7 +1227,7 @@ impl Scene {
 
             text(59, 11, 132, 33, f.latin, c.ink, "J U M P B O T");
 
-            // Sculpted chamfered "运行控制" pill with 2-stop studio bevel, top specular & active beacon.
+            // Refined studio chamfered "运行控制" nav chip (calm surface, subtle amber rim & beacon).
             let pill_r = l.pixels(rect(192, 13, 98, 29));
             let pill_cut = l.px(6).max(3);
             let pill_w = (pill_r.right - pill_r.left).max(1);
@@ -1231,29 +1242,21 @@ impl Scene {
                 ),
                 hdr_shadow,
             );
-            let pill_bot = lerp_color(AMBER, rgb(0xd98700), 0.22);
-            let pill_top = lerp_color(AMBER, rgb(0xffcf66), 0.28);
-            chamfered_polygon(
-                dc,
-                pill_r,
-                pill_cut,
-                pill_bot,
-                lerp_color(AMBER, rgb(0xb87300), 0.28),
-            );
+            let pill_bg = c.chip;
+            let pill_border = if self.primary_live {
+                lerp_color(c.rule, amber, 0.72)
+            } else {
+                lerp_color(c.rule, c.muted, 0.35)
+            };
+            chamfered_polygon(dc, pill_r, pill_cut, pill_bg, pill_border);
             if pill_w > 4 && pill_h > 6 {
-                let half_h = (pill_h / 2).max(2);
-                fill(
-                    dc,
-                    rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 2).max(1), half_h),
-                    pill_top,
-                );
                 fill(
                     dc,
                     rect(pill_r.left + 1, pill_r.top + 1, (pill_w - 3).max(1), 1),
-                    lerp_color(AMBER, rgb(0xfffefa), 0.50),
+                    lerp_color(pill_bg, rgb(0xfffefa), if is_dark { 0.14 } else { 0.75 }),
                 );
             }
-            // Subtle active breathing beacon dot inside the "运行控制" pill.
+            // Active breathing beacon dot inside the calm "运行控制" chip.
             let bx = pill_r.left + l.px(11);
             let by = (pill_r.top + pill_r.bottom) / 2;
             let bd_r = l.px(2).max(2);
@@ -1270,17 +1273,17 @@ impl Scene {
                     0.75
                 };
                 let ring_r = bd_r + l.px(2).max(1);
-                let ring_col = lerp_color(AMBER, rgb(0x171714), 0.26 + 0.34 * pulse);
+                let ring_col = lerp_color(pill_bg, amber, 0.28 + 0.36 * pulse);
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
                 SetDCPenColor(dc, ring_col);
                 Ellipse(dc, bx - ring_r, by - ring_r, bx + ring_r + 1, by + ring_r + 1);
                 SelectObject(dc, GetStockObject(DC_BRUSH));
-                let dot_col = lerp_color(rgb(0x171714), rgb(0x20683c), 0.35 + 0.30 * pulse);
+                let dot_col = lerp_color(amber, rgb(0xfff6dc), 0.18 * pulse);
                 SetDCPenColor(dc, dot_col);
                 SetDCBrushColor(dc, dot_col);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
             } else {
-                let rest_dot = lerp_color(AMBER, rgb(0x171714), 0.52);
+                let rest_dot = lerp_color(pill_bg, c.muted, 0.65);
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
                 SetDCPenColor(dc, rest_dot);
                 Ellipse(dc, bx - bd_r, by - bd_r, bx + bd_r + 1, by + bd_r + 1);
@@ -1292,7 +1295,7 @@ impl Scene {
                 (pill_w - l.px(21)).max(1),
                 pill_h,
             );
-            label(dc, pill_tr, f.strong, rgb(0x171714), "运行控制", DT_CENTER);
+            label(dc, pill_tr, f.strong, c.ink, "运行控制", DT_CENTER);
 
             draw_eyebrow(24, 60, 310, 24, "//  JUMP CONSOLE");
             text(22, 82, 430, 48, f.title, c.ink, "跳一跳控制台");
@@ -1865,7 +1868,11 @@ impl Scene {
                             for slot in 0..n_slots {
                                 let bx = start_x + slot as i32 * (bar_w + gap);
                                 if slot < offset {
-                                    fill(dc, rect(bx, base_y - pip_h, bar_w, pip_h), pip_col);
+                                    fill(
+                                        dc,
+                                        rect(bx, base_y - pip_h - l.px(2), bar_w, pip_h),
+                                        pip_col,
+                                    );
                                 } else {
                                     let idx_bar = slot - offset;
                                     let bar = self.cadence_bars[idx_bar];
@@ -2123,8 +2130,12 @@ impl Scene {
                     if self.drag.is_some() {
                         buf.release_scratch();
                     }
-                    if !buf.out.dc.is_null() && buf.last_dark == is_dark_theme {
-                        let (sw, sh) = (buf.out.w, buf.out.h);
+                    if !buf.out.dc.is_null()
+                        && buf.out_w > 0
+                        && buf.out_h > 0
+                        && buf.last_dark == is_dark_theme
+                    {
+                        let (sw, sh) = (buf.out_w, buf.out_h);
                         let old_mode = SetStretchBltMode(dc, COLORONCOLOR);
                         let (sx, sy, sw_src, sh_src, dx, dy, dw, dh) =
                             if sw > 6 && sh > 6 && px_w >= 6 && px_h >= 6 {
@@ -2220,7 +2231,6 @@ impl Scene {
                     buf.last_dark = is_dark_theme;
                 }
                 if prewarm_only {
-                    GdiFlush();
                     buf.prewarmed_frame = Some(prewarm_tag);
                     true
                 } else {
@@ -4467,6 +4477,8 @@ struct BackdropKey {
 struct DiagramBuffer {
     ss: Surface,
     out: Surface,
+    out_w: i32,
+    out_h: i32,
     cache: Option<DiagramCacheKey>,
     prewarmed_frame: Option<(Instant, i32, i32, bool, u64, u32)>,
     last_dark: bool,
@@ -4592,6 +4604,11 @@ fn downsample_2x_row(r0: &[u32], r1: &[u32], dst: &mut [u32]) {
     downsample_2x_row_scalar(r0, r1, dst);
 }
 
+/// Pre-aligned stage capacity so `ss` (2x) is 1024-aligned width, 512-aligned height (min 1024x512).
+fn grow_capacity_stage(w: i32, h: i32) -> (i32, i32) {
+    ((w + 511) & !511, (h + 255) & !255)
+}
+
 impl DiagramBuffer {
     fn release_scratch(&mut self) {
         self.ss = Surface::default();
@@ -4602,8 +4619,21 @@ impl DiagramBuffer {
     unsafe fn ensure(&mut self, dc: HDC, w: i32, h: i32) -> Option<(HDC, HDC)> {
         self.cache = None;
         self.prewarmed_frame = None;
-        (self.ss.ensure(dc, w * 2, h * 2) && self.out.ensure(dc, w, h))
-            .then_some((self.ss.dc, self.out.dc))
+        let area_req = (w as i64) * (h as i64);
+        let area_cap = (self.out.w as i64) * (self.out.h as i64);
+        let (cw, ch) = if w > self.out.w || h > self.out.h || area_req * 4 < area_cap {
+            grow_capacity_stage(w, h)
+        } else {
+            (self.out.w, self.out.h)
+        };
+        if !self.ss.ensure(dc, cw * 2, ch * 2) || !self.out.ensure(dc, cw, ch) {
+            self.out_w = 0;
+            self.out_h = 0;
+            return None;
+        }
+        self.out_w = w;
+        self.out_h = h;
+        Some((self.ss.dc, self.out.dc))
     }
 
     fn build_static_backdrop_1x(&mut self, px_w: i32, px_h: i32, c: Colors, stage_alert: bool) {
@@ -4844,23 +4874,33 @@ impl DiagramBuffer {
                     *a = [lit; 2];
                     *b = [lit; 2];
                 }
-                expand_2x_row(&src[bx1..], &mut dst0[2 * bx1..], &mut dst1[2 * bx1..]);
+                expand_2x_row(
+                    &src[bx1..],
+                    &mut dst0[2 * bx1..2 * w_u],
+                    &mut dst1[2 * bx1..2 * w_u],
+                );
             } else {
-                expand_2x_row(src, dst0, dst1);
+                expand_2x_row(src, &mut dst0[..2 * w_u], &mut dst1[..2 * w_u]);
             }
         }
     }
 
     unsafe fn downsample_2x(&mut self) {
-        let (w, h) = (self.out.w as usize, self.out.h as usize);
+        let (w, h) = (self.out_w as usize, self.out_h as usize);
+        let out_stride = self.out.w as usize;
         let ss_stride = self.ss.w as usize;
-        debug_assert_eq!((ss_stride, self.ss.h as usize), (2 * w, 2 * h));
+        if w == 0 || h == 0 || w > out_stride || 2 * w > ss_stride || h > self.out.h as usize {
+            return;
+        }
         GdiFlush();
-        let src = std::slice::from_raw_parts(self.ss.bits, 4 * w * h);
-        let dst = std::slice::from_raw_parts_mut(self.out.bits, w * h);
-        for (pair, row) in src.chunks_exact(4 * w).zip(dst.chunks_exact_mut(w)) {
+        let src = std::slice::from_raw_parts(self.ss.bits, 2 * ss_stride * h);
+        let dst = std::slice::from_raw_parts_mut(self.out.bits, out_stride * h);
+        for (pair, row) in src
+            .chunks_exact(2 * ss_stride)
+            .zip(dst.chunks_exact_mut(out_stride))
+        {
             let (r0, r1) = pair.split_at(ss_stride);
-            downsample_2x_row(r0, r1, row);
+            downsample_2x_row(&r0[..2 * w], &r1[..2 * w], &mut row[..w]);
         }
     }
 }
@@ -4878,8 +4918,7 @@ pub fn release_buffers() {
     WIDE_SCRATCH.take();
 }
 
-// Retain the displayed image for immediate resize previews. The supersampling
-// and window scratch surfaces have no readers between paints.
+// The last rendered image remains available for drag and resize.
 pub fn idle() {
     BACKBUF.take();
     DIAGRAM_BUF.with_borrow_mut(DiagramBuffer::release_scratch);
@@ -5456,8 +5495,10 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     .round()
                     .clamp(0.0, 2.0) as i32
             };
-            let lift_px = if !zoom && en > 0.25 {
-                (lift_f * 1.0).round() as i32
+            let lift_px = if en > 0.25 && !(is_seg_left || is_seg_right) {
+                hover_lift_px(hover, press_pos, s.layout.scale)
+                    .round()
+                    .clamp(-1.0, if zoom { 1.0 } else { 2.0 }) as i32
             } else {
                 0
             };
@@ -5681,6 +5722,35 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
             let has_vector_icon = matches!(id, Id::Primary | Id::Stop | Id::Check)
                 && btn_w >= s.layout.px(74)
                 || (show_copy_check && btn_w >= s.layout.px(44));
+            let draw_btn_label = |tr: RECT, align: u32| {
+                let t = s.primary_slide.value;
+                if id == Id::Primary
+                    && s.motion
+                    && t.is_finite()
+                    && t < 0.99
+                    && !s.primary_prev_text.is_empty()
+                    && s.primary_prev_text != text
+                {
+                    // A live button must show the action it will take, even on the first frame.
+                    let (out_a, in_a) = if off { button_label_crossfade(t) } else { (0.0, 1.0) };
+                    let shift = s.layout.px(4) as f32;
+                    let saved_lbl = SaveDC(dc);
+                    IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
+                    if out_a > 0.02 {
+                        let out_dy = -(t.clamp(0.0, 1.0) * shift).round() as i32;
+                        let out_r = rect(tr.left, tr.top + out_dy, tr.right - tr.left, tr.bottom - tr.top);
+                        label(dc, out_r, font, lerp_color(base, text_color, out_a), &s.primary_prev_text, align);
+                    }
+                    if in_a > 0.02 {
+                        let in_dy = ((1.0 - t) * shift).round() as i32;
+                        let in_r = rect(tr.left, tr.top + in_dy, tr.right - tr.left, tr.bottom - tr.top);
+                        label(dc, in_r, font, lerp_color(base, text_color, in_a), &text, align);
+                    }
+                    RestoreDC(dc, saved_lbl);
+                } else {
+                    label(dc, tr, font, text_color, &text, align);
+                }
+            };
             if has_vector_icon {
                 let sz = with_wide_scratch(&text, |wtxt| text_size(dc, font, wtxt));
                 let icon_w = if show_copy_check {
@@ -5794,9 +5864,9 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     (br.right - (gx + icon_w + gap) - s.layout.px(2)).max(1),
                     btn_h.max(1),
                 );
-                label(dc, tr, font, text_color, &text, DT_LEFT);
+                draw_btn_label(tr, DT_LEFT);
             } else {
-                label(dc, br, font, text_color, &text, DT_CENTER);
+                draw_btn_label(br, DT_CENTER);
             }
             if focus {
                 let inset = s.layout.px(if zoom { 2 } else { 3 });
@@ -6612,7 +6682,7 @@ pub unsafe fn metric_chip(hwnd: HWND, dc: HDC, id: Id) {
                 c.chip
             };
             let target_border = if is_gpu {
-                lerp_color(c.rule, amber, 0.78)
+                lerp_color(c.rule, amber, 0.52)
             } else if is_active_cpu {
                 lerp_color(c.rule, sage, 0.50)
             } else {
@@ -6828,8 +6898,9 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
                 0
             };
             let shrink = (press * s.layout.px(1) as f32).round() as i32 - pop;
+            let opt_y = s.layout.px(1);
             let bx = (r.left + s.layout.px(3) + shrink).max(r.left + 1);
-            let by = (r.top + (r.bottom - r.top - box_sz) / 2 + shrink).max(r.top + 1);
+            let by = (r.top + (r.bottom - r.top - box_sz) / 2 - opt_y + shrink).max(r.top + 1);
             let sz = (box_sz - 2 * shrink).max(8);
             let box_r = rect(bx, by, sz, sz);
             // Warm hover halo around checkbox when hovered.
@@ -6905,7 +6976,7 @@ pub unsafe fn daemon_checkbox(hwnd: HWND, dc: HDC, focused: bool, disabled: bool
             let tx = bx + sz + s.layout.px(9);
             let tr = rect(
                 tx,
-                r.top,
+                (r.top - opt_y).max(r.top - 1),
                 (r.right - tx - s.layout.px(4)).max(1),
                 (r.bottom - r.top).max(1),
             );
@@ -7007,7 +7078,13 @@ pub unsafe fn backend_combo(hwnd: HWND, dc: HDC, focused: bool, disabled: bool) 
             } else {
                 (hover.max(open_t) * (1.0 - press)).clamp(0.0, 1.0)
             };
-            let lift_px = (lift_f * 1.0).round() as i32;
+            let lift_px = if disabled {
+                0
+            } else {
+                hover_lift_px(hover.max(open_t), press, s.layout.scale)
+                    .round()
+                    .clamp(-1.0, 2.0) as i32
+            };
             let rest_drop = 1;
             let br = RECT {
                 left: r.left,
@@ -7233,6 +7310,7 @@ unsafe fn draw_parsed_jump_row(
     ease: f32,
     vis_fade: f32,
     selected: bool,
+    tabular_idx_w: i32,
     parsed: ParsedJumpLog<'_>,
 ) {
     let c = s.colors;
@@ -7258,7 +7336,6 @@ unsafe fn draw_parsed_jump_row(
     } else {
         lerp_color(row_bg, lerp_color(c.ink, accent_amber(c), 0.28), col_alpha)
     };
-    let tabular_idx_w = with_wide_scratch("第 99 跳", |w| text_size(mem, s.fonts.small, w).cx);
     if usable_w >= s.layout.px(248) {
         let idx_w = s.layout.px(54).max(tabular_idx_w + s.layout.px(2)).min(usable_w / 4);
         let out_w = s.layout.px(56).min(usable_w / 4);
@@ -7366,6 +7443,9 @@ pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
             if count > 0 {
                 let first = (scroll_px / item_h - 1).clamp(0, count);
                 let last = ((scroll_px + h) / item_h + 2).clamp(0, count);
+                // Hoist tabular jump-index measurement once per paint instead of per visible row.
+                let tabular_idx_w =
+                    with_wide_scratch("第 99 跳", |wt| text_size(mem, s.fonts.small, wt).cx);
                 LEDGER_WBUF.with_borrow_mut(|buf| {
                     for idx in first..last {
                         let row_top = r.top + idx * item_h - scroll_px;
@@ -7468,7 +7548,7 @@ pub unsafe fn ledger_view(hwnd: HWND, dc: HDC) {
                         if let Some(parsed) = parse_jump_log(&line_str) {
                             draw_parsed_jump_row(
                                 mem, s, text_l, text_r, row_top, item_h, row_bg, fg, ease,
-                                vis_fade, selected, parsed,
+                                vis_fade, selected, tabular_idx_w, parsed,
                             );
                         } else {
                             let mut tr = rect(text_l, row_top, (text_r - text_l).max(1), item_h);
@@ -7918,6 +7998,8 @@ mod tests {
                     phase_beacon_active: charging > 0.0,
                     top_sheen_active: charging > 0.0,
                     primary_live: charging > 0.0,
+                    primary_slide: Spring::snappy(1.0),
+                    primary_prev_text: String::new(),
                     conn_state: ConnState::Connected,
                     log_count: 4,
                     countdown_ratio: None,
@@ -8155,5 +8237,52 @@ mod tests {
         assert!(mid > 0.0 && mid <= 1.0, "mid={mid}");
         r.snap();
         assert_eq!(leading_materialize_alpha(Id::Land, &r), None);
+    }
+
+    #[test]
+    fn v6_diagram_buffer_grows_with_headroom_and_shortcuts_baseline_aligned() {
+        let l = Layout::new(1200, 830, 96, 144, DEFAULT_RATIOS, [0; 3]);
+        let sc = l.bounds(Id::Shortcuts);
+        assert_eq!((sc.top, sc.bottom - sc.top), (95, 30));
+
+        // font_pixel_heights_differ skips redundant Fonts::new when rounded pixel sizes match.
+        assert!(!font_pixel_heights_differ(1.0, 1.005));
+        assert!(font_pixel_heights_differ(1.0, 1.5));
+        assert!(font_pixel_heights_differ(1133.0 / 860.0, 1134.0 / 860.0));
+        assert!(font_pixel_heights_differ(1151.0 / 860.0, 1152.0 / 860.0));
+        assert!(font_pixel_heights_differ(f32::NAN, 1.0));
+
+        // grow_capacity_stage aligns 2x ss to 1024x512 min and keeps 1200x830 -> 1440x860 -> 1080p-150% in one bucket.
+        assert_eq!(grow_capacity_stage(350, 180), (512, 256));
+        assert_eq!(grow_capacity_stage(620, 270), (1024, 512));
+        assert_eq!(grow_capacity_stage(762, 311), (1024, 512));
+        assert_eq!(grow_capacity_stage(1004, 327), (1024, 512));
+
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let mut db = DiagramBuffer::default();
+            assert!(db.ensure(screen, 620, 270).is_some());
+            let (cap_w0, cap_h0) = (db.out.w, db.out.h);
+            let bits0 = db.out.bits;
+            assert_eq!((cap_w0, cap_h0), (1024, 512));
+            assert_eq!((db.ss.w, db.ss.h), (2048, 1024));
+            assert_eq!((db.out_w, db.out_h), (620, 270));
+
+            // Resizing 1200x830 -> 1440x860 -> 1920x1080@150% must reuse the exact same DIBs (0 reallocs).
+            assert!(db.ensure(screen, 762, 311).is_some());
+            assert_eq!(db.out.bits, bits0, "1200x830 -> 1440x860 must not reallocate DIB");
+            assert!(db.ensure(screen, 1004, 327).is_some());
+            assert_eq!(db.out.bits, bits0, "1440x860 -> 1080p-150% must not reallocate DIB");
+
+            db.release_scratch();
+            assert!(db.ensure(screen, 762, 311).is_some());
+            assert_eq!(db.out.bits, bits0);
+
+            // Large shrink dropping active area < 25% of capacity shrinks cleanly to min bucket.
+            assert!(db.ensure(screen, 320, 160).is_some());
+            assert_eq!((db.out.w, db.out.h), (512, 256));
+            ReleaseDC(null_mut(), screen);
+        }
     }
 }

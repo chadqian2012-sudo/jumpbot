@@ -647,7 +647,22 @@ fn locate_peak<const LANES: usize>(
     if coarse < 0.50 {
         return None;
     }
-    let (x, y, peak) = search(cx, cy, 2, 1, 0..5);
+    let (x, y, peak) = if LANES >= 3 {
+        // Each lane advances by two pixels. Interleave the two parities in scan order.
+        let mut best = (cx, cy, -1.);
+        for j in cy - 2..=cy + 2 {
+            let a = score(cx - 2, j);
+            let b = score(cx - 1, j);
+            for (i, z) in (cx - 2..=cx + 2).zip([a[0], b[0], a[1], b[1], a[2]]) {
+                if z > best.2 {
+                    best = (i, j, z);
+                }
+            }
+        }
+        best
+    } else {
+        search(cx, cy, 2, 1, 0..5)
+    };
     if peak < min_score {
         return None;
     }
@@ -751,25 +766,38 @@ fn try_background_zncc(
     let x_hi = w - HALF - 1;
     let y_lo = (top_bar.max(0) as usize).max(HALF + 1);
     let y_hi = h.saturating_sub(bot_bar.max(0) as usize).min(h - HALF - 1);
-    if x_lo >= x_hi || y_lo >= y_hi {
+    let expected_cam_x = (p1.x - t0.x).round() as isize;
+    let left = expected_cam_x.min(0).unsigned_abs();
+    let right = w - expected_cam_x.max(0) as usize;
+    // Keep the original grid phase and one gradient neighbour beyond each patch.
+    let step = 3usize;
+    let first = x_lo + left.next_multiple_of(step);
+    let end = right.saturating_sub(x_lo);
+    if first >= end || y_lo >= y_hi {
         return None;
     }
 
-    let expected_cam_x = (p1.x - t0.x).round() as isize;
     let expected_cam_y = (p1.y - t0.y).round() as isize;
     // Keep just the Sobel stencil and the rows of one 17x17 patch.
     let pixels = before.bgr.as_chunks::<3>().0;
     let mut rows = vec![0f32; w * 3];
     let mut gradient = vec![[0f32; 3]; w * SIDE];
     let mut next_row = 0;
-    let step = 3usize;
     for cy in (y_lo..y_hi).step_by(step) {
         if !(y_lo as isize..y_hi as isize).contains(&(cy as isize + expected_cam_y)) {
             continue;
         }
         for j in next_row.max(cy - HALF - 1)..=cy + HALF + 1 {
-            let row = &mut rows[(j % 3) * w..][..w];
-            for (v, p) in row.iter_mut().zip(&pixels[j * w..]) {
+            // Four equal rows leave the gray ring unchanged and repeat the last stencil.
+            if j > cy - HALF + 1
+                && pixels[(j - 3) * w..j * w] == pixels[(j - 2) * w..(j + 1) * w]
+            {
+                let from = (j - 2) % SIDE * w;
+                gradient.copy_within(from..from + w, (j - 1) % SIDE * w);
+                continue;
+            }
+            let row = &mut rows[(j % 3) * w..][left..right];
+            for (v, p) in row.iter_mut().zip(&pixels[j * w + left..]) {
                 *v = gray(p);
             }
             if j <= cy - HALF {
@@ -780,7 +808,7 @@ fn try_background_zncc(
             let b = &rows[(y % 3) * w..][..w];
             let c = &rows[((y + 1) % 3) * w..][..w];
             let row = &mut gradient[(y % SIDE) * w..][..w];
-            for x in 1..w - 1 {
+            for x in left + 1..right - 1 {
                 let sx = -a[x - 1] + a[x + 1] - 2. * b[x - 1] + 2. * b[x + 1] - c[x - 1] + c[x + 1];
                 let sy = -a[x - 1] - 2. * a[x] - a[x + 1] + c[x - 1] + 2. * c[x] + c[x + 1];
                 row[x] = [sx, sy, b[x]];
@@ -788,10 +816,7 @@ fn try_background_zncc(
         }
         next_row = cy + HALF + 2;
         let gy_cell = (cy - y_lo) * GRID_Y / (y_hi - y_lo);
-        for cx in (x_lo..x_hi).step_by(step) {
-            if !(x_lo as isize..x_hi as isize).contains(&(cx as isize + expected_cam_x)) {
-                continue;
-            }
+        for cx in (first..end).step_by(step) {
             let (x, y) = (cx as isize, cy as isize);
             if hud(x, y) || overlaps(x, y, p0.bbox, 12) || overlaps(x, y, footprint, 12) {
                 continue;

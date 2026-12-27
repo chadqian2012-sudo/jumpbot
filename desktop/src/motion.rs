@@ -596,6 +596,28 @@ pub fn roller_handoff_alpha(frac: f32) -> (f32, f32) {
     )
 }
 
+/// Outgoing and incoming primary labels use staggered fades.
+pub fn button_label_crossfade(t: f32) -> (f32, f32) {
+    (
+        1.0 - smootherstep(0.08, 0.50, t),
+        smootherstep(0.30, 0.88, t),
+    )
+}
+
+/// Unified tactile optical elevation offset in physical pixels for interactive controls.
+///
+/// Lifts smoothly up to `+1.0 * scale` on hover, compresses downward to `-0.35 * scale` on press,
+/// and returns exact `0.0` at rest (`hover == 0, press == 0`), for `scale <= 0.0`, or for any
+/// non-finite input.
+pub fn hover_lift_px(hover: f32, press: f32, scale: f32) -> f32 {
+    if !hover.is_finite() || !press.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return 0.0;
+    }
+    let h = hover.clamp(0.0, 1.0);
+    let p = press.clamp(0.0, 1.0);
+    (h * (1.0 - p) - 0.35 * p) * scale.clamp(0.5, 3.0)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slot {
     Digit(Spring),
@@ -1638,6 +1660,75 @@ mod tests {
             assert!(inc >= prev_in - 1e-6, "incoming decreased at f={f}: {prev_in} -> {inc}");
             prev_out = o;
             prev_in = inc;
+        }
+    }
+
+    #[test]
+    fn button_label_crossfade_is_monotonic_finite_guarded_and_cleanly_separated() {
+        assert_eq!(button_label_crossfade(-0.5), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(0.0), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(1.0), (0.0, 1.0));
+        assert_eq!(button_label_crossfade(1.5), (0.0, 1.0));
+        assert_eq!(button_label_crossfade(f32::NAN), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(f32::INFINITY), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(f32::NEG_INFINITY), (1.0, 0.0));
+
+        // Exact window endpoints and midpoint separation.
+        assert_eq!(button_label_crossfade(0.08), (1.0, 0.0));
+        assert_eq!(button_label_crossfade(0.30).1, 0.0);
+        let (out_mid, in_mid) = button_label_crossfade(0.50);
+        assert_eq!(out_mid, 0.0);
+        assert!(in_mid > 0.20 && in_mid < 0.35, "in_mid={in_mid}");
+        assert_eq!(button_label_crossfade(0.88), (0.0, 1.0));
+
+        // Monotonicity across [0.0, 1.0].
+        let mut prev_out = 1.0_f32;
+        let mut prev_in = 0.0_f32;
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let (o, inc) = button_label_crossfade(t);
+            assert!((0.0..=1.0).contains(&o) && (0.0..=1.0).contains(&inc));
+            assert!(o <= prev_out + 1e-6, "outgoing increased at t={t}: {prev_out} -> {o}");
+            assert!(inc >= prev_in - 1e-6, "incoming decreased at t={t}: {prev_in} -> {inc}");
+            prev_out = o;
+            prev_in = inc;
+        }
+    }
+
+    #[test]
+    fn hover_lift_px_is_uniform_bounded_and_finite_guarded() {
+        assert_eq!(hover_lift_px(0.0, 0.0, 1.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, 0.0, 0.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, 0.0, -1.5), 0.0);
+        assert_eq!(hover_lift_px(f32::NAN, 0.0, 1.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, f32::NAN, 1.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, 0.0, f32::NAN), 0.0);
+        assert_eq!(hover_lift_px(f32::INFINITY, 0.0, 1.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, f32::NEG_INFINITY, 1.0), 0.0);
+        assert_eq!(hover_lift_px(1.0, 0.0, f32::INFINITY), 0.0);
+
+        // Rest, pure hover, pure press, combined hover+press, and DPI scale clamping.
+        assert!((hover_lift_px(1.0, 0.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((hover_lift_px(1.0, 0.0, 1.5) - 1.5).abs() < 1e-6);
+        assert!((hover_lift_px(0.0, 1.0, 1.0) + 0.35).abs() < 1e-6);
+        assert!((hover_lift_px(1.0, 1.0, 1.0) + 0.35).abs() < 1e-6);
+        assert!((hover_lift_px(1.0, 0.0, 0.1) - 0.5).abs() < 1e-6);
+        assert!((hover_lift_px(1.0, 0.0, 5.0) - 3.0).abs() < 1e-6);
+        assert!((hover_lift_px(2.0, -1.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((hover_lift_px(-1.0, 2.0, 1.0) + 0.35).abs() < 1e-6);
+
+        // Monotonic in hover (increasing) and press (decreasing).
+        let mut prev_h = hover_lift_px(0.0, 0.0, 1.5);
+        for i in 1..=10 {
+            let v = hover_lift_px(i as f32 * 0.1, 0.0, 1.5);
+            assert!(v > prev_h);
+            prev_h = v;
+        }
+        let mut prev_p = hover_lift_px(1.0, 0.0, 1.5);
+        for i in 1..=10 {
+            let v = hover_lift_px(1.0, i as f32 * 0.1, 1.5);
+            assert!(v < prev_p);
+            prev_p = v;
         }
     }
 }

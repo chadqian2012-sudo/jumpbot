@@ -1083,12 +1083,21 @@ pub(crate) fn classify_white_block(
             let bg = row_bg_bgr_at(frame, row_bg, y);
             let dy_out = (y as f64 - est_ty) / ry;
             let dy_in = (y as f64 - est_ty) / (0.35 * ry);
-            for x in sx0..sx1 {
-                let dx_out = (x as f64 - chosen.x) / rx;
-                let dx_in = (x as f64 - chosen.x) / (0.35 * rx);
-                if dx_out.hypot(dy_out) <= 1.0 && dx_in.hypot(dy_in) >= 1.0 {
-                    white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
-                }
+            let in_outer = |&x: &usize| ((x as f64 - chosen.x) / rx).hypot(dy_out) <= 1.0;
+            let in_hole = |x: usize| ((x as f64 - chosen.x) / (0.35 * rx)).hypot(dy_in) < 1.0;
+            let mut row = sx0..sx1;
+            let Some(left) = row.find(in_outer) else { continue };
+            let right = row.rfind(in_outer).unwrap_or(left) + 1;
+            let mut a = (chosen.x.ceil() as usize).clamp(left, right);
+            let mut b = a;
+            while a > left && in_hole(a - 1) {
+                a -= 1;
+            }
+            while b < right && in_hole(b) {
+                b += 1;
+            }
+            for x in (left..a).chain(b..right) {
+                white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
             }
         }
     }
@@ -1194,6 +1203,8 @@ fn strip_ground_shadow(
         && !(bx..bx + bw).contains(&(foot_x as usize))
         && mask[bx + bw / 2..bx + bw].iter().all(|&v| v == 0)
         && edge_rows(bx + bw - 1 - inset) < edge_rows(bx + inset);
+    // One connected component spans every column of its bounding box.
+    let mut rem_area = orig_area;
     let mut stripped = 0usize;
     let mut core_shadow_cols = 0usize;
     for offset in 0..bw {
@@ -1231,10 +1242,6 @@ fn strip_ground_shadow(
                 shadow_rows += 1;
             }
         }
-        if fg_rows == 0 {
-            stripped += 1;
-            continue;
-        }
         let shadow_frac = shadow_rows as f64 / fg_rows as f64;
         let avg_s_bg = s_bg_sum / fg_rows as i32;
 
@@ -1266,6 +1273,7 @@ fn strip_ground_shadow(
             shadow_frac >= 0.65 && solid_support_cols == 0
         };
         if is_shadow_col {
+            rem_area -= fg_rows;
             if core_shadow_rows > 0 {
                 core_shadow_cols += 1;
             }
@@ -1319,48 +1327,30 @@ fn strip_ground_shadow(
         false
     };
 
-    let mut rem_area = 0usize;
-    let mut n_bx = usize::MAX;
-    let mut n_by = usize::MAX;
-    let mut n_max_x = 0usize;
-    let mut n_max_y = 0usize;
-    for r in 0..bh {
-        for x in start..end {
-            if mask[r * w + x] != 0 {
-                rem_area += 1;
-                n_bx = n_bx.min(x);
-                n_by = n_by.min(by + r);
-                n_max_x = n_max_x.max(x);
-                n_max_y = n_max_y.max(by + r);
-            }
-        }
-    }
-
     // Abort guard: preserve detached cast shadows so bottle/shadow detectors still fire.
-    if rem_area == 0
-        || (!bottle_shadow
-            && ((rem_area as f64) < 0.35 * orig_area as f64 || (rem_area as f64) < min_area * 0.4))
+    if !bottle_shadow
+        && ((rem_area as f64) < 0.35 * orig_area as f64 || (rem_area as f64) < min_area * 0.4)
     {
         return ShadowStripOutcome::Unchanged;
     }
 
+    // Only the vertical bounds can shrink further after cutting whole columns.
+    let mut rows = (0..bh).filter(|&r| mask[r * w + start..r * w + end].iter().any(|&p| p != 0));
+    let rel_y0 = rows.next().unwrap();
+    let n_bh = rows.next_back().unwrap_or(rel_y0) - rel_y0 + 1;
     let cut = if from_right { end..bx + bw } else { bx..start };
     for row in mask.chunks_exact_mut(w).take(bh) {
         row[cut.clone()].fill(0);
     }
-    let rel_y0 = n_by - by;
-    let n_bh = n_max_y - n_by + 1;
     if rel_y0 > 0 {
-        for r in 0..n_bh {
-            mask.copy_within((rel_y0 + r) * w..(rel_y0 + r) * w + w, r * w);
-        }
+        mask.copy_within(rel_y0 * w..(rel_y0 + n_bh) * w, 0);
         mask[n_bh * w..bh * w].fill(0);
     }
 
     ShadowStripOutcome::Stripped {
-        bx: n_bx,
-        by: n_by,
-        bw: n_max_x - n_bx + 1,
+        bx: start,
+        by: by + rel_y0,
+        bw: rem_bw,
         bh: n_bh,
         area: rem_area,
         bottle_shadow,
@@ -4344,14 +4334,6 @@ impl Vision {
         out: &mut Detection,
     ) -> Result<(), String> {
         self.detect_frame_into(frame, true, outline_cleaned, out)
-    }
-
-    pub(crate) fn detect_piece_only_with_outline_cleaned(
-        &mut self,
-        frame: &Frame,
-        outline_cleaned: bool,
-    ) -> Result<Detection, String> {
-        self.detect_frame(frame, false, outline_cleaned)
     }
 
     fn detect_frame(

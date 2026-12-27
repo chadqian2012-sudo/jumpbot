@@ -849,17 +849,9 @@ impl Frame {
             let fx0 = dx as f64 * scale_x;
             let fx1 = (dx + 1) as f64 * scale_x;
             let sx0 = fx0.floor() as usize;
-            let sx1 = (fx1.ceil() as usize).min(src_w);
-            let wl = if sx0 + 1 >= sx1 {
-                (fx1 - fx0) as f32
-            } else {
-                ((sx0 + 1) as f64 - fx0) as f32
-            };
-            let wr = if sx0 + 1 >= sx1 {
-                0.0
-            } else {
-                (fx1 - (sx1 - 1) as f64) as f32
-            };
+            let sx1 = (fx1.ceil() as usize).min(src_w) - 1;
+            let wl = ((sx0 + 1) as f64 - fx0) as f32;
+            let wr = if sx0 == sx1 { 0.0 } else { (fx1 - sx1 as f64) as f32 };
             *span = (sx0, sx1, wl, wr);
         }
         #[cfg(target_arch = "x86_64")]
@@ -936,16 +928,12 @@ impl Frame {
             }
             let out_row = &mut out[dy * DST_W..(dy + 1) * DST_W];
             for (dst, &(sx0, sx1, wl, wr)) in out_row.iter_mut().zip(&x_spans) {
-                let h = if sx0 + 1 >= sx1 {
-                    v_f32[sx0] * wl
-                } else {
-                    let mut mid = 0.0f32;
-                    for &v in &v_f32[sx0 + 1..sx1 - 1] {
-                        mid += v;
-                    }
-                    v_f32[sx0] * wl + mid + v_f32[sx1 - 1] * wr
-                };
-                *dst = (h * inv_area).round_ties_even().clamp(0.0, 255.0) as u8;
+                let mut mid = 0.0f32;
+                for &v in v_f32[sx0..sx1].iter().skip(1) {
+                    mid += v;
+                }
+                let h = v_f32[sx0] * wl + mid + v_f32[sx1] * wr;
+                *dst = (h * inv_area).round_ties_even() as u8;
             }
         }
         Ok(())
@@ -1877,8 +1865,7 @@ impl PartialRowCascade {
 /// Rank-1 SVD projection of all 4 half-cell shifts onto the interior 2x2 cell grid.
 struct Coarse2x2 {
     nx: usize,
-    ny: usize,
-    /// Unit-norm, zero-mean 2D filter (size ny * nx) in pixel-L2 scaling.
+    /// Unit-norm, zero-mean filter in pixel-L2 scaling.
     filter: Vec<f32>,
     /// Exact projections <T_{dx,dy}, filter> for si = dy * 2 + dx.
     alphas: [f64; 4],
@@ -1899,9 +1886,6 @@ impl Coarse2x2 {
         let (cx1, cy1) = (w / 2, h / 2);
         let (nx, ny) = (cx1 - cx0, cy1 - cy0);
         let n = nx * ny;
-        if n == 0 {
-            return None;
-        }
         let mut vecs = [
             vec![0.0f64; n],
             vec![0.0f64; n],
@@ -2001,7 +1985,6 @@ impl Coarse2x2 {
         let filter: Vec<f32> = m.into_iter().map(|v| v as f32).collect();
         Some(Self {
             nx,
-            ny,
             filter,
             alphas,
             rem_sq,
@@ -2056,14 +2039,6 @@ impl ButtonTemplate {
 
     fn is_active(&self, w: usize, h: usize) -> bool {
         self.w < w && self.h < h && self.norm > f64::EPSILON
-    }
-
-    fn coarse_fits(&self, w: usize, h: usize) -> bool {
-        self.is_active(w, h)
-            && self
-                .coarse
-                .as_ref()
-                .is_some_and(|c| w / 2 > c.nx && h / 2 > c.ny)
     }
 }
 
@@ -2160,7 +2135,6 @@ struct CoarseScan<'a> {
     use_imag: bool,
     scale: f64,
     w: usize,
-    h: usize,
     t_bx: usize,
     t_by: usize,
     inv_area: f64,
@@ -2524,6 +2498,11 @@ impl CoarseScan<'_> {
         bx
     }
 
+    fn projection(&self, row: &[Complex32], bx: usize) -> f64 {
+        let v = row[bx + 1];
+        f64::from(if self.use_imag { v.im } else { v.re }) * self.scale
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_coarse_row_tail(
         &self,
@@ -2541,12 +2520,7 @@ impl CoarseScan<'_> {
         let y_c1 = y_u0 + th;
         let y_u1 = y_c1 + 1;
         for bx in bx_start..self.t_bx {
-            let raw = if self.use_imag {
-                corr_row[bx + 1].im
-            } else {
-                corr_row[bx + 1].re
-            };
-            let a_val = f64::from(raw) * self.scale;
+            let a_val = self.projection(corr_row, bx);
             let x_u0 = 2 * bx;
             let (_, v_union) = self.rect_sum_var(x_u0, y_u0, x_u0 + tw + 1, y_u1, self.inv_union);
             if v_union <= 0.0 {
@@ -2575,27 +2549,12 @@ impl CoarseScan<'_> {
                 }
             }
         }
-        // Right-edge tail column (0 or 1 column where 2*t_bx <= w - tw).
-        let x_start = 2 * self.t_bx;
-        let max_x = self.w - tw;
-        let max_y = self.h - th;
-        if x_start <= max_x {
-            for x in x_start..=max_x {
-                let (bx, dx) = (x / 2, x & 1);
-                let raw = if self.use_imag {
-                    corr_row[bx + 1].im
-                } else {
-                    corr_row[bx + 1].re
-                };
-                let a_val = f64::from(raw) * self.scale;
-                for dy in 0..2 {
-                    let y = y_u0 + dy;
-                    if y > max_y {
-                        continue;
-                    }
-                    self.eval_exact_ncc(x, y, a_val, dy * 2 + dx, best, min_needed, min_factor);
-                }
-            }
+        // One unpaired column remains exactly when the final x is even.
+        let x = 2 * self.t_bx;
+        if x == self.w - tw {
+            let a = self.projection(corr_row, self.t_bx);
+            self.eval_exact_ncc(x, y_u0, a, 0, best, min_needed, min_factor);
+            self.eval_exact_ncc(x, y_u0 + 1, a, 2, best, min_needed, min_factor);
         }
     }
 
@@ -2627,29 +2586,14 @@ impl CoarseScan<'_> {
         min_needed: &mut f64,
         min_factor: &mut f64,
     ) {
-        let max_x = self.w - self.tpl.w;
-        let max_y = self.h - self.tpl.h;
-        for dy in 0..2 {
-            let y = 2 * by + dy;
-            if y < 2 * self.t_by || y > max_y {
-                continue;
-            }
-            for x in 0..=max_x {
-                let (bx, dx) = (x / 2, x & 1);
-                let raw = if self.use_imag {
-                    corr_row[bx + 1].im
-                } else {
-                    corr_row[bx + 1].re
-                };
-                let a_val = f64::from(raw) * self.scale;
-                self.eval_exact_ncc(x, y, a_val, dy * 2 + dx, best, min_needed, min_factor);
-            }
+        for x in 0..=self.w - self.tpl.w {
+            let a = self.projection(corr_row, x / 2);
+            self.eval_exact_ncc(x, 2 * by, a, x & 1, best, min_needed, min_factor);
         }
     }
 }
 
-/// Fused AVX2 coarse block scan for paired templates (`tw0 == tw1`, `th1 == th0 + 1`) on band-interior rows.
-/// Shares 3 of 4 integral rows (`2*by`, `2*by+1`, `2*by+th0+1`) and loads `corr_row` (Re + Im) once.
+/// Both templates and all four shifts contain the shorter template's inner rectangle.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -2658,299 +2602,74 @@ unsafe fn scan_coarse_pair_avx2(
     s1: &CoarseScan<'_>,
     corr_row: &[Complex32],
     by: usize,
+    slopes: [f64; 2],
     best: &mut [BandBest; 2],
     min_needed: &mut [f64; 2],
     min_factor: &mut [f64; 2],
 ) -> usize {
     use std::arch::x86_64::*;
-    let (tw, th0) = (s0.tpl.w, s0.tpl.h);
-    let c0 = s0.coarse;
-    let c1 = s1.coarse;
-    let y_u0 = 2 * by;
-    let y_c0 = y_u0 + 1;
-    let y_c1_0 = y_u0 + th0;
-    let y_mid = y_c1_0 + 1; // union bottom of s0 AND core bottom of s1
-    let y_u1_1 = y_mid + 1; // union bottom of s1
-
-    let ut = s0.sums.sum.as_ptr().add(s0.sums.at(y_u0));
-    let ct = s0.sums.sum.as_ptr().add(s0.sums.at(y_c0));
-    let cb0 = s0.sums.sum.as_ptr().add(s0.sums.at(y_c1_0));
-    let mid = s0.sums.sum.as_ptr().add(s0.sums.at(y_mid));
-    let ub1 = s0.sums.sum.as_ptr().add(s0.sums.at(y_u1_1));
-
-    let ut2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_u0));
-    let ct2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_c0));
-    let cb0_2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_c1_0));
-    let mid2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_mid));
-    let ub1_2 = s0.sums.sq.as_ptr().add(s0.sums.at(y_u1_1));
-
-    let perm_eo = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-    let zero_pd = _mm256_setzero_pd();
-    let sign_mask = _mm256_set1_pd(-0.0);
-    let v_scale = _mm256_set1_pd(s0.scale);
-    let v_slack = _mm256_set1_pd(0.25);
-
-    let v_inv_u0 = _mm256_set1_pd(s0.inv_union);
-    let v_inv_c0 = _mm256_set1_pd(s0.inv_core);
-    let v_ahi0 = _mm256_set1_pd(c0.alpha_hi);
-    let v_alo0 = _mm256_set1_pd(c0.alpha_lo);
-    let v_sa0 = _mm256_set1_pd(0.25 * c0.alpha_abs_max);
-    let v_rem0 = _mm256_set1_pd(c0.rem_sq_max);
-    let mut v_min0 = _mm256_set1_pd(min_needed[0] * s0.tpl.norm * (1.0 - 1e-4));
-
-    let v_inv_u1 = _mm256_set1_pd(s1.inv_union);
-    let v_inv_c1 = _mm256_set1_pd(s1.inv_core);
-    let v_ahi1 = _mm256_set1_pd(c1.alpha_hi);
-    let v_alo1 = _mm256_set1_pd(c1.alpha_lo);
-    let v_sa1 = _mm256_set1_pd(0.25 * c1.alpha_abs_max);
-    let v_rem1 = _mm256_set1_pd(c1.rem_sq_max);
-    let mut v_min1 = _mm256_set1_pd(min_needed[1] * s1.tpl.norm * (1.0 - 1e-4));
+    let (tw, th) = (s0.tpl.w, s0.tpl.h);
+    let top = s0.sums.at(2 * by + 1);
+    let bottom = s0.sums.at(2 * by + th);
+    let n = ((tw - 1) * (th - 1)) as f64;
+    let area = _mm256_set1_pd(n);
+    let floor = _mm256_set1_pd(n - 1.0);
+    let scale = _mm256_set1_pd(s0.scale);
+    let slack = _mm256_set1_pd(0.25);
+    let even = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let cut0 = _mm256_set1_pd(slopes[0].powi(2) / n);
+    let cut1 = _mm256_set1_pd(slopes[1].powi(2) / n);
 
     let mut bx = 0usize;
-    while bx + 4 <= s0.t_bx && 2 * bx + tw + 8 <= s0.w {
-        let x_u0 = 2 * bx;
-        let xr_u = x_u0 + tw + 1;
-        let ut_dx = _mm256_sub_epi32(
-            _mm256_loadu_si256(ut.add(xr_u).cast()),
-            _mm256_loadu_si256(ut.add(x_u0).cast()),
-        );
-        let ut2_dx = _mm256_sub_epi32(
-            _mm256_loadu_si256(ut2.add(xr_u).cast()),
-            _mm256_loadu_si256(ut2.add(x_u0).cast()),
-        );
-        let su0_8 = _mm256_sub_epi32(
-            _mm256_sub_epi32(
-                _mm256_loadu_si256(mid.add(xr_u).cast()),
-                _mm256_loadu_si256(mid.add(x_u0).cast()),
-            ),
-            ut_dx,
-        );
-        let su0_2_8 = _mm256_sub_epi32(
-            _mm256_sub_epi32(
-                _mm256_loadu_si256(mid2.add(xr_u).cast()),
-                _mm256_loadu_si256(mid2.add(x_u0).cast()),
-            ),
-            ut2_dx,
-        );
-        let su0 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-            su0_8, perm_eo,
-        )));
-        let su0_2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-            su0_2_8, perm_eo,
-        )));
-        let vu0 = _mm256_sub_pd(su0_2, _mm256_mul_pd(_mm256_mul_pd(su0, su0), v_inv_u0));
-        let pos0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vu0, zero_pd);
-        let m_pos0 = _mm256_movemask_pd(pos0);
-
-        let su1_8 = _mm256_sub_epi32(
-            _mm256_sub_epi32(
-                _mm256_loadu_si256(ub1.add(xr_u).cast()),
-                _mm256_loadu_si256(ub1.add(x_u0).cast()),
-            ),
-            ut_dx,
-        );
-        let su1_2_8 = _mm256_sub_epi32(
-            _mm256_sub_epi32(
-                _mm256_loadu_si256(ub1_2.add(xr_u).cast()),
-                _mm256_loadu_si256(ub1_2.add(x_u0).cast()),
-            ),
-            ut2_dx,
-        );
-        let su1 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-            su1_8, perm_eo,
-        )));
-        let su1_2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-            su1_2_8, perm_eo,
-        )));
-        let vu1 = _mm256_sub_pd(su1_2, _mm256_mul_pd(_mm256_mul_pd(su1, su1), v_inv_u1));
-        let pos1 = _mm256_cmp_pd::<_CMP_GT_OQ>(vu1, zero_pd);
-        let m_pos1 = _mm256_movemask_pd(pos1);
-
-        if (m_pos0 | m_pos1) == 0 {
-            bx += 4;
-            continue;
-        }
-
-        let xc_l = x_u0 + 1;
-        let xc_r = x_u0 + tw;
-        let ct_dx = _mm256_sub_epi32(
-            _mm256_loadu_si256(ct.add(xc_r).cast()),
-            _mm256_loadu_si256(ct.add(xc_l).cast()),
-        );
-        let ct2_dx = _mm256_sub_epi32(
-            _mm256_loadu_si256(ct2.add(xc_r).cast()),
-            _mm256_loadu_si256(ct2.add(xc_l).cast()),
-        );
-        let corr_eo = _mm256_permutevar8x32_epi32(
+    while bx + 4 <= s0.t_bx {
+        // The last lane reads 2*bx+tw+7 <= w. Prefix rows have w+1 entries.
+        let rect = |data: &[u32]| {
+            let p = data.as_ptr().add(2 * bx);
+            let row = |idx: usize| {
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(p.add(idx + tw).cast()),
+                    _mm256_loadu_si256(p.add(idx + 1).cast()),
+                )
+            };
+            let v = _mm256_sub_epi32(row(bottom), row(top));
+            _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(v, even)))
+        };
+        let s = rect(&s0.sums.sum);
+        let q = rect(&s0.sums.sq);
+        // n*Q-S*S is exact (<2^47). A nonconstant integer window has variance
+        // sum >= (n-1)/n, and adding samples cannot lower the core's variance sum.
+        let d = _mm256_max_pd(floor, _mm256_sub_pd(_mm256_mul_pd(area, q), _mm256_mul_pd(s, s)));
+        let corr = _mm256_permutevar8x32_epi32(
             _mm256_loadu_si256(corr_row.as_ptr().add(bx + 1).cast()),
-            perm_eo,
+            even,
         );
-
-        if m_pos0 != 0 {
-            let sc0_8 = _mm256_sub_epi32(
-                _mm256_sub_epi32(
-                    _mm256_loadu_si256(cb0.add(xc_r).cast()),
-                    _mm256_loadu_si256(cb0.add(xc_l).cast()),
-                ),
-                ct_dx,
-            );
-            let sc0_2_8 = _mm256_sub_epi32(
-                _mm256_sub_epi32(
-                    _mm256_loadu_si256(cb0_2.add(xc_r).cast()),
-                    _mm256_loadu_si256(cb0_2.add(xc_l).cast()),
-                ),
-                ct2_dx,
-            );
-            let sc0 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-                sc0_8, perm_eo,
-            )));
-            let sc0_2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-                sc0_2_8, perm_eo,
-            )));
-            let vc0 = _mm256_max_pd(
-                zero_pd,
-                _mm256_sub_pd(sc0_2, _mm256_mul_pd(_mm256_mul_pd(sc0, sc0), v_inv_c0)),
-            );
-            let a0 = _mm256_mul_pd(
-                _mm256_cvtps_pd(_mm_castsi128_ps(_mm256_castsi256_si128(corr_eo))),
-                v_scale,
-            );
-            let tsv0 = _mm256_mul_pd(v_min0, _mm256_sqrt_pd(vc0));
-            let dot_hi0 = _mm256_add_pd(
-                _mm256_max_pd(_mm256_mul_pd(a0, v_ahi0), _mm256_mul_pd(a0, v_alo0)),
-                v_sa0,
-            );
-            let rhs0 = _mm256_sub_pd(tsv0, dot_hi0);
-            let a_lo0 = _mm256_max_pd(
-                zero_pd,
-                _mm256_sub_pd(_mm256_andnot_pd(sign_mask, a0), v_slack),
-            );
-            let rv0 = _mm256_max_pd(zero_pd, _mm256_sub_pd(vu0, _mm256_mul_pd(a_lo0, a_lo0)));
-            let keep0 = _mm256_and_pd(
-                pos0,
-                _mm256_or_pd(
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(rhs0, zero_pd),
-                    _mm256_cmp_pd::<_CMP_GE_OQ>(_mm256_mul_pd(rv0, v_rem0), _mm256_mul_pd(rhs0, rhs0)),
-                ),
-            );
-            let mut mask0 = _mm256_movemask_pd(keep0) as u32;
-            if mask0 != 0 {
-                let mut a_arr = [0.0f64; 4];
-                let mut t_arr = [0.0f64; 4];
-                let mut rv_arr = [0.0f64; 4];
-                _mm256_storeu_pd(a_arr.as_mut_ptr(), a0);
-                _mm256_storeu_pd(t_arr.as_mut_ptr(), tsv0);
-                _mm256_storeu_pd(rv_arr.as_mut_ptr(), rv0);
-                while mask0 != 0 {
-                    let lane = mask0.trailing_zeros() as usize;
-                    mask0 &= mask0 - 1;
-                    let bxi = bx + lane;
-                    let (av, tsv, rv) = (a_arr[lane], t_arr[lane], rv_arr[lane]);
-                    let old_min = min_needed[0];
-                    for si in 0..4 {
-                        let alpha = c0.alphas[si];
-                        let rhs_s = tsv - (av * alpha + 0.25 * alpha.abs());
-                        if rhs_s <= 0.0 || rv * c0.rem_sq[si] >= rhs_s * rhs_s {
-                            let (dx, dy) = (si & 1, si >> 1);
-                            s0.eval_exact_ncc(
-                                2 * bxi + dx,
-                                y_u0 + dy,
-                                av,
-                                si,
-                                &mut best[0],
-                                &mut min_needed[0],
-                                &mut min_factor[0],
-                            );
-                        }
-                    }
-                    if min_needed[0] > old_min {
-                        v_min0 = _mm256_set1_pd(min_needed[0] * s0.tpl.norm * (1.0 - 1e-4));
-                    }
-                }
-            }
-        }
-
-        if m_pos1 != 0 {
-            let sc1_8 = _mm256_sub_epi32(
-                _mm256_sub_epi32(
-                    _mm256_loadu_si256(mid.add(xc_r).cast()),
-                    _mm256_loadu_si256(mid.add(xc_l).cast()),
-                ),
-                ct_dx,
-            );
-            let sc1_2_8 = _mm256_sub_epi32(
-                _mm256_sub_epi32(
-                    _mm256_loadu_si256(mid2.add(xc_r).cast()),
-                    _mm256_loadu_si256(mid2.add(xc_l).cast()),
-                ),
-                ct2_dx,
-            );
-            let sc1 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-                sc1_8, perm_eo,
-            )));
-            let sc1_2 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
-                sc1_2_8, perm_eo,
-            )));
-            let vc1 = _mm256_max_pd(
-                zero_pd,
-                _mm256_sub_pd(sc1_2, _mm256_mul_pd(_mm256_mul_pd(sc1, sc1), v_inv_c1)),
-            );
-            let a1 = _mm256_mul_pd(
-                _mm256_cvtps_pd(_mm_castsi128_ps(_mm256_extracti128_si256::<1>(corr_eo))),
-                v_scale,
-            );
-            let tsv1 = _mm256_mul_pd(v_min1, _mm256_sqrt_pd(vc1));
-            let dot_hi1 = _mm256_add_pd(
-                _mm256_max_pd(_mm256_mul_pd(a1, v_ahi1), _mm256_mul_pd(a1, v_alo1)),
-                v_sa1,
-            );
-            let rhs1 = _mm256_sub_pd(tsv1, dot_hi1);
-            let a_lo1 = _mm256_max_pd(
-                zero_pd,
-                _mm256_sub_pd(_mm256_andnot_pd(sign_mask, a1), v_slack),
-            );
-            let rv1 = _mm256_max_pd(zero_pd, _mm256_sub_pd(vu1, _mm256_mul_pd(a_lo1, a_lo1)));
-            let keep1 = _mm256_and_pd(
-                pos1,
-                _mm256_or_pd(
-                    _mm256_cmp_pd::<_CMP_LE_OQ>(rhs1, zero_pd),
-                    _mm256_cmp_pd::<_CMP_GE_OQ>(_mm256_mul_pd(rv1, v_rem1), _mm256_mul_pd(rhs1, rhs1)),
-                ),
-            );
-            let mut mask1 = _mm256_movemask_pd(keep1) as u32;
-            if mask1 != 0 {
-                let mut a_arr = [0.0f64; 4];
-                let mut t_arr = [0.0f64; 4];
-                let mut rv_arr = [0.0f64; 4];
-                _mm256_storeu_pd(a_arr.as_mut_ptr(), a1);
-                _mm256_storeu_pd(t_arr.as_mut_ptr(), tsv1);
-                _mm256_storeu_pd(rv_arr.as_mut_ptr(), rv1);
-                while mask1 != 0 {
-                    let lane = mask1.trailing_zeros() as usize;
-                    mask1 &= mask1 - 1;
-                    let bxi = bx + lane;
-                    let (av, tsv, rv) = (a_arr[lane], t_arr[lane], rv_arr[lane]);
-                    let old_min = min_needed[1];
-                    for si in 0..4 {
-                        let alpha = c1.alphas[si];
-                        let rhs_s = tsv - (av * alpha + 0.25 * alpha.abs());
-                        if rhs_s <= 0.0 || rv * c1.rem_sq[si] >= rhs_s * rhs_s {
-                            let (dx, dy) = (si & 1, si >> 1);
-                            s1.eval_exact_ncc(
-                                2 * bxi + dx,
-                                y_u0 + dy,
-                                av,
-                                si,
-                                &mut best[1],
-                                &mut min_needed[1],
-                                &mut min_factor[1],
-                            );
-                        }
-                    }
-                    if min_needed[1] > old_min {
-                        v_min1 = _mm256_set1_pd(min_needed[1] * s1.tpl.norm * (1.0 - 1e-4));
-                    }
-                }
+        let keep = |raw: __m128i, cut: __m256d| {
+            let a = _mm256_mul_pd(_mm256_cvtps_pd(_mm_castsi128_ps(raw)), scale);
+            let hi = _mm256_max_pd(_mm256_setzero_pd(), _mm256_add_pd(a, slack));
+            _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(
+                _mm256_mul_pd(hi, hi),
+                _mm256_mul_pd(d, cut),
+            )) as u32
+        };
+        let mut mask = keep(_mm256_castsi256_si128(corr), cut0)
+            | (keep(_mm256_extracti128_si256::<1>(corr), cut1) << 4);
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let id = lane >> 2;
+            let col = bx + (lane & 3);
+            let scan = if id == 0 { s0 } else { s1 };
+            let a = scan.projection(corr_row, col);
+            for si in 0..4 {
+                scan.eval_exact_ncc(
+                    2 * col + (si & 1),
+                    2 * by + (si >> 1),
+                    a,
+                    si,
+                    &mut best[id],
+                    &mut min_needed[id],
+                    &mut min_factor[id],
+                );
             }
         }
         bx += 4;
@@ -3011,6 +2730,7 @@ struct ButtonWorkspace {
     sums: Vec<ButtonSums>,
     combined: Vec<Complex32>,
     gray: Vec<u8>,
+    button: Option<(bool, [f64; 2])>,
     fft_data: Vec<Complex32>,
     thread_scratch: Vec<Vec<Complex32>>,
     thread_tiles: Vec<Vec<Complex32>>,
@@ -3026,7 +2746,7 @@ impl ButtonWorkspace {
     ) -> Self {
         let (bw, bh) = (w / 2, h / 2);
         let active = [buttons[0].is_active(w, h), buttons[1].is_active(w, h)];
-        let coarse_ok = [buttons[0].coarse_fits(w, h), buttons[1].coarse_fits(w, h)];
+        let coarse_ok = [0, 1].map(|i| active[i] && buttons[i].coarse.is_some());
         let valid_by = (0..2)
             .filter(|&i| coarse_ok[i])
             .map(|i| (h - buttons[i].h) / 2 + 1)
@@ -3327,12 +3047,23 @@ impl ButtonWorkspace {
                 AtomicU64::new(0.70f64.to_bits()),
             ];
             let scale = 1.0 / (fw * fh) as f64;
+            // In eval_exact_ncc the residual contributes at most sqrt(rem_sq * V).
+            // At 0.70 a positive slope requires |alpha| > sqrt(0.51) * norm.
+            // Adjacent shifts differ by at most sqrt(2) * norm, so all four
+            // have the oriented positive sign. A hit needs a + 0.25 >= slope * sqrt(V).
+            // Allow another 1e-4 for cancellation in the full-window variance.
+            let slopes = [0usize, 1].map(|id| {
+                let tpl = &buttons[id];
+                tpl.coarse.as_ref().map_or(0.0, |c| {
+                    (0.70 * tpl.norm * (1.0 - 2e-4) - c.rem_sq_max.sqrt()) / c.alpha_hi
+                })
+            });
             let pair_avx2_ok = avx2
                 && self.coarse_ok == [true, true]
                 && buttons[0].w == buttons[1].w
                 && buttons[1].h == buttons[0].h + 1
                 && (buttons[1].w + 1) * (buttons[1].h + 1) <= 33_025
-                && w >= buttons[0].w + 8;
+                && slopes.iter().all(|&k| k > 0.0);
             let corr_col = &self.fft_data;
             let row_fft_inv = &grid.rows[1];
             let phase4 = |index, band: &mut Band4<'_>| {
@@ -3352,31 +3083,27 @@ impl ButtonWorkspace {
                         self.coarse_ok[id].then(|| {
                             let tpl = &buttons[id];
                             let c = tpl.coarse.as_ref().unwrap();
-                            (
-                                (h - tpl.h) / 2,
-                                CoarseScan {
-                                    tpl,
-                                    coarse: c,
-                                    use_imag,
-                                    scale,
-                                    w,
-                                    h,
-                                    t_bx: (w - tpl.w).div_ceil(2),
-                                    t_by: (h - tpl.h).div_ceil(2),
-                                    inv_area: 1.0 / (tpl.w * tpl.h) as f64,
-                                    inv_core: 1.0 / ((tpl.w - 1) * (tpl.h - 1)) as f64,
-                                    inv_union: 1.0 / ((tpl.w + 1) * (tpl.h + 1)) as f64,
-                                    gray: &self.gray,
-                                    sums: &*band.sums,
-                                    shared_min: &shared_min[id],
-                                    avx2,
-                                },
-                            )
+                            CoarseScan {
+                                tpl,
+                                coarse: c,
+                                use_imag,
+                                scale,
+                                w,
+                                t_bx: (w - tpl.w).div_ceil(2),
+                                t_by: (h - tpl.h).div_ceil(2),
+                                inv_area: 1.0 / (tpl.w * tpl.h) as f64,
+                                inv_core: 1.0 / ((tpl.w - 1) * (tpl.h - 1)) as f64,
+                                inv_union: 1.0 / ((tpl.w + 1) * (tpl.h + 1)) as f64,
+                                gray: &self.gray,
+                                sums: &*band.sums,
+                                shared_min: &shared_min[id],
+                                avx2,
+                            }
                         })
                     };
                     let scans = [make_scan(0, false), make_scan(1, true)];
                     for id in 0..2 {
-                        if let Some((_, s)) = &scans[id] {
+                        if let Some(s) = &scans[id] {
                             let global_min = f64::from_bits(shared_min[id].load(Ordering::Relaxed));
                             if global_min > min_needed[id] {
                                 min_needed[id] = global_min;
@@ -3403,8 +3130,8 @@ impl ButtonWorkspace {
                         let corr_row = &tile[dy * fw..dy * fw + bw];
                         #[cfg(target_arch = "x86_64")]
                         if pair_avx2_ok {
-                            let (_, s0) = scans[0].as_ref().unwrap();
-                            let (_, s1) = scans[1].as_ref().unwrap();
+                            let s0 = scans[0].as_ref().unwrap();
+                            let s1 = scans[1].as_ref().unwrap();
                             if by < s1.t_by {
                                 // SAFETY: AVX2 support, u32 bounds, interior-band invariant, and dims verified.
                                 let bx = unsafe {
@@ -3413,6 +3140,7 @@ impl ButtonWorkspace {
                                         s1,
                                         corr_row,
                                         by,
+                                        slopes,
                                         &mut band.best,
                                         &mut min_needed,
                                         &mut min_factor,
@@ -3438,7 +3166,7 @@ impl ButtonWorkspace {
                             }
                         }
                         for (id, scan) in scans.iter().enumerate() {
-                            if let Some((max_by, s)) = scan {
+                            if let Some(s) = scan {
                                 if by < s.t_by {
                                     s.scan_coarse_row(
                                         corr_row,
@@ -3447,7 +3175,7 @@ impl ButtonWorkspace {
                                         &mut min_needed[id],
                                         &mut min_factor[id],
                                     );
-                                } else if by <= *max_by {
+                                } else if 2 * by == h - s.tpl.h {
                                     s.scan_bottom_tail_row(
                                         corr_row,
                                         by,
@@ -3490,7 +3218,6 @@ struct HudScratch {
     mask_bits: Vec<u64>,
     morph_scratch: Vec<u64>,
     cc_scratch: crate::regions::RegionScratch,
-    boxes: Vec<[usize; 4]>,
     area_row: Vec<f32>,
 }
 
@@ -3514,19 +3241,18 @@ impl BgrIntegral {
         need_u64_sq: bool,
     ) {
         let stride = w + 1;
-        let len = stride * (h + 1);
+        // The three text regions reuse this table with their own row strides.
+        let len = (stride * (h + 1)).max(self.sum_b.len());
         self.stride = stride;
-        self.sum_b.resize(len, 0);
-        self.sum_g.resize(len, 0);
-        self.sum_r.resize(len, 0);
-        self.sum_b[..stride].fill(0);
-        self.sum_g[..stride].fill(0);
-        self.sum_r[..stride].fill(0);
+        for plane in [&mut self.sum_b, &mut self.sum_g, &mut self.sum_r] {
+            crate::resize_plane(plane, len, 0);
+            plane[..stride].fill(0);
+        }
         if need_u64_sq {
-            self.sum2_u64.resize(len, 0);
+            crate::resize_plane(&mut self.sum2_u64, len, 0);
             self.sum2_u64[..stride].fill(0);
         } else {
-            self.sum2_u32.resize(len, 0);
+            crate::resize_plane(&mut self.sum2_u32, len, 0);
             self.sum2_u32[..stride].fill(0);
         }
         for ry in 0..h {
@@ -3714,7 +3440,7 @@ struct ButtonCache {
     pool: Option<Arc<WorkPool>>,
     workspace: Option<ButtonWorkspace>,
     hud: HudScratch,
-    text_union: BgrIntegral,
+    text_integral: BgrIntegral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3904,11 +3630,6 @@ fn build_bgr_wavelets(
     (wavelets, checkpoints)
 }
 
-struct ScreenTextScratch {
-    resized: Mat,
-    integral: BgrIntegral,
-}
-
 /// Text and search bounds are calibrated in the original 553 x 1050 client.
 struct ScreenText {
     #[cfg(test)]
@@ -3921,7 +3642,7 @@ struct ScreenText {
     t_norm: f64,
     wavelets: Vec<BgrHaarWavelet>,
     checkpoints: Vec<BgrCheckpoint>,
-    scratch: RefCell<ScreenTextScratch>,
+    resized: RefCell<Mat>,
 }
 
 impl ScreenText {
@@ -3961,15 +3682,11 @@ impl ScreenText {
             t_norm,
             wavelets,
             checkpoints,
-            scratch: RefCell::new(ScreenTextScratch {
-                resized: Mat::default(),
-                integral: BgrIntegral::default(),
-            }),
+            resized: RefCell::default(),
         })
     }
 
-    fn is_solid_direct(&self, f: &Frame) -> bool {
-        let a = self.area;
+    fn is_solid(f: &Frame, a: Rect) -> bool {
         let (x0, y0, w, h) = (
             a.x as usize,
             a.y as usize,
@@ -4410,7 +4127,7 @@ impl ScreenText {
         (peak >= 0.90).then_some(at)
     }
 
-    fn center(&self, f: &Frame) -> opencv::Result<Option<[f64; 2]>> {
+    fn center(&self, f: &Frame, integral: &mut BgrIntegral) -> opencv::Result<Option<[f64; 2]>> {
         let a = self.area;
         let x = |n: i32| (n as f64 * f.width as f64 / 553.).round() as i32;
         let y = |n: i32| (n as f64 * f.height as f64 / 1050.).round() as i32;
@@ -4432,22 +4149,7 @@ impl ScreenText {
             let _ = Mat::roi(&image, bounds)?;
             return Ok(None);
         }
-        let (x0, y0, bx_w, bx_h) = (
-            bounds.x as usize,
-            bounds.y as usize,
-            bounds.width as usize,
-            bounds.height as usize,
-        );
-        let f_stride = f.width * 3;
-        let first = &f.bgr[y0 * f_stride + x0 * 3..][..3];
-        let all_equal = (y0..y0 + bx_h).all(|ry| {
-            f.bgr[ry * f_stride + x0 * 3..ry * f_stride + (x0 + bx_w) * 3]
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .all(|p| p == first)
-        });
-        if all_equal {
+        if Self::is_solid(f, bounds) {
             return Ok(None);
         }
         if self.t_norm <= f64::EPSILON {
@@ -4457,12 +4159,13 @@ impl ScreenText {
             ]));
         }
 
-        let ScreenTextScratch { resized, integral } = &mut *self.scratch.borrow_mut();
+        let resized = &mut *self.resized.borrow_mut();
 
         let (rw, rh) = (a.width as usize, a.height as usize);
         let (src_slice, src_stride, src_base): (&[u8], usize, usize) =
             if bounds.width == a.width && bounds.height == a.height {
-                (&f.bgr, f_stride, y0 * f_stride + x0 * 3)
+                let offset = (bounds.y as usize * f.width + bounds.x as usize) * 3;
+                (&f.bgr, f.width * 3, offset)
             } else {
                 let image = crate::template::bgr(f)?;
                 let roi = Mat::roi(&image, bounds)?;
@@ -4485,7 +4188,7 @@ impl ScreenText {
 }
 
 pub struct Screen {
-    digits: Vec<Vec<f32>>,
+    digits: Vec<[f32; 10]>,
     buttons: Vec<ButtonTemplate>,
     skin_title: ScreenText,
     play_again: ScreenText,
@@ -4521,7 +4224,7 @@ impl Screen {
         } else {
             (threads_cfg as usize).clamp(1, 6)
         };
-        let mut digits = Vec::with_capacity(10);
+        let mut digits = vec![[0.0f32; 10]; 24 * 32];
         for id in 0..10 {
             // IMREAD_GRAYSCALE also preserves the codec's grayscale conversion for colored, user-supplied digit templates.
             let path = path.join(format!("digit_{id}.png"));
@@ -4534,7 +4237,10 @@ impl Screen {
                 mono.data_bytes().map_err(|e| e.to_string())?.to_vec(),
             )
             .ok_or("模板像素尺寸无效")?;
-            digits.push(normalized(&glyph).map_err(|e| e.to_string())?);
+            let digit = normalized(&glyph).map_err(|e| e.to_string())?;
+            for (row, v) in digits.iter_mut().zip(digit) {
+                row[id] = v;
+            }
         }
         let mut buttons = Vec::with_capacity(2);
         for name in ["ui_start.png", "ui_restart.png"] {
@@ -4625,32 +4331,23 @@ impl Screen {
             thresh,
             &mut hud.mask_bits,
         );
-        // 3x3 MORPH_CLOSE with BORDER_CONSTANT matches OpenCV's default kernel & border semantics bit-for-bit.
-        mask.close_rect(1, &mut hud.morph_scratch);
-        if light {
-            // Colored confetti can touch a digit on the results panel.
-            mask.open_rect((rh / 60).max(1), &mut hud.morph_scratch);
+        // Joining nearby pixels helps the small HUD digits but merges confetti into result digits.
+        if !light {
+            mask.close_rect(1, &mut hud.morph_scratch);
         }
         let height_ratio = if light { 0.25 } else { 0.35 };
         let min_height = 6.max((height_ratio * rh as f64) as i32);
-        hud.boxes.clear();
-        {
-            let regions = mask.spans_with(&mut hud.cc_scratch);
-            for s in regions.stats.iter().skip(1) {
-                if s[3] >= min_height && s[4] >= 25 {
-                    hud.boxes
-                        .push([s[0] as usize, s[1] as usize, s[2] as usize, s[3] as usize]);
-                }
-            }
-        }
-        if hud.boxes.is_empty() {
+        let mut boxes = mask.component_stats(&mut hud.cc_scratch);
+        boxes.retain(|s| s[3] >= min_height && s[4] >= 25);
+        if boxes.is_empty() {
             mask.recycle(&mut hud.mask_bits);
             return None;
         }
-        hud.boxes.sort_by_key(|rect| rect[0]);
+        boxes.sort_by_key(|rect| rect[0]);
         let mut feat = [0.0f32; 24 * 32];
         let mut total = 0i32;
-        for &[bx, by, bw, bh] in &hud.boxes {
+        for rect in boxes {
+            let [bx, by, bw, bh, _] = rect.map(|n| n as usize);
             let scale = (24. / bw as f64).min(32. / bh as f64);
             let dst_w = (bw as f64 * scale).round_ties_even().max(1.) as usize;
             let dst_h = (bh as f64 * scale).round_ties_even().max(1.) as usize;
@@ -4681,16 +4378,17 @@ impl Screen {
                 feat.copy_from_slice(&v);
             }
             let length = feat.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt() + 1e-6;
-            for x in &mut feat {
-                *x = (f64::from(*x) / length) as f32;
+            let mut scores = [0.0f64; 10];
+            for (&x, row) in feat.iter().zip(&self.digits) {
+                if x != 0.0 {
+                    let a = f64::from((f64::from(x) / length) as f32);
+                    for (score, &b) in scores.iter_mut().zip(row) {
+                        *score += a * f64::from(b);
+                    }
+                }
             }
             let mut best = (0usize, f64::NEG_INFINITY);
-            for (id, tpl) in self.digits.iter().enumerate() {
-                let score: f64 = feat
-                    .iter()
-                    .zip(tpl)
-                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                    .sum();
+            for (id, score) in scores.into_iter().enumerate() {
                 if score > best.1 {
                     best = (id, score);
                 }
@@ -4716,16 +4414,19 @@ impl Screen {
         if !f.valid() {
             return Err("图像缓冲区尺寸无效".into());
         }
-        let center = |text: &ScreenText| text.center(f).map_err(|e| e.to_string());
+        let center = |text: &ScreenText| {
+            text.center(f, &mut self.cache.borrow_mut().text_integral)
+                .map_err(|e| e.to_string())
+        };
         let union_ready = if f.width == 553 && f.height == 1050 {
-            if self.skin_title.is_solid_direct(f) {
+            if ScreenText::is_solid(f, self.skin_title.area) {
                 false
             } else {
                 let f_stride = f.width * 3;
                 let hit = {
                     let mut cache = self.cache.borrow_mut();
                     // Union of skin_title (190,160,173,105) and new_record (195,147,163,130).
-                    cache.text_union.build_from_bgr(
+                    cache.text_integral.build_from_bgr(
                         &f.bgr[147 * f_stride + 190 * 3..],
                         f_stride,
                         173,
@@ -4733,7 +4434,7 @@ impl Screen {
                         false,
                     );
                     self.skin_title.search_integral(
-                        &cache.text_union,
+                        &cache.text_integral,
                         0,
                         13,
                         &f.bgr[160 * f_stride + 190 * 3..],
@@ -4764,12 +4465,13 @@ impl Screen {
                 return Ok(ScreenState::Restart(at));
             }
         }
-        let new_record_hit = if union_ready {
+        // A dark frame may have reused the upper table for the restart control.
+        let new_record_hit = if union_ready && !dark {
             let f_stride = f.width * 3;
             let cache = self.cache.borrow();
             self.new_record
                 .search_integral(
-                    &cache.text_union,
+                    &cache.text_integral,
                     5,
                     0,
                     &f.bgr[147 * f_stride + 195 * 3..],
@@ -4779,7 +4481,20 @@ impl Screen {
         } else {
             center(&self.new_record)?.is_some()
         };
-        if new_record_hit {
+        // On the personal-score page, paired strokes flank the heading before
+        // the restart button appears. A zero alone cannot identify the last board.
+        let strokes = |x: usize| {
+            let at = |y: usize| {
+                let i = y * f.height / 1050 * f.width + x * f.width / 553;
+                gray(&f.bgr[i * 3..])
+            };
+            at(172).min(at(180)) > at(168).max(at(176)).max(at(184)).saturating_add(12)
+        };
+        if new_record_hit
+            || ([221, 225, 327, 331].into_iter().all(strokes)
+                && !strokes(235)
+                && self.result_score(f).is_some_and(|score| score > 0))
+        {
             return Ok(ScreenState::ResultPending);
         }
         Ok(if dark {
@@ -4820,17 +4535,21 @@ impl Screen {
         } else {
             None
         };
-        if cache.workspace.as_ref().is_none_or(|s| s.size != (w, h)) {
+        let mut workspace = if let Some(ws) = cache.workspace.as_ref().filter(|s| s.size == (w, h)) {
+            // Button matching uses only gray. The other screen checks still need this frame's colors.
+            const N: usize = 512;
+            let mut buf = [0; N];
+            if ws.gray.chunks(N).zip(f.bgr.chunks(3 * N)).rev().all(|(old, bgr)| {
+                bgr_row_to_gray(bgr, &mut buf, false, avx2);
+                &buf[..old.len()] == old
+            }) {
+                return Ok(ws.button);
+            }
+            cache.workspace.take().unwrap()
+        } else {
             let threads = pool.map_or(1, WorkPool::max_threads);
-            cache.workspace = Some(ButtonWorkspace::new(
-                &self.buttons,
-                w,
-                h,
-                threads,
-                cache.workspace.take(),
-            ));
-        }
-        let workspace = cache.workspace.as_mut().unwrap();
+            ButtonWorkspace::new(&self.buttons, w, h, threads, cache.workspace.take())
+        };
         let band_best = workspace.run_ncc(f, &self.buttons, pool, avx2);
         let mut best = None;
         let mut best_score = 0.70f64;
@@ -4847,6 +4566,8 @@ impl Screen {
                 ));
             }
         }
+        workspace.button = best;
+        cache.workspace = Some(workspace);
         Ok(best)
     }
 }
@@ -5311,6 +5032,7 @@ mod tests {
         let root = crate::asset_dir();
         let screen = Screen::new(&root.join("templates"), &cfg).unwrap();
 
+        let mut integral = BgrIntegral::default();
         for (w, h) in [(553usize, 1050usize), (552, 1049)] {
             let f = Frame {
                 width: w,
@@ -5328,7 +5050,7 @@ mod tests {
                 ("empty_record", &screen.new_record),
             ] {
                 assert_close(
-                    st.center(&f).unwrap(),
+                    st.center(&f, &mut integral).unwrap(),
                     opencv_text_center(st, &f),
                     &format!("{w}x{h} {name}"),
                 );
@@ -5340,7 +5062,7 @@ mod tests {
             ] {
                 let mut hit = f.clone();
                 paste(&mut hit, &st.text, px, py);
-                let got = st.center(&hit).unwrap();
+                let got = st.center(&hit, &mut integral).unwrap();
                 let exp = opencv_text_center(st, &hit);
                 assert!(got.is_some(), "{w}x{h} {name} expected hit (exp={exp:?})");
                 assert_close(got, exp, &format!("{w}x{h} {name}"));
@@ -5358,7 +5080,7 @@ mod tests {
                 ("record", &screen.new_record),
             ] {
                 assert_close(
-                    st.center(&f).unwrap(),
+                    st.center(&f, &mut integral).unwrap(),
                     opencv_text_center(st, &f),
                     &format!("{name}:{label}"),
                 );
@@ -5689,11 +5411,11 @@ mod tests {
                 glyphs.iter().try_fold(0i32, |total, g| {
                     let v = normalized(g).ok()?;
                     let mut best = (0, f64::NEG_INFINITY);
-                    for (id, tpl) in screen.digits.iter().enumerate() {
+                    for id in 0..10 {
                         let s: f64 = v
                             .iter()
-                            .zip(tpl)
-                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .zip(&screen.digits)
+                            .map(|(&a, row)| f64::from(a) * f64::from(row[id]))
                             .sum();
                         if s > best.1 {
                             best = (id, s);

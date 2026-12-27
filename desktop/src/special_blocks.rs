@@ -308,31 +308,34 @@ fn detect_silver_pillar(
     let mut mask = vec![0u8; rw * rh];
     let mut fg_count = 0usize;
 
-    for ly in 0..rh {
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let row = |y: usize| &pixels[y * frame.width..][..frame.width];
+    for (ly, dst) in mask.chunks_exact_mut(rw).enumerate() {
         let y = ry0 + ly;
         let bg_y = row_bg_at(frame, bg, y);
-        for lx in 0..rw {
-            let x = rx0 + lx;
-            let p = bgr_at(frame, x, y);
+        let [above, here, below] = [y.saturating_sub(3), y, (y + 3).min(frame.height - 1)].map(row);
+        let mut end = 0;
+        for run in here[rx0..rx0 + rw].chunk_by(|a, b| a == b) {
+            let start = end;
+            end += run.len();
+            let p = run[0];
             let (_, s, v, mn) = bgr_to_hsv(p);
-            if s <= 32 && v >= 175 && (v - mn) <= 24 {
-                let d_bg = bg_dist(p, bg_y);
-                let mut local_dark = false;
-                if d_bg < 10 {
-                    for &(dx, dy) in &[(-4isize, 0isize), (4, 0), (0, -3), (0, 3)] {
-                        let nx = (x as isize + dx).clamp(0, frame.width as isize - 1) as usize;
-                        let ny = (y as isize + dy).clamp(0, frame.height as isize - 1) as usize;
-                        let np = bgr_at(frame, nx, ny);
-                        let nv = i32::from(np[0].max(np[1]).max(np[2]));
-                        if v - nv >= 18 {
-                            local_dark = true;
-                            break;
-                        }
+            if s > 32 || v < 175 || v - mn > 24 {
+                continue;
+            }
+            if bg_dist(p, bg_y) >= 10 {
+                dst[start..end].fill(mn as u8);
+                fg_count += run.len();
+            } else {
+                // Only near-background pixels depend on their individual neighbours.
+                for lx in start..end {
+                    let x = rx0 + lx;
+                    if [here[x.saturating_sub(4)], here[(x + 4).min(frame.width - 1)], above[x], below[x]]
+                        .into_iter().any(|[b, g, r]| v - i32::from(b.max(g).max(r)) >= 18)
+                    {
+                        dst[lx] = mn as u8;
+                        fg_count += 1;
                     }
-                }
-                if d_bg >= 10 || local_dark {
-                    mask[ly * rw + lx] = mn as u8;
-                    fg_count += 1;
                 }
             }
         }
@@ -346,8 +349,10 @@ fn detect_silver_pillar(
     // Resampling can join the rim to a vertical wall through a one- or
     // two-pixel fringe. Separate those slivers before labelling the rings.
     for row in mask.chunks_exact_mut(rw) {
-        for run in row.split_mut(|&v| v == 0).filter(|run| run.len() <= 2) {
-            run.fill(0);
+        for run in row.chunk_by_mut(|&a, &b| (a == 0) == (b == 0)) {
+            if run.len() <= 2 {
+                run.fill(0);
+            }
         }
     }
 
@@ -1485,20 +1490,22 @@ pub(crate) fn detect_wechat_pay(
     let rw = x1 - x0;
     let rh = y1 - y0;
 
-    let mut green_mask = vec![0u8; rw * rh];
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let mut green_mask = Vec::new();
     let mut green_cnt = 0usize;
-    for ly in 0..rh {
-        let y = y0 + ly;
-        for lx in 0..rw {
-            let x = x0 + lx;
-            let p = bgr_at(frame, x, y);
-            let [b, g, r] = p.map(i32::from);
-            if g <= r + 35 || g <= b + 25 {
+    for y in y0..y1 {
+        let row = &pixels[y * frame.width + x0..][..rw];
+        for (lx, &p) in row.iter().enumerate() {
+            let [b, g, r] = p;
+            if g.saturating_sub(r) <= 35 || g.saturating_sub(b) <= 25 {
                 continue;
             }
             let (h, s, _, _) = bgr_to_hsv(p);
             if profile.green_hue.contains(&h) && s >= 90 {
-                green_mask[ly * rw + lx] = 255;
+                if green_mask.is_empty() {
+                    green_mask = vec![0; rw * rh];
+                }
+                green_mask[(y - y0) * rw + lx] = 255;
                 green_cnt += 1;
             }
         }

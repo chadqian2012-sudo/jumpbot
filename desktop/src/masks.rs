@@ -88,7 +88,9 @@ fn background_into_tb(
     // Widen the median bands only when most lower rows agree farther in.
     let inner = 2 * band;
     let pixels = frame.bgr.as_chunks::<3>().0;
+    let source_row = |y: usize| y.clamp(top, h - 1 - bottom);
     let shaded = |&y: &usize| {
+        let y = source_row(y);
         let row = &pixels[y * w..][..w];
         !agree(&left[y * 3..], &right[y * 3..])
             && agree(&row[inner].map(f32::from), &row[w - 1 - inner].map(f32::from))
@@ -96,22 +98,10 @@ fn background_into_tb(
     if 2 * inner < w && (h / 2..h).filter(shaded).count() > (h - h / 2) / 2 {
         jumpbot_vision::edge_medians(&frame.bgr, w, inner, w - inner, left, right);
     }
-    if top > 0 && top < h {
-        let src_l = [left[top * 3], left[top * 3 + 1], left[top * 3 + 2]];
-        let src_r = [right[top * 3], right[top * 3 + 1], right[top * 3 + 2]];
-        for y in 0..top {
-            left[y * 3..y * 3 + 3].copy_from_slice(&src_l);
-            right[y * 3..y * 3 + 3].copy_from_slice(&src_r);
-        }
-    }
-    if bottom > 0 && bottom < h {
-        let ref_y = h - bottom - 1;
-        let src_l = [left[ref_y * 3], left[ref_y * 3 + 1], left[ref_y * 3 + 2]];
-        let src_r = [right[ref_y * 3], right[ref_y * 3 + 1], right[ref_y * 3 + 2]];
-        for y in h - bottom..h {
-            left[y * 3..y * 3 + 3].copy_from_slice(&src_l);
-            right[y * 3..y * 3 + 3].copy_from_slice(&src_r);
-        }
+    for y in (0..top).chain(h - bottom..h) {
+        let src = source_row(y) * 3;
+        left.copy_within(src..src + 3, y * 3);
+        right.copy_within(src..src + 3, y * 3);
     }
     // A tinted header can agree at both margins yet skew the whole sky fit.
     // Between the score and the pawn, keep the sky below a step on both sides.
@@ -873,6 +863,26 @@ mod tests {
                 assert_eq!(&mask[20..], &[0; 3]);
             }
         }
+    }
+
+    #[test]
+    fn bottom_border_breaks_a_tie_in_the_shaded_margin_vote() {
+        // Ten of the lower twenty rows are shaded. Repeating the last visible row makes eleven.
+        let mut frame = Frame {
+            width: 16,
+            height: 40,
+            bgr: vec![120; 16 * 40 * 3],
+        };
+        for row in frame.bgr.chunks_exact_mut(16 * 3).skip(29).take(10) {
+            row[..6].fill(121);
+            row[6..].fill(190);
+        }
+        let mut clean = Frame::default();
+        frame.clean_capture_outline_into([0, 0, 0, 1], &mut clean);
+        let mut masks = Masks::new(&Config::default(), "cpu");
+        let (mut pair, mut bg) = (Pair::default(), Vec::new());
+        masks.compute_into_tb(&frame, [0, 1], &mut pair.0, &mut pair.1, &mut bg).unwrap();
+        assert_eq!((pair, bg), masks.compute(&clean).unwrap());
     }
 
     #[test]

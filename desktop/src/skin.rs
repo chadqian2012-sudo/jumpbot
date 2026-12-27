@@ -232,7 +232,7 @@ impl SkinScratch {
 }
 
 // Material sampling and Canny share the same three 8-bit Lab planes.
-fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
+fn convert_lab(bgr: &[u8], width: usize, l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     use std::sync::LazyLock;
 
     const LINEAR: usize = 255 * 8;
@@ -264,9 +264,18 @@ fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     const BLOCK: usize = 8;
     for (index, pixels) in src.chunks(BLOCK).enumerate() {
         let start = index * BLOCK;
-        if start != 0 && pixels == &src[start - BLOCK..start] {
+        let prior = if start != 0 && pixels == &src[start - BLOCK..start] {
+            Some(start - BLOCK)
+        } else if width > BLOCK && start >= width
+            && pixels == &src[start - width..start - width + BLOCK]
+        {
+            Some(start - width)
+        } else {
+            None
+        };
+        if let Some(from) = prior {
             for plane in [&mut *l, &mut *a, &mut *b] {
-                plane.copy_within(start - BLOCK..start, start);
+                plane.copy_within(from..from + BLOCK, start);
             }
             continue;
         }
@@ -301,8 +310,10 @@ unsafe fn sobel_3x3_l1_row_avx2(
     use std::arch::x86_64::*;
     let w = r1.len();
     let mut vmax = _mm256_setzero_si256();
-    let mut x = 1usize;
-    while x + 16 < w {
+    // Overlap the last vector with the previous one. Both write the same
+    // gradients, and revisiting a lane cannot change the row maximum.
+    for start in (1..w - 1).step_by(16) {
+        let x = start.min(w - 17);
         let p0l = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x - 1).cast()));
         let p0c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x).cast()));
         let p0r = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(x + 1).cast()));
@@ -312,45 +323,21 @@ unsafe fn sobel_3x3_l1_row_avx2(
         let p2c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(x).cast()));
         let p2r = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(x + 1).cast()));
 
-        let d0 = _mm256_sub_epi16(p0r, p0l);
-        let d1 = _mm256_sub_epi16(p1r, p1l);
-        let d2 = _mm256_sub_epi16(p2r, p2l);
-        let vdx = _mm256_add_epi16(_mm256_add_epi16(d0, d2), _mm256_slli_epi16::<1>(d1));
-
-        let v0 = _mm256_sub_epi16(p2l, p0l);
-        let v1 = _mm256_sub_epi16(p2c, p0c);
-        let v2 = _mm256_sub_epi16(p2r, p0r);
-        let vdy = _mm256_add_epi16(_mm256_add_epi16(v0, v2), _mm256_slli_epi16::<1>(v1));
+        let a = _mm256_sub_epi16(p2r, p0l);
+        let b = _mm256_sub_epi16(p0r, p2l);
+        let dx_mid = _mm256_sub_epi16(p1r, p1l);
+        let dy_mid = _mm256_sub_epi16(p2c, p0c);
+        let vdx = _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_slli_epi16::<1>(dx_mid));
+        let vdy = _mm256_add_epi16(_mm256_sub_epi16(a, b), _mm256_slli_epi16::<1>(dy_mid));
 
         let vmag = _mm256_add_epi16(_mm256_abs_epi16(vdx), _mm256_abs_epi16(vdy));
         vmax = _mm256_max_epi16(vmax, vmag);
         _mm256_storeu_si256(dx.as_mut_ptr().add(x).cast(), vdx);
         _mm256_storeu_si256(dy.as_mut_ptr().add(x).cast(), vdy);
         _mm256_storeu_si256(mag.as_mut_ptr().add(x + 1).cast(), vmag);
-        x += 16;
     }
-    let mut any_gt = if low < 0 {
-        true
-    } else if low < i16::MAX as i32 {
-        _mm256_movemask_epi8(_mm256_cmpgt_epi16(vmax, _mm256_set1_epi16(low as i16))) != 0
-    } else {
-        false
-    };
-    while x + 1 < w {
-        let vx = (i16::from(r0[x + 1]) - i16::from(r0[x - 1]))
-            + ((i16::from(r1[x + 1]) - i16::from(r1[x - 1])) << 1)
-            + (i16::from(r2[x + 1]) - i16::from(r2[x - 1]));
-        let vy = (i16::from(r2[x - 1]) - i16::from(r0[x - 1]))
-            + ((i16::from(r2[x]) - i16::from(r0[x])) << 1)
-            + (i16::from(r2[x + 1]) - i16::from(r0[x + 1]));
-        let m = vx.unsigned_abs() + vy.unsigned_abs();
-        dx[x] = vx;
-        dy[x] = vy;
-        mag[x + 1] = m;
-        any_gt |= i32::from(m) > low;
-        x += 1;
-    }
-    any_gt
+    low < 0 || (low < i16::MAX as i32
+        && _mm256_movemask_epi8(_mm256_cmpgt_epi16(vmax, _mm256_set1_epi16(low as i16))) != 0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -372,7 +359,7 @@ unsafe fn canny_nms_row_avx2(
     use std::arch::x86_64::*;
     let v_low = _mm256_set1_epi16(low);
     let v_high = _mm256_set1_epi16(high);
-    let v_tg22 = _mm256_set1_epi32(13573);
+    let slope = _mm256_set1_epi16(2 * 13573);
     let zero = _mm256_setzero_si256();
     let ones128 = _mm_set1_epi8(1);
     let twos128 = _mm_set1_epi8(2);
@@ -409,28 +396,15 @@ unsafe fn canny_nms_row_avx2(
         let vax = _mm256_abs_epi16(vdx);
         let vay = _mm256_abs_epi16(vdy);
 
-        // Exact 32-bit OpenCV angle classification for low 8 and high 8 lanes.
-        let ax_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(vax));
-        let ay_lo = _mm256_slli_epi32::<15>(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(vay)));
-        let tg22_lo = _mm256_madd_epi16(ax_lo, v_tg22);
-        let tg67_lo = _mm256_add_epi32(tg22_lo, _mm256_slli_epi32::<16>(ax_lo));
-        let h_lo = _mm256_cmpgt_epi32(tg22_lo, ay_lo);
-        let v_lo = _mm256_cmpgt_epi32(ay_lo, tg67_lo);
-
-        let ax_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(vax));
-        let ay_hi =
-            _mm256_slli_epi32::<15>(_mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(vay)));
-        let tg22_hi = _mm256_madd_epi16(ax_hi, v_tg22);
-        let tg67_hi = _mm256_add_epi32(tg22_hi, _mm256_slli_epi32::<16>(ax_hi));
-        let h_hi = _mm256_cmpgt_epi32(tg22_hi, ay_hi);
-        let v_hi = _mm256_cmpgt_epi32(ay_hi, tg67_hi);
-
-        let is_horiz = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(h_lo, h_hi));
-        let is_vert = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(v_lo, v_hi));
+        // The slope is fractional for every nonzero Sobel dx. A zero gradient
+        // cannot exceed a neighbour, so either direction rejects it.
+        let tg22 = _mm256_mulhi_epi16(vax, slope);
+        let non_horizontal = _mm256_cmpgt_epi16(vay, tg22);
+        let is_vert = _mm256_cmpgt_epi16(vay, _mm256_add_epi16(tg22, _mm256_slli_epi16::<1>(vax)));
 
         let k_diag = _mm256_blendv_epi8(k_diag2, k_diag1, is_neg);
         let k_hv = _mm256_blendv_epi8(k_diag, k_vert, is_vert);
-        let keep16 = _mm256_and_si256(gt_low, _mm256_blendv_epi8(k_hv, k_horiz, is_horiz));
+        let keep16 = _mm256_and_si256(gt_low, _mm256_blendv_epi8(k_horiz, k_hv, non_horizontal));
         let strong16 = _mm256_and_si256(keep16, _mm256_cmpgt_epi16(vm, v_high));
 
         let keep8 = _mm_packs_epi16(
@@ -530,8 +504,8 @@ fn canny_sobel_nms_band(
             any_gt |= i32::from(m) > low;
         }
         #[cfg(target_arch = "x86_64")]
-        if avx2 && w >= 3 {
-            // SAFETY: AVX2 support verified by caller and slices have length w / w+2.
+        if avx2 && w >= 18 {
+            // SAFETY: AVX2 verified, with 16 interior pixels and both neighbours.
             return any_gt | unsafe { sobel_3x3_l1_row_avx2(r0, r1, r2, dx, dy, mag, low) };
         }
         for x in 1..w.saturating_sub(1) {
@@ -1383,7 +1357,7 @@ fn visit(
             bands.push(ColorBand { bgr, gray, ch0, ch1, ch2 });
         }
         let run_color = |_i: usize, band: &mut ColorBand<'_>| {
-            convert_lab(band.bgr, band.ch0, band.ch1, band.ch2);
+            convert_lab(band.bgr, crop_cols_u, band.ch0, band.ch1, band.ch2);
             crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
         };
         if pool_threads > 1 {

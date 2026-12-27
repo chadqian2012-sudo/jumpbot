@@ -9,12 +9,11 @@ pub(crate) fn bgr(frame: &Frame) -> opencv::Result<opencv::boxed_ref::BoxedRef<'
     Mat::new_rows_cols_with_bytes::<Vec3b>(frame.height as i32, frame.width as i32, &frame.bgr)
 }
 
-fn centered(mat: &Mat) -> opencv::Result<Mat> {
+fn centered(mat: &impl MatTraitConst) -> opencv::Result<Mat> {
     let mono = mat.reshape(1, 0)?;
-    let mut float = Mat::default();
-    mono.convert_to(&mut float, core::CV_32F, 1., 0.)?;
+    let mean = core::mean_def(&mono)?[0] as f32;
     let mut centered = Mat::default();
-    core::subtract_def(&float, &core::mean_def(&float)?, &mut centered)?;
+    mono.convert_to(&mut centered, core::CV_32F, 1., -f64::from(mean))?;
     Ok(centered)
 }
 
@@ -30,9 +29,8 @@ impl PieceTemplate {
         if frame.is_solid_color() {
             return Ok(None);
         }
-        let b = centered(&Mat::from_slice(&frame.bgr)?.clone_pointee())?;
-        let norm = core::norm_def(&b)?;
-        let centered_row = b.reshape(1, 1)?.try_clone()?;
+        let centered_row = centered(&Mat::from_slice(&frame.bgr)?)?;
+        let norm = core::norm_def(&centered_row)?;
         Ok(Some(Self {
             frame,
             centered_row,
