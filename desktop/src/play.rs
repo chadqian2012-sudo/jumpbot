@@ -84,9 +84,44 @@ struct Game<'a> {
     frame_period: Duration,
     round_start: Option<Duration>,
     observed_window: Option<(u64, Window)>,
+    // A daemon can begin another timed round before the menu has disappeared.
+    pressed_button: Option<((isize, u32, bool), i64)>,
     status: Value,
 }
 impl Game<'_> {
+    fn active_until(&self) -> Duration {
+        let limit = self.c.f("max_runtime_s");
+        self.round_start
+            .filter(|_| limit > 0.)
+            .map_or(Duration::MAX, |start| start.saturating_add(sec(limit)))
+    }
+    fn retry_budget(&self) -> Duration {
+        // A daemon can restart immediately. Keep its button cooldown and failure pause.
+        if self.o.daemon {
+            Duration::MAX
+        } else {
+            self.active_until().saturating_sub(self.ctl.clock())
+        }
+    }
+    fn wait_unpaused(&mut self) -> Option<(u64, bool)> {
+        loop {
+            let state = self.ctl.state();
+            if state.stopped {
+                return None;
+            }
+            let g = state.generation;
+            if !state.pause {
+                return Some((g, state.clock_running()));
+            }
+            drop(state);
+            self.ctl.acknowledge();
+            self.report(
+                "paused",
+                json!({"countdown_s":null,"window":null,"game_state":null,"stop_reason":""}),
+            );
+            self.ctl.sleep(g, sec(1.));
+        }
+    }
     fn report(&mut self, phase: &str, fields: Value) {
         merge(&mut self.status, fields);
         merge(&mut self.status, self.ctl.status(self.round_start, phase));
@@ -130,28 +165,14 @@ impl Game<'_> {
         self.vision.reset_prior();
         let mut wait = self.ctl.wait_clock();
         let mut countdown = None;
-        loop {
-            let (g, stopped, paused) = {
-                let s = self.ctl.state();
-                (s.generation, s.stopped, s.pause)
-            };
-            if stopped {
-                return Ok(None);
-            }
-            if paused {
-                self.ctl.acknowledge();
-                self.report(
-                    "paused",
-                    json!({"countdown_s":null,"window":null,"game_state":null,"stop_reason":""}),
-                );
-                self.ctl.sleep(g, sec(1.));
-                countdown = None;
-                continue;
-            }
+        while let Some((g, running)) = self.wait_unpaused() {
             // Losing focus does not pause the run. The missing-window timer is independent.
-            if self.ctl.clock() >= active_until {
+            let remaining = active_until.saturating_sub(self.ctl.clock());
+            if remaining.is_zero() {
                 return Ok(None);
             }
+            // Acknowledged pauses freeze the active clock until ready().
+            let poll = if running && !self.o.daemon { remaining.min(ms(200.)) } else { ms(200.) };
             let now = self.ctl.wait_clock();
             let choice = Window::find(self.c, self.o.background)?;
             let missing = choice.selected.is_none() && !choice.multiple;
@@ -202,7 +223,7 @@ impl Game<'_> {
                         }
                         continue;
                     }
-                    self.ctl.sleep(g, left.min(ms(100.)));
+                    self.ctl.sleep(g, left.min(ms(100.)).min(poll));
                     continue;
                 }
                 ("waiting_focus", "已找到游戏，请点一下游戏窗口的标题栏。")
@@ -230,9 +251,10 @@ impl Game<'_> {
                 "waiting_window",
                 json!({"game_state":state,"countdown_s":null,"waited_s":elapsed.as_secs_f64(),"stop_reason":reason}),
             );
-            let poll = timeout.map_or(ms(200.), |t| ms(200.).min(t.saturating_sub(elapsed)));
+            let poll = timeout.map_or(poll, |t| poll.min(t.saturating_sub(elapsed)));
             self.ctl.sleep(g, poll);
         }
+        Ok(None)
     }
     fn recognition_frame_into(
         &mut self,
@@ -292,7 +314,11 @@ impl Game<'_> {
     fn jump(&self, w: &Window, g: u64, duration: f64) -> Result<(PressOutcome, f64)> {
         let point = (self.c.at("press_point", 0), self.c.at("press_point", 1));
         let mut actual_hold_ms = 0.0;
+        let until = self.active_until();
         let outcome = w.jump_with(point, self.o.background, |p| {
+            if self.ctl.clock() >= until {
+                return Ok(PressOutcome::Suppressed);
+            }
             let (res, measured_ms) = self.press(w, g, p, duration)?;
             actual_hold_ms = measured_ms;
             Ok(res)
@@ -373,7 +399,7 @@ impl Game<'_> {
         Ok(LandingReadout::board(score, previous))
     }
     fn pause_for_observation(&mut self, g: u64, reason: &str) -> bool {
-        if !self.ctl.pause_if_current(g, reason) {
+        if self.retry_budget().is_zero() || !self.ctl.pause_if_current(g, reason) {
             return false;
         }
         let _ = writeln!(
@@ -562,7 +588,11 @@ impl Game<'_> {
                 if self.ctl.guard(g, true).is_err() {
                     break;
                 }
-                self.ctl.sleep(g, ms(delay));
+                let mut delay = ms(delay);
+                if self.mode == CaptureMode::PrintWindow {
+                    delay = delay.min(deadline.saturating_sub(start.elapsed()));
+                }
+                self.ctl.sleep(g, delay);
                 if self.ctl.guard(g, true).is_err() {
                     break;
                 }
@@ -1229,12 +1259,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     if window.is_some() {
         game.round_start = Some(active_start)
     }
-    let runtime_limit = cfg.f("max_runtime_s");
-    let active_until = if runtime_limit > 0. {
-        active_start.saturating_add(sec(runtime_limit))
-    } else {
-        Duration::MAX
-    };
+    let active_until = game.active_until();
     let mut k = cfg.f("k");
     let base = k;
     let mut best_k = k;
@@ -1259,7 +1284,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         && cfg.f("press_bias_ratio") == 0.
         && cfg.f("low_ratio_trim_ratio") == 0.;
     let mut acquisition = Instant::now();
-    let mut pressed_button = None;
     let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
@@ -1286,8 +1310,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             (first_sample, first_attempt) = (calibration.len(), records.index);
         }
-        if limit != 0 && records.index >= limit && !game.ctl.state().pause {
-            break End::Finished("达到最大跳跃次数");
+        if limit != 0 && records.index >= limit {
+            break if game.wait_unpaused().is_some() {
+                End::Finished("达到最大跳跃次数")
+            } else {
+                End::Stopped
+            };
         }
         let g = window
             .as_ref()
@@ -1325,13 +1353,22 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if clock >= active_until {
             break End::Finished("达到最长运行时间");
         }
+        let poll_again = |game: &Game<'_>, w, delay: Duration| {
+            game.ctl.sleep(g, delay.min(game.retry_budget()));
+            Some((w, g))
+        };
         if !warned && clock.saturating_sub(last_progress) >= sec(90.) {
             eprintln!("已有 90 秒未完成一跳，请查看当前状态。");
             warned = true;
         }
-        let rows = match game.recognition_frame_into(&w, &mut f, |ctl| {
+        let capture = game.recognition_frame_into(&w, &mut f, |ctl| {
             ctl.clock() < active_until && ctl.guard(g, true).is_ok()
-        }) {
+        });
+        if game.ctl.guard(g, true).is_err() || game.retry_budget().is_zero() {
+            window = Some((w, g));
+            continue;
+        }
+        let rows = match capture {
             Ok(Some(rows)) => rows,
             Ok(None) => continue,
             Err(reason) => {
@@ -1348,19 +1385,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     game.pause_for_observation(g, &reason);
                 }
                 game.vision.reset_prior();
-                game.ctl.sleep(g, ms(250.));
-                window = Some((w, g));
+                window = poll_again(game, w, ms(250.));
                 continue;
             }
         };
-        if game.ctl.guard(g, true).is_err() {
-            window = Some((w, g));
-            continue;
-        }
         let session = (w.hwnd, w.pid, g);
         if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
             score_window = None;
-            pressed_button = None;
             finished_board = None;
             records.resync(None);
         }
@@ -1383,7 +1414,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 "acquiring",
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
             );
-            if let Some((_, repeats)) = pressed_button.as_mut().filter(|(last, _)| *last == dead) {
+            let button = (w.hwnd, w.pid, dead);
+            if let Some((_, repeats)) =
+                game.pressed_button.as_mut().filter(|(last, _)| *last == button)
+            {
                 *repeats += 1;
                 if *repeats >= retry_limit {
                     return Err("开始/重玩按钮持续未消失".into());
@@ -1400,7 +1434,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         if !dead {
                             finished_board = None;
                         }
-                        pressed_button = Some((dead, 0_i64));
+                        game.pressed_button = Some((button, 0));
                         score_window = Some(session);
                         attempts = 0;
                         records.resync(None);
@@ -1410,14 +1444,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         if attempts >= retry_limit && current(&w)? {
                             game.pause_for_observation(g, "无法点击游戏按钮，请检查窗口遮挡");
                         }
-                        game.ctl.sleep(g, ms(250.));
-                        window = Some((w, g));
+                        window = poll_again(game, w, ms(250.));
                         continue;
                     }
                 }
             }
-            game.ctl.sleep(g, ms(1400.));
-            window = Some((w, g));
+            window = poll_again(game, w, ms(1400.));
             continue;
         }
         let mut dark_score = None;
@@ -1448,8 +1480,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ripple_wait_start = None;
             records.interrupt();
             game.vision.reset_prior();
-            game.ctl.sleep(g, ms(300.));
-            window = Some((w, g));
+            window = poll_again(game, w, ms(300.));
             continue;
         }
         let pair = d.aim().zip(d.target.as_ref());
@@ -1529,8 +1560,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     && Instant::now().saturating_duration_since(*since) < Landing::REFERENCE_TIMEOUT;
             }
             if retry {
-                game.ctl.sleep(g, ms(300.));
-                window = Some((w, g));
+                window = poll_again(game, w, ms(300.));
                 continue;
             }
             if game.ctl.guard(g, true).is_err() {
@@ -1575,8 +1605,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             ripple_wait_start,
         ) {
             ConfirmDecision::NeedMoreTime(rem) => {
-                game.ctl.sleep(g, rem.max(ms(5.)));
-                window = Some((w, g));
+                window = poll_again(game, w, rem.max(ms(5.)));
                 continue;
             }
             ConfirmDecision::Confirmed(ripple_score) => {
@@ -1606,8 +1635,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     captured_at: now,
                 });
                 std::mem::swap(&mut f, &mut game.frame_scratch);
-                game.ctl.sleep(g, poll.max(game.frame_period));
-                window = Some((w, g));
+                window = poll_again(game, w, poll.max(game.frame_period));
                 continue;
             }
         };
@@ -1626,8 +1654,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             previous_confirm = None;
             ripple_wait_start = None;
-            game.ctl.sleep(g, ms(250.));
-            window = Some((w, g));
+            window = poll_again(game, w, ms(250.));
             continue;
         }
         let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
@@ -1683,9 +1710,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         }
         let acquire = acquisition.elapsed().as_secs_f64() * 1000.;
-        if game.ctl.clock() >= active_until {
-            break End::Finished("达到最长运行时间");
-        }
         let actual_hold_ms = match game.jump(&w, g, hold)? {
             (PressOutcome::Sent, measured_ms) => measured_ms,
             (PressOutcome::WindowChanged, _) => {
@@ -1696,8 +1720,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 }
                 previous_confirm = None;
                 ripple_wait_start = None;
-                game.ctl.sleep(g, ms(250.));
-                window = Some((w, g));
+                window = poll_again(game, w, ms(250.));
                 continue;
             }
             (PressOutcome::Suppressed, _) => {
@@ -1707,7 +1730,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         attempts = 0;
         // Only a sent jump proves that a new game started, not a lone stale board frame.
-        pressed_button = None;
+        game.pressed_button = None;
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
         let resumed = score_window.replace(session) != Some(session);
         let center_cap = cfg.i("score_bonus_cap") as i32;
@@ -2089,6 +2112,7 @@ pub(crate) fn run(
         frame_period: refresh_period(),
         round_start: None,
         observed_window: None,
+        pressed_button: None,
         status: json!({}),
     };
     if o.probe || o.dry_run || o.jump_test {
