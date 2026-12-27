@@ -311,12 +311,6 @@ impl Game<'_> {
         }
         let [wx, wy, _, _] = w.client_rect;
         self.vision.reset_prior();
-        // Landing diagnostics may still own the masks. Do not retain a second pair then.
-        let scratch = if scratch.piece_mask.is_empty() {
-            &mut Detection::default()
-        } else {
-            scratch
-        };
         let owner =
             hidden_piece_in_frames(self.vision, self.c, raw, visible, scratch, |[l, t, r, b]| {
                 w.overlap([wx + l, wy + t, wx + r, wy + b])
@@ -777,10 +771,7 @@ fn hidden_piece_in_frames(
     detection: &mut Detection,
     covering: impl FnOnce([i32; 4]) -> Option<Overlay>,
 ) -> Option<Overlay> {
-    if !game.valid()
-        || !visible.valid()
-        || (game.width, game.height) != (visible.width, visible.height)
-    {
+    if !visible.valid() || (game.width, game.height) != (visible.width, visible.height) {
         return None;
     }
     let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
@@ -1794,6 +1785,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
+            if let Some(prior) = landing.detect.take() {
+                scratch = prior;
+            }
             let pending = match game.hidden_piece_overlay(&w, &mut reference, &mut scratch) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
@@ -1816,9 +1810,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             if let Some(frame) = landing.frame.take() {
                 game.frame_scratch = frame;
-            }
-            if let Some(prior) = landing.detect.take() {
-                scratch = prior;
             }
             observation = game.settle(&w, g, scores, &f, &mut scratch, reference_deadline);
         }
