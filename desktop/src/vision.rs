@@ -913,12 +913,12 @@ struct FaceMask<'a> {
     id: usize,
     by: usize,
     mask: &'a mut [u8],
-    shifted: bool,
+    shadow_stripped: bool,
 }
 
 impl Drop for FaceMask<'_> {
     fn drop(&mut self) {
-        if self.shifted {
+        if self.shadow_stripped {
             self.mask.fill(0);
         } else {
             self.parts.fill_component(self.id, self.by, 0, self.mask);
@@ -938,7 +938,7 @@ fn face_mask<'a>(
     }
     let mask = &mut scratch[..n];
     parts.fill_component(id, by, 1, mask);
-    FaceMask { parts, id, by, mask, shifted: false }
+    FaceMask { parts, id, by, mask, shadow_stripped: false }
 }
 
 fn face_center_with_spans(
@@ -2845,7 +2845,6 @@ fn find_target(
 
         let mut guard = face_mask(&parts, id, scratch.face_mask);
 
-        let mut shadow_stripped = false;
         let mut bottle_shadow = false;
         if !row_bg.is_empty() {
             match strip_ground_shadow(
@@ -2871,14 +2870,13 @@ fn find_target(
                     area: narea,
                     bottle_shadow: is_bottle,
                 } => {
-                    guard.shifted = true;
                     bx = nbx as i32;
                     by = nby as i32;
                     bw = nbw as i32;
                     bh = nbh as i32;
                     area = narea as i32;
                     bottle_shadow = is_bottle;
-                    shadow_stripped = true;
+                    guard.shadow_stripped = true;
                 }
             }
         }
@@ -3026,7 +3024,7 @@ fn find_target(
             along,
             cross_ratio: cross / along.abs().max(1.0),
             model: face.model,
-            shadow_stripped,
+            shadow_stripped: guard.shadow_stripped,
             bottle_shadow,
         });
     }
