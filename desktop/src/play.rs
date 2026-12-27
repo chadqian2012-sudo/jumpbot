@@ -1491,7 +1491,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 ),
             };
             if state == ScreenState::UnknownDark && game.status["state"] != phase {
-                game.debug("last_unrecognized_dark.png", |p| f.write(&p));
+                game.debug("last_unrecognized_dark.png", |p| std::mem::take(&mut f).write_owned(&p));
             }
             game.report(phase, json!({"game_state":phase,"stop_reason":reason}));
             attempts = 0;
@@ -1506,8 +1506,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
-        let preview = score_window.is_none() && game.finished_board.is_none();
-        let curr_score = if pair.is_some() || (preview && !overlay) {
+        let preview = score_window.is_none() && game.status["score"].is_null();
+        let curr_score = if pair.is_some() || (preview && game.finished_board.is_none() && !overlay) {
             dark_score.or_else(|| game.screen.score(&f, cfg))
         } else {
             None
@@ -1539,7 +1539,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // sample. Only the confirmed takeoff can set the scoring baseline.
         let preview_score = if score_window.is_some() || stale {
             json!(records.prev)
-        } else if game.status["score"].is_null()
+        } else if preview
             || (pair.is_some() && previous_confirm.is_some_and(|prev| prev.score == curr_score))
         {
             json!(curr_score)
@@ -1603,7 +1603,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     "fail_{}.png",
                     chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
                 ),
-                |p| f.write(&p),
+                |p| std::mem::take(&mut f).write_owned(&p),
             );
             let reason = if stale {
                 "重玩后仍是上一局的画面，请确认新棋盘已出现"
