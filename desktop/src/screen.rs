@@ -3017,7 +3017,13 @@ struct ButtonWorkspace {
 }
 
 impl ButtonWorkspace {
-    fn new(buttons: &[ButtonTemplate], w: usize, h: usize, max_threads: usize) -> Self {
+    fn new(
+        buttons: &[ButtonTemplate],
+        w: usize,
+        h: usize,
+        max_threads: usize,
+        previous: Option<Self>,
+    ) -> Self {
         let (bw, bh) = (w / 2, h / 2);
         let active = [buttons[0].is_active(w, h), buttons[1].is_active(w, h)];
         let coarse_ok = [buttons[0].coarse_fits(w, h), buttons[1].coarse_fits(w, h)];
@@ -3032,6 +3038,10 @@ impl ButtonWorkspace {
             .max()
             .unwrap_or(0);
         let use_u32_sq = max_union_px <= 66_050;
+        // Identical padded dimensions and active filters give the same template spectrum.
+        let saved = previous.and_then(|p| {
+            p.grid.map(|g| ((g.width, g.height, p.coarse_ok), p.combined))
+        });
         let mut ws = Self {
             size: (w, h),
             bw,
@@ -3051,8 +3061,8 @@ impl ButtonWorkspace {
         ws.half_fw = fw / 2 + 1;
         // The packed rows coexist with the half spectrum only during transpose.
         let packed_end = ws.half_fw * fh + bh.div_ceil(2) * fw;
+        let cached = saved.filter(|(key, _)| *key == (fw, fh, coarse_ok));
         ws.fft_data = vec![Complex32::default(); (fw * fh).max(packed_end)];
-        ws.combined = vec![Complex32::default(); fw * fh];
         let scratch = grid.scratch_len();
         let threads = max_threads.min(bh.div_ceil(2)).min(ws.half_fw).min(valid_by);
         ws.thread_scratch = (0..threads)
@@ -3068,26 +3078,31 @@ impl ButtonWorkspace {
         ws.thread_tiles = (0..workers)
             .map(|_| vec![Complex32::default(); BUTTON_STRIP * fw])
             .collect();
-        // Only the rows occupied by the filter need a forward transform.
-        let row = &mut ws.thread_tiles[0][..fw];
-        let spectrum = &mut ws.fft_data[..fw * fh];
-        for (i, &fits) in coarse_ok.iter().enumerate() {
-            if fits {
-                let c = buttons[i].coarse.as_ref().unwrap();
-                spectrum.fill(Complex32::default());
-                for (y, values) in c.filter.chunks_exact(c.nx).enumerate() {
-                    grid.fill_grid(c.nx, 1, row, |x, _| values[x]);
-                    grid.rows[0].process_with_scratch(row, &mut ws.thread_scratch[0]);
-                    for (col, &value) in spectrum.chunks_exact_mut(fh).zip(row.iter()) {
-                        col[y] = value;
+        if let Some((_, combined)) = cached {
+            ws.combined = combined;
+        } else {
+            ws.combined = vec![Complex32::default(); fw * fh];
+            // Only the rows occupied by the filter need a forward transform.
+            let row = &mut ws.thread_tiles[0][..fw];
+            let spectrum = &mut ws.fft_data[..fw * fh];
+            for (i, &fits) in coarse_ok.iter().enumerate() {
+                if fits {
+                    let c = buttons[i].coarse.as_ref().unwrap();
+                    spectrum.fill(Complex32::default());
+                    for (y, values) in c.filter.chunks_exact(c.nx).enumerate() {
+                        grid.fill_grid(c.nx, 1, row, |x, _| values[x]);
+                        grid.rows[0].process_with_scratch(row, &mut ws.thread_scratch[0]);
+                        for (col, &value) in spectrum.chunks_exact_mut(fh).zip(row.iter()) {
+                            col[y] = value;
+                        }
                     }
-                }
-                grid.columns[0].process_with_scratch(spectrum, &mut ws.thread_scratch[0]);
-                for (combined, v) in ws.combined.iter_mut().zip(spectrum.iter()) {
-                    if i == 0 {
-                        *combined = v.conj();
-                    } else {
-                        *combined += Complex32::new(0., 1.) * v.conj();
+                    grid.columns[0].process_with_scratch(spectrum, &mut ws.thread_scratch[0]);
+                    for (combined, v) in ws.combined.iter_mut().zip(spectrum.iter()) {
+                        if i == 0 {
+                            *combined = v.conj();
+                        } else {
+                            *combined += Complex32::new(0., 1.) * v.conj();
+                        }
                     }
                 }
             }
@@ -4806,9 +4821,14 @@ impl Screen {
             None
         };
         if cache.workspace.as_ref().is_none_or(|s| s.size != (w, h)) {
-            cache.workspace.take();
             let threads = pool.map_or(1, WorkPool::max_threads);
-            cache.workspace = Some(ButtonWorkspace::new(&self.buttons, w, h, threads));
+            cache.workspace = Some(ButtonWorkspace::new(
+                &self.buttons,
+                w,
+                h,
+                threads,
+                cache.workspace.take(),
+            ));
         }
         let workspace = cache.workspace.as_mut().unwrap();
         let band_best = workspace.run_ncc(f, &self.buttons, pool, avx2);
