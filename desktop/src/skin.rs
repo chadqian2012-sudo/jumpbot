@@ -232,7 +232,7 @@ impl SkinScratch {
 }
 
 // Material sampling and Canny share the same three 8-bit Lab planes.
-fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
+fn convert_lab(bgr: &[u8], width: usize, l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     use std::sync::LazyLock;
 
     const LINEAR: usize = 255 * 8;
@@ -264,9 +264,18 @@ fn convert_lab(bgr: &[u8], l: &mut [u8], a: &mut [u8], b: &mut [u8]) {
     const BLOCK: usize = 8;
     for (index, pixels) in src.chunks(BLOCK).enumerate() {
         let start = index * BLOCK;
-        if start != 0 && pixels == &src[start - BLOCK..start] {
+        let prior = if start != 0 && pixels == &src[start - BLOCK..start] {
+            Some(start - BLOCK)
+        } else if width >= BLOCK && start >= width && pixels.len() == BLOCK
+            && pixels == &src[start - width..start - width + BLOCK]
+        {
+            Some(start - width)
+        } else {
+            None
+        };
+        if let Some(from) = prior {
             for plane in [&mut *l, &mut *a, &mut *b] {
-                plane.copy_within(start - BLOCK..start, start);
+                plane.copy_within(from..from + BLOCK, start);
             }
             continue;
         }
@@ -1349,7 +1358,7 @@ fn visit(
             bands.push(ColorBand { bgr, gray, ch0, ch1, ch2 });
         }
         let run_color = |_i: usize, band: &mut ColorBand<'_>| {
-            convert_lab(band.bgr, band.ch0, band.ch1, band.ch2);
+            convert_lab(band.bgr, crop_cols_u, band.ch0, band.ch1, band.ch2);
             crate::screen::bgr_row_to_gray(band.bgr, band.gray, false, avx2);
         };
         if pool_threads > 1 {
