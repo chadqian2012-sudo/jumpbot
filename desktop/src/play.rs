@@ -1539,10 +1539,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         // sample. Only the confirmed takeoff can set the scoring baseline.
         let preview_score = if score_window.is_some() || stale {
             json!(records.prev)
-        } else if pair.is_some() && previous_confirm.is_some_and(|prev| prev.score != curr_score) {
-            game.status["score"].take()
-        } else {
+        } else if game.status["score"].is_null()
+            || (pair.is_some() && previous_confirm.is_some_and(|prev| prev.score == curr_score))
+        {
             json!(curr_score)
+        } else {
+            game.status["score"].take()
         };
         let shape = pair.map(|_| {
             use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
