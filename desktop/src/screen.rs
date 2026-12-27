@@ -4481,7 +4481,20 @@ impl Screen {
         } else {
             center(&self.new_record)?.is_some()
         };
-        if new_record_hit {
+        // On the personal-score page, paired strokes flank the heading before
+        // the restart button appears. A zero alone cannot identify the last board.
+        let strokes = |x: usize| {
+            let at = |y: usize| {
+                let i = y * f.height / 1050 * f.width + x * f.width / 553;
+                gray(&f.bgr[i * 3..])
+            };
+            at(172).min(at(180)) > at(168).max(at(176)).max(at(184)).saturating_add(12)
+        };
+        if new_record_hit
+            || ([221, 225, 327, 331].into_iter().all(strokes)
+                && !strokes(235)
+                && self.result_score(f).is_some_and(|score| score > 0))
+        {
             return Ok(ScreenState::ResultPending);
         }
         Ok(if dark {
