@@ -266,7 +266,7 @@ fn convert_lab(bgr: &[u8], width: usize, l: &mut [u8], a: &mut [u8], b: &mut [u8
         let start = index * BLOCK;
         let prior = if start != 0 && pixels == &src[start - BLOCK..start] {
             Some(start - BLOCK)
-        } else if width >= BLOCK && start >= width && pixels.len() == BLOCK
+        } else if width > BLOCK && start >= width
             && pixels == &src[start - width..start - width + BLOCK]
         {
             Some(start - width)
@@ -396,16 +396,15 @@ unsafe fn canny_nms_row_avx2(
         let vax = _mm256_abs_epi16(vdx);
         let vay = _mm256_abs_epi16(vdy);
 
-        // Signed high products give floor(+/-ax * 13573 / 32768).
-        // Negate both sides for the strict horizontal comparison, including ax == 0.
+        // The slope is fractional for every nonzero Sobel dx. A zero gradient
+        // cannot exceed a neighbour, so either direction rejects it.
         let tg22 = _mm256_mulhi_epi16(vax, slope);
-        let neg_tg22 = _mm256_mulhi_epi16(vax, _mm256_sub_epi16(zero, slope));
-        let is_horiz = _mm256_cmpgt_epi16(_mm256_sub_epi16(zero, vay), neg_tg22);
+        let non_horizontal = _mm256_cmpgt_epi16(vay, tg22);
         let is_vert = _mm256_cmpgt_epi16(vay, _mm256_add_epi16(tg22, _mm256_slli_epi16::<1>(vax)));
 
         let k_diag = _mm256_blendv_epi8(k_diag2, k_diag1, is_neg);
         let k_hv = _mm256_blendv_epi8(k_diag, k_vert, is_vert);
-        let keep16 = _mm256_and_si256(gt_low, _mm256_blendv_epi8(k_hv, k_horiz, is_horiz));
+        let keep16 = _mm256_and_si256(gt_low, _mm256_blendv_epi8(k_horiz, k_hv, non_horizontal));
         let strong16 = _mm256_and_si256(keep16, _mm256_cmpgt_epi16(vm, v_high));
 
         let keep8 = _mm_packs_epi16(
