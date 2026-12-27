@@ -1083,12 +1083,26 @@ pub(crate) fn classify_white_block(
             let bg = row_bg_bgr_at(frame, row_bg, y);
             let dy_out = (y as f64 - est_ty) / ry;
             let dy_in = (y as f64 - est_ty) / (0.35 * ry);
-            for x in sx0..sx1 {
-                let dx_out = (x as f64 - chosen.x) / rx;
-                let dx_in = (x as f64 - chosen.x) / (0.35 * rx);
-                if dx_out.hypot(dy_out) <= 1.0 && dx_in.hypot(dy_in) >= 1.0 {
-                    white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
-                }
+            let in_outer = |x: usize| ((x as f64 - chosen.x) / rx).hypot(dy_out) <= 1.0;
+            let in_hole = |x: usize| ((x as f64 - chosen.x) / (0.35 * rx)).hypot(dy_in) < 1.0;
+            let mut left = sx0;
+            let mut right = sx1.max(sx0);
+            while left < right && !in_outer(left) {
+                left += 1;
+            }
+            while left < right && !in_outer(right - 1) {
+                right -= 1;
+            }
+            let mut a = (chosen.x.ceil() as usize).clamp(left, right);
+            let mut b = a;
+            while a > left && in_hole(a - 1) {
+                a -= 1;
+            }
+            while b < right && in_hole(b) {
+                b += 1;
+            }
+            for x in (left..a).chain(b..right) {
+                white_count += sample(pixels[y * frame.width + x], bg, &mut distances);
             }
         }
     }
