@@ -1412,7 +1412,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             records.resync(None);
         }
         let state = game.screen.state(&f, cfg)?;
-        if state.is_result() {
+        let dead = state.is_result();
+        if dead {
             score_window.get_or_insert(session);
             let panel = usize::from(matches!(state, ScreenState::Restart(_)));
             let board = game.finished_board.get_or_insert(FinishedBoard {
@@ -1428,7 +1429,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             previous_confirm = None;
             ripple_wait_start = None;
             game.vision.reset_prior();
-            let dead = state.is_result();
             game.report(
                 "acquiring",
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
@@ -1506,8 +1506,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
-        let first_read = score_window.is_none() && game.finished_board.is_none();
-        let curr_score = if pair.is_some() || (first_read && !overlay) {
+        let preview = score_window.is_none() && game.finished_board.is_none();
+        let curr_score = if pair.is_some() || (preview && !overlay) {
             dark_score.or_else(|| game.screen.score(&f, cfg))
         } else {
             None
@@ -1515,9 +1515,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if overlay {
             records.interrupt();
             game.vision.reset_prior();
-        } else if first_read {
-            score_window = Some(session);
-            records.resync(curr_score);
         }
         // A frozen previous board can pass both stability reads. Its score is
         // evidence against a replay, never the new game's scoring baseline.
@@ -1538,12 +1535,14 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             "playing"
         };
         let pair = pair.filter(|_| !stale);
-        // Across timed rounds preview a new score without recording a transient frame.
-        // begin_jump commits the confirmed reading only after a press.
-        let preview_score = if score_window.is_none() && pair.is_some() {
-            curr_score
+        // Before the first press, keep the displayed score through a conflicting
+        // sample. Only the confirmed takeoff can set the scoring baseline.
+        let preview_score = if score_window.is_some() || stale {
+            json!(records.prev)
+        } else if pair.is_some() && previous_confirm.is_some_and(|prev| prev.score != curr_score) {
+            game.status["score"].take()
         } else {
-            records.prev
+            json!(curr_score)
         };
         let shape = pair.map(|_| {
             use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
