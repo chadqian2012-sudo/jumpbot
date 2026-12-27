@@ -1008,12 +1008,6 @@ impl Capturer {
             self.draw_into(w, h, clear, draw, dst)
         })
     }
-
-    pub(crate) fn capture(&mut self, window: &Window, mode: CaptureMode) -> Result<Option<Frame>> {
-        let mut frame = Frame::default();
-        let ok = self.capture_into(window, mode, &mut frame)?;
-        Ok(ok.then_some(frame))
-    }
 }
 
 enum ButtonTarget {

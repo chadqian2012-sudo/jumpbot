@@ -300,10 +300,17 @@ impl Game<'_> {
         }
         let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
-        let visible = self.capturer.capture(w, CaptureMode::Screen).ok()??;
+        let visible = if self.raw_scratch.bgr.capacity() >= w.width() * w.height() * 3 {
+            &mut self.raw_scratch
+        } else {
+            &mut Frame::default()
+        };
+        if !matches!(self.capturer.capture_into(w, self.mode, visible), Ok(true)) {
+            return None;
+        }
         let [wx, wy, _, _] = w.client_rect;
         self.vision.reset_prior();
-        let owner = hidden_piece_in_frames(self.vision, self.c, &raw, &visible, |[l, t, r, b]| {
+        let owner = hidden_piece_in_frames(self.vision, self.c, &raw, visible, |[l, t, r, b]| {
             w.overlap([wx + l, wy + t, wx + r, wy + b])
         });
         self.vision.reset_prior();
