@@ -3241,7 +3241,7 @@ impl BgrIntegral {
         need_u64_sq: bool,
     ) {
         let stride = w + 1;
-        // Reuse the largest upper table with the current row stride.
+        // The three text regions reuse this table with their own row strides.
         let len = (stride * (h + 1)).max(self.sum_b.len());
         self.stride = stride;
         for plane in [&mut self.sum_b, &mut self.sum_g, &mut self.sum_r] {
@@ -3440,8 +3440,7 @@ struct ButtonCache {
     pool: Option<Arc<WorkPool>>,
     workspace: Option<ButtonWorkspace>,
     hud: HudScratch,
-    text_union: BgrIntegral,
-    text_again: BgrIntegral,
+    text_integral: BgrIntegral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4415,8 +4414,9 @@ impl Screen {
         if !f.valid() {
             return Err("图像缓冲区尺寸无效".into());
         }
-        let center = |text: &ScreenText, integral: &mut BgrIntegral| {
-            text.center(f, integral).map_err(|e| e.to_string())
+        let center = |text: &ScreenText| {
+            text.center(f, &mut self.cache.borrow_mut().text_integral)
+                .map_err(|e| e.to_string())
         };
         let union_ready = if f.width == 553 && f.height == 1050 {
             if ScreenText::is_solid(f, self.skin_title.area) {
@@ -4426,7 +4426,7 @@ impl Screen {
                 let hit = {
                     let mut cache = self.cache.borrow_mut();
                     // Union of skin_title (190,160,173,105) and new_record (195,147,163,130).
-                    cache.text_union.build_from_bgr(
+                    cache.text_integral.build_from_bgr(
                         &f.bgr[147 * f_stride + 190 * 3..],
                         f_stride,
                         173,
@@ -4434,7 +4434,7 @@ impl Screen {
                         false,
                     );
                     self.skin_title.search_integral(
-                        &cache.text_union,
+                        &cache.text_integral,
                         0,
                         13,
                         &f.bgr[160 * f_stride + 190 * 3..],
@@ -4447,7 +4447,7 @@ impl Screen {
                 true
             }
         } else {
-            if center(&self.skin_title, &mut self.cache.borrow_mut().text_union)?.is_some() {
+            if center(&self.skin_title)?.is_some() {
                 return Ok(ScreenState::SkinModal);
             }
             false
@@ -4461,16 +4461,17 @@ impl Screen {
         }
         let dark = f.has_dark_center(cfg);
         if dark {
-            if let Some(at) = center(&self.play_again, &mut self.cache.borrow_mut().text_again)? {
+            if let Some(at) = center(&self.play_again)? {
                 return Ok(ScreenState::Restart(at));
             }
         }
-        let new_record_hit = if union_ready {
+        // A dark frame may have reused the upper table for the restart control.
+        let new_record_hit = if union_ready && !dark {
             let f_stride = f.width * 3;
             let cache = self.cache.borrow();
             self.new_record
                 .search_integral(
-                    &cache.text_union,
+                    &cache.text_integral,
                     5,
                     0,
                     &f.bgr[147 * f_stride + 195 * 3..],
@@ -4478,7 +4479,7 @@ impl Screen {
                 )
                 .is_some()
         } else {
-            center(&self.new_record, &mut self.cache.borrow_mut().text_union)?.is_some()
+            center(&self.new_record)?.is_some()
         };
         if new_record_hit {
             return Ok(ScreenState::ResultPending);
