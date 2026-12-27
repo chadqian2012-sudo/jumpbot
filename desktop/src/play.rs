@@ -71,6 +71,13 @@ fn publish_status(dir: &Path, status: &Value) -> std::io::Result<()> {
     file.persist(dir.join("status.json"))?;
     Ok(())
 }
+// Interim and replay panels may show different scores before the board changes.
+#[derive(Default)]
+struct FinishedBoard {
+    session: (isize, u32, u64),
+    takeoff: Option<(i32, Aim)>,
+    panels: [Option<i32>; 2],
+}
 struct Game<'a> {
     o: &'a Options,
     c: &'a Config,
@@ -84,7 +91,8 @@ struct Game<'a> {
     frame_period: Duration,
     round_start: Option<Duration>,
     observed_window: Option<(u64, Window)>,
-    // A daemon can begin another timed round before the menu has disappeared.
+    // A daemon round can end before the menu or the previous board disappears.
+    finished_board: Option<FinishedBoard>,
     pressed_button: Option<((isize, u32, bool), i64)>,
     status: Value,
 }
@@ -465,8 +473,14 @@ impl Game<'_> {
                 .min(until.saturating_duration_since(start));
         }
         // A pause may still finish the first foreground observation of a sent jump.
-        let can_finish =
-            || reference_deadline.is_none() && start.elapsed() < timeout && w.is_foreground();
+        let initial = || reference_deadline.is_none() && start.elapsed() < timeout;
+        let can_finish = || initial() && w.is_foreground();
+        let wait = |ctl: &Controls, delay: Duration| {
+            let current = ctl.generation();
+            if current == g || initial() {
+                ctl.sleep(current, delay.min(deadline.saturating_sub(start.elapsed())));
+            }
+        };
         let mut last_score = None;
         while start.elapsed() < deadline {
             let retry = start.elapsed() >= timeout;
@@ -513,10 +527,7 @@ impl Game<'_> {
                     anchor = None;
                     stable = 0;
                     last_score = None;
-                    self.ctl.sleep(
-                        self.ctl.generation(),
-                        ms(200.).min(deadline.saturating_sub(start.elapsed())),
-                    );
+                    wait(&self.ctl, ms(200.));
                     continue;
                 }
             };
@@ -579,11 +590,7 @@ impl Game<'_> {
             } else {
                 ms(self.c.f("settle_poll_ms"))
             };
-            self.ctl.sleep(
-                self.ctl.generation(),
-                poll.max(self.frame_period)
-                    .min(deadline.saturating_sub(start.elapsed())),
-            );
+            wait(&self.ctl, poll.max(self.frame_period));
         }
         let t = Instant::now();
         // Later HUD reads may advance the score without replacing the retained frame.
@@ -1293,7 +1300,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         && cfg.f("press_bias_ratio") == 0.
         && cfg.f("low_ratio_trim_ratio") == 0.;
     let mut acquisition = Instant::now();
-    let mut finished_board = None;
     let mut calibration = Vec::new();
     let mut band = 0;
     let per_band = o.calib_per_band.max(1);
@@ -1399,19 +1405,23 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         };
         let session = (w.hwnd, w.pid, g);
-        if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
+        let owner = score_window.or_else(|| game.finished_board.as_ref().map(|b| b.session));
+        if owner.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
             score_window = None;
-            finished_board = None;
+            game.finished_board = None;
             records.resync(None);
         }
         let state = game.screen.state(&f, cfg)?;
-        if state.is_result() && finished_board.is_none() {
+        if state.is_result() {
             score_window.get_or_insert(session);
-            finished_board = game
-                .screen
-                .result_score(&f)
-                .filter(|&s| s > 0)
-                .map(|s| (s, None));
+            let panel = usize::from(matches!(state, ScreenState::Restart(_)));
+            let board = game.finished_board.get_or_insert(FinishedBoard {
+                session,
+                ..Default::default()
+            });
+            if board.panels[panel].is_none() {
+                board.panels[panel] = game.screen.result_score(&f).filter(|&s| s > 0);
+            }
         }
         if let ScreenState::Start(p) | ScreenState::Restart(p) = state {
             missing_under_overlay = None;
@@ -1441,7 +1451,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 {
                     PressOutcome::Sent => {
                         if !dead {
-                            finished_board = None;
+                            game.finished_board = None;
                         }
                         game.pressed_button = Some((button, 0));
                         score_window = Some(session);
@@ -1496,7 +1506,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         let overlay = pair.is_none()
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
-        let curr_score = if pair.is_some() || (score_window.is_none() && !overlay) {
+        let first_read = score_window.is_none() && game.finished_board.is_none();
+        let curr_score = if pair.is_some() || (first_read && !overlay) {
             dark_score.or_else(|| game.screen.score(&f, cfg))
         } else {
             None
@@ -1504,16 +1515,19 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if overlay {
             records.interrupt();
             game.vision.reset_prior();
-        } else if score_window.is_none() {
+        } else if first_read {
             score_window = Some(session);
             records.resync(curr_score);
         }
         // A frozen previous board can pass both stability reads. Its score is
         // evidence against a replay, never the new game's scoring baseline.
-        let stale = finished_board.is_some_and(|(score, previous)| {
-            curr_score == Some(score)
-                && pair.is_some_and(|(aim, _)| previous.is_none() || aim.confirmed(previous, cfg))
-        });
+        let stale = match (&game.finished_board, curr_score, pair) {
+            (Some(board), Some(score), Some((aim, _))) => match board.takeoff {
+                Some((old, pos)) if old == score => aim.confirmed(Some(pos), cfg),
+                _ => board.panels.contains(&Some(score)),
+            },
+            _ => false,
+        };
         let game_state = if stale {
             "waiting_new_board"
         } else if d.piece.is_none() {
@@ -1524,6 +1538,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             "playing"
         };
         let pair = pair.filter(|_| !stale);
+        // Across timed rounds preview a new score without recording a transient frame.
+        // begin_jump commits the confirmed reading only after a press.
+        let preview_score = if score_window.is_none() && pair.is_some() {
+            curr_score
+        } else {
+            records.prev
+        };
         let shape = pair.map(|_| {
             use crate::special_blocks::SpecialKind::{MedicineBottle, SilverPillar};
             if game.vision.last_target_diag().is_some_and(|diag| {
@@ -1542,7 +1563,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         game.report("acquiring", json!({
             "piece_source": d.piece.as_ref().map(|p| p.source),
             "piece_shape_score": d.piece.as_ref().map(|p| p.shape_score),
-            "game_state": game_state, "stop_reason": "", "score": records.prev, "streak": records.streak,
+            "game_state": game_state, "stop_reason": "", "score": preview_score, "streak": records.streak,
             "target_shape": shape, "target_size_ratio": size
         }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
@@ -1927,9 +1948,13 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 death_streak = 0
             }
         }
-        finished_board = takeoff_score
+        game.finished_board = takeoff_score
             .filter(|_| landed.result == "dead")
-            .map(|score| (score, Some(aim)));
+            .map(|score| FinishedBoard {
+                session,
+                takeoff: Some((score, aim)),
+                ..Default::default()
+            });
         let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,
@@ -2122,6 +2147,7 @@ pub(crate) fn run(
         frame_period: refresh_period(),
         round_start: None,
         observed_window: None,
+        finished_board: None,
         pressed_button: None,
         status: json!({}),
     };
