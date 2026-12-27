@@ -294,6 +294,7 @@ impl Game<'_> {
         &mut self,
         w: &Window,
         pending: &mut Option<Reference>,
+        scratch: &mut Detection,
     ) -> Option<Overlay> {
         if self.mode != CaptureMode::Screen || !w.is_foreground() {
             return None;
@@ -310,9 +311,10 @@ impl Game<'_> {
         }
         let [wx, wy, _, _] = w.client_rect;
         self.vision.reset_prior();
-        let owner = hidden_piece_in_frames(self.vision, self.c, &raw, visible, |[l, t, r, b]| {
-            w.overlap([wx + l, wy + t, wx + r, wy + b])
-        });
+        let owner =
+            hidden_piece_in_frames(self.vision, self.c, raw, visible, scratch, |[l, t, r, b]| {
+                w.overlap([wx + l, wy + t, wx + r, wy + b])
+            });
         self.vision.reset_prior();
         let owner = owner?;
         (w.still_current().ok()? && w.is_foreground()).then_some(owner)
@@ -764,23 +766,21 @@ fn occlusion_message(id: u32) -> String {
 fn hidden_piece_in_frames(
     vision: &mut Vision,
     cfg: &Config,
-    game: &Frame,
+    mut game: Frame,
     visible: &Frame,
+    detection: &mut Detection,
     covering: impl FnOnce([i32; 4]) -> Option<Overlay>,
 ) -> Option<Overlay> {
-    if !game.valid()
-        || !visible.valid()
-        || (game.width, game.height) != (visible.width, visible.height)
-    {
+    if !visible.valid() || (game.width, game.height) != (visible.width, visible.height) {
         return None;
     }
     let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
-    let reference = normalized.as_ref().unwrap_or(game);
-    let mut detection = vision
-        .detect_piece_only_with_outline_cleaned(reference, rows.outline_cleaned())
+    let reference = normalized.as_ref().unwrap_or(&game);
+    vision
+        .detect_frame_into(reference, false, rows.outline_cleaned(), detection)
         .ok()?;
     crate::runtime::map_detection_to_capture(
-        &mut detection,
+        detection,
         game.width as f64 / reference.width as f64,
         rows,
     );
@@ -802,14 +802,16 @@ fn hidden_piece_in_frames(
     }
     vision.reset_prior();
     let mut scaled = normalized.unwrap_or_default();
+    // The raw comparison is complete. Reuse its same-size storage for any visible border.
     let (resized, vis_rows) = visible
-        .resized_for_recognition_into(cfg, &mut Frame::default(), &mut scaled)
+        .resized_for_recognition_into(cfg, &mut game, &mut scaled)
         .ok()?;
+    drop(game);
     let screen = if resized { &scaled } else { visible };
     vision
-        .detect_frame_into(screen, false, vis_rows.outline_cleaned(), &mut detection)
+        .detect_frame_into(screen, false, vis_rows.outline_cleaned(), detection)
         .ok()?;
-    detection.piece.is_none().then_some(owner)
+    detection.piece.take().is_none().then_some(owner)
 }
 
 fn same_window(a: &Window, b: &Window) -> bool {
@@ -1558,7 +1560,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if !retry && d.piece.is_none() && overlay {
                 let (since, pending) =
                     missing_under_overlay.get_or_insert_with(|| (Instant::now(), None));
-                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending) {
+                if let Some(Overlay::Other(id)) = game.hidden_piece_overlay(&w, pending, &mut d) {
                     if game.ctl.guard(g, true).is_ok() {
                         return Err(occlusion_message(id));
                     }
@@ -1783,7 +1785,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             {
                 break;
             }
-            let pending = match game.hidden_piece_overlay(&w, &mut reference) {
+            if let Some(prior) = landing.detect.take() {
+                scratch = prior;
+            }
+            let pending = match game.hidden_piece_overlay(&w, &mut reference, &mut scratch) {
                 Some(Overlay::Allowed) => {
                     previous_cover = None;
                     true
@@ -1805,9 +1810,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
             if let Some(frame) = landing.frame.take() {
                 game.frame_scratch = frame;
-            }
-            if let Some(prior) = landing.detect.take() {
-                scratch = prior;
             }
             observation = game.settle(&w, g, scores, &f, &mut scratch, reference_deadline);
         }
@@ -2190,9 +2192,10 @@ mod tests {
         let piece = vision.detect_piece_only(&game).unwrap().piece.unwrap();
         let [x, y, w, h] = piece.bbox;
         let mut visible = game.clone();
+        let mut scratch = Detection::default();
         let mut check = |screen: &Frame, pid| {
             vision.reset_prior();
-            hidden_piece_in_frames(&mut vision, &cfg, &game, screen, |bounds| {
+            hidden_piece_in_frames(&mut vision, &cfg, game.clone(), screen, &mut scratch, |bounds| {
                 assert_eq!(bounds, [x, y, x + w, y + h]);
                 pid
             })
