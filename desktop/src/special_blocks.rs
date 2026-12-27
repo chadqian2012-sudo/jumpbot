@@ -1490,20 +1490,22 @@ pub(crate) fn detect_wechat_pay(
     let rw = x1 - x0;
     let rh = y1 - y0;
 
-    let mut green_mask = vec![0u8; rw * rh];
+    let pixels = frame.bgr.as_chunks::<3>().0;
+    let mut green_mask = Vec::new();
     let mut green_cnt = 0usize;
-    for ly in 0..rh {
-        let y = y0 + ly;
-        for lx in 0..rw {
-            let x = x0 + lx;
-            let p = bgr_at(frame, x, y);
-            let [b, g, r] = p.map(i32::from);
-            if g <= r + 35 || g <= b + 25 {
+    for y in y0..y1 {
+        let row = &pixels[y * frame.width + x0..][..rw];
+        for (lx, &p) in row.iter().enumerate() {
+            let [b, g, r] = p;
+            if g.saturating_sub(r) <= 35 || g.saturating_sub(b) <= 25 {
                 continue;
             }
             let (h, s, _, _) = bgr_to_hsv(p);
             if profile.green_hue.contains(&h) && s >= 90 {
-                green_mask[ly * rw + lx] = 255;
+                if green_mask.is_empty() {
+                    green_mask = vec![0; rw * rh];
+                }
+                green_mask[(y - y0) * rw + lx] = 255;
                 green_cnt += 1;
             }
         }
