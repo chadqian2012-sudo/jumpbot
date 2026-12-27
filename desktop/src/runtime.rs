@@ -321,13 +321,19 @@ fn selftest(cfg: &Config, vision: &mut Vision) -> Result<()> {
             .collect(),
     };
     Frame::read(&asset_dir().join("templates/piece.png"))?;
-    let reference = Masks::new(cfg, "cpu").compute(&f)?;
+    let pool = vision.shared_pool();
+    let make_masks = |name| {
+        let mut masks = Masks::new(cfg, name);
+        masks.set_shared_pool(pool.clone());
+        masks
+    };
+    let reference = make_masks("cpu").compute(&f)?;
     let selected = match cfg.s("masks_backend") {
         "gpu" => "cuda",
         backend => backend,
     };
     for name in ["cpu", "simd", "cuda", "opencl", "auto"] {
-        let mut masks = Masks::new(cfg, name);
+        let mut masks = make_masks(name);
         let start = Instant::now();
         let pair = masks.compute(&f)?;
         if reference != pair {
@@ -341,6 +347,7 @@ fn selftest(cfg: &Config, vision: &mut Vision) -> Result<()> {
             vision.masks = masks;
         }
     }
+    drop(reference);
     vision.detect(&f)?;
     println!("原生自检通过");
     Ok(())

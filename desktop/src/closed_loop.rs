@@ -647,7 +647,22 @@ fn locate_peak<const LANES: usize>(
     if coarse < 0.50 {
         return None;
     }
-    let (x, y, peak) = search(cx, cy, 2, 1, 0..5);
+    let (x, y, peak) = if LANES >= 3 {
+        // Each lane advances by two pixels. Interleave the two parities in scan order.
+        let mut best = (cx, cy, -1.);
+        for j in cy - 2..=cy + 2 {
+            let a = score(cx - 2, j);
+            let b = score(cx - 1, j);
+            for (i, z) in (cx - 2..=cx + 2).zip([a[0], b[0], a[1], b[1], a[2]]) {
+                if z > best.2 {
+                    best = (i, j, z);
+                }
+            }
+        }
+        best
+    } else {
+        search(cx, cy, 2, 1, 0..5)
+    };
     if peak < min_score {
         return None;
     }
