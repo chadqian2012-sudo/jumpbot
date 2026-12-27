@@ -15,7 +15,7 @@ use crate::{
     native::{wide, Id},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -2117,7 +2117,10 @@ impl Scene {
         if self.fast_resize {
             let mut stretched = false;
             DIAGRAM_BUF.with(|cell| {
-                if let Ok(buf) = cell.try_borrow() {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    if self.drag.is_some() {
+                        buf.release_scratch();
+                    }
                     if !buf.out.dc.is_null()
                         && buf.out_w > 0
                         && buf.out_h > 0
@@ -4604,19 +4607,15 @@ impl DiagramBuffer {
         self.prewarmed_frame = None;
         let area_req = (w as i64) * (h as i64);
         let area_cap = (self.out.w as i64) * (self.out.h as i64);
-        let need_alloc = self.out.dc.is_null()
-            || self.ss.dc.is_null()
-            || w > self.out.w
-            || h > self.out.h
-            || (area_cap > 0 && area_req * 2 < area_cap);
-        if need_alloc {
-            let cap_w = ((w + 127) & !127).max(64);
-            let cap_h = ((h + 127) & !127).max(64);
-            if !(self.ss.ensure(dc, cap_w * 2, cap_h * 2) && self.out.ensure(dc, cap_w, cap_h)) {
-                self.out_w = 0;
-                self.out_h = 0;
-                return None;
-            }
+        let (cw, ch) = if w > self.out.w || h > self.out.h || area_req * 2 < area_cap {
+            ((w + 127) & !127, (h + 127) & !127)
+        } else {
+            (self.out.w, self.out.h)
+        };
+        if !self.ss.ensure(dc, cw * 2, ch * 2) || !self.out.ensure(dc, cw, ch) {
+            self.out_w = 0;
+            self.out_h = 0;
+            return None;
         }
         self.out_w = w;
         self.out_h = h;
@@ -4894,7 +4893,6 @@ impl DiagramBuffer {
 
 thread_local! {
     static BACKBUF: RefCell<Surface> = RefCell::default();
-    static BACKBUF_FULL_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static DIAGRAM_BUF: RefCell<DiagramBuffer> = RefCell::default();
     static LEDGER_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static WIDE_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
@@ -4902,31 +4900,14 @@ thread_local! {
 
 pub fn release_buffers() {
     BACKBUF.take();
-    BACKBUF_FULL_SIZE.set((0, 0));
     DIAGRAM_BUF.take();
     WIDE_SCRATCH.take();
 }
 
-// Called when minimized to release large scratch surfaces while retaining the displayed output.
+// The last rendered image remains available for drag and resize.
 pub fn idle() {
     BACKBUF.take();
-    BACKBUF_FULL_SIZE.set((0, 0));
     DIAGRAM_BUF.with_borrow_mut(DiagramBuffer::release_scratch);
-}
-
-/// Fast zero-`PrintWindow` copy of the last full-window parent backbuffer when dimensions match.
-#[allow(dead_code)]
-pub unsafe fn blit_backbuf_to_dc(dst: HDC, w: i32, h: i32) -> bool {
-    if w <= 0 || h <= 0 || BACKBUF_FULL_SIZE.get() != (w, h) {
-        return false;
-    }
-    BACKBUF.with(|cell| {
-        let Ok(buf) = cell.try_borrow() else { return false };
-        if buf.dc.is_null() || buf.w < w || buf.h < h {
-            return false;
-        }
-        BitBlt(dst, 0, 0, w, h, buf.dc, 0, 0, SRCCOPY) != 0
-    })
 }
 
 /// Render the animated stage before waiting for the next compositor tick.
@@ -4991,7 +4972,6 @@ unsafe fn with_backbuffer(dc: HDC, r: RECT, mut draw: impl FnMut(HDC)) {
     BACKBUF.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
             if let Some(mem) = buf.backbuffer(dc, w, h) {
-                BACKBUF_FULL_SIZE.set((0, 0));
                 let saved = SaveDC(mem);
                 if SetWindowOrgEx(mem, r.left, r.top, null_mut()) != 0 {
                     draw(mem);
@@ -5026,13 +5006,6 @@ unsafe fn paint_region(scene: &Scene, dc: HDC, dirty: RECT) {
         return;
     }
     with_backbuffer(dc, dirty, |target| scene.draw(target, dirty));
-    if dirty.left == 0
-        && dirty.top == 0
-        && dirty.right == scene.layout.px(scene.layout.w)
-        && dirty.bottom == scene.layout.px(scene.layout.h)
-    {
-        BACKBUF_FULL_SIZE.set((dirty.right, dirty.bottom));
-    }
 }
 
 pub unsafe fn paint(hwnd: HWND) {
@@ -5742,7 +5715,8 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                     && !s.primary_prev_text.is_empty()
                     && s.primary_prev_text != text
                 {
-                    let (out_a, in_a) = button_label_crossfade(t);
+                    // A live button must show the action it will take, even on the first frame.
+                    let (out_a, in_a) = if off { button_label_crossfade(t) } else { (0.0, 1.0) };
                     let shift = s.layout.px(4) as f32;
                     let saved_lbl = SaveDC(dc);
                     IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
@@ -5752,7 +5726,7 @@ pub unsafe fn button(d: &DRAWITEMSTRUCT) {
                         label(dc, out_r, font, lerp_color(base, text_color, out_a), &s.primary_prev_text, align);
                     }
                     if in_a > 0.02 {
-                        let in_dy = ((1.0 - t.clamp(0.0, 1.0)) * shift).round() as i32;
+                        let in_dy = ((1.0 - t) * shift).round() as i32;
                         let in_r = rect(tr.left, tr.top + in_dy, tr.right - tr.left, tr.bottom - tr.top);
                         label(dc, in_r, font, lerp_color(base, text_color, in_a), &text, align);
                     }
@@ -8262,6 +8236,7 @@ mod tests {
             assert!(db.ensure(screen, 545, 230).is_some());
             assert_eq!(db.out.bits, bits0, "small grow within headroom must not reallocate DIB");
             assert_eq!((db.out_w, db.out_h), (545, 230));
+            db.release_scratch();
             assert!(db.ensure(screen, 500, 200).is_some());
             assert_eq!(db.out.bits, bits0, "moderate shrink (>50% area) must reuse DIB");
 

@@ -79,6 +79,8 @@ pub enum Id {
     LogCopy,
 }
 use Id::*;
+const ROW_ROLLERS: [Id; 4] = [Jumps, Hit, Land, Elapsed];
+const SCALE_EPSILON: f32 = 1e-4;
 const IDS: &[(Id, &str)] = &[
     (Theme, "theme"),
     (Phase, "phase"),
@@ -188,7 +190,6 @@ impl Drop for HiResTimer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FramePacing {
-    vblank: Duration,
     active_target: Duration,
     pulse_target: Duration,
     active_vblanks: u32,
@@ -212,7 +213,6 @@ impl FramePacing {
         // Pulse targets ~60 Hz on an exact integer VBlank divisor (e.g. 4 on 240 Hz, 2 on 120/144 Hz).
         let pulse_vblanks = ((hz as f32 / 60.0).round() as u32).max(1);
         Self {
-            vblank,
             active_target: vblank * active_vblanks,
             pulse_target: vblank * pulse_vblanks,
             active_vblanks,
@@ -716,7 +716,7 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
     }
     let mut dirty_rects = [RECT::default(); 10];
     let mut dirty_len = 0usize;
-    let mut dirty_roller_mask = 0u32;
+    let mut dirty_rows = [None; 2];
     let mut wake = false;
     SCENE.with_borrow_mut(|slot| {
         let Some(s) = slot else { return };
@@ -746,20 +746,10 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
             }
         }
         if s.hovered_metric_row != next_row {
-            const ROW_ROLLERS: [Id; 4] = [Jumps, Hit, Land, Elapsed];
-            if let Some(old_row) = s.hovered_metric_row {
-                dirty_rects[dirty_len] = s.layout.metric_row_pixels(old_row);
+            dirty_rows = [s.hovered_metric_row, next_row];
+            for row in dirty_rows.into_iter().flatten() {
+                dirty_rects[dirty_len] = s.layout.metric_row_pixels(row);
                 dirty_len += 1;
-                if old_row < ROW_ROLLERS.len() {
-                    dirty_roller_mask |= id_bit(ROW_ROLLERS[old_row]);
-                }
-            }
-            if let Some(new_row) = next_row {
-                dirty_rects[dirty_len] = s.layout.metric_row_pixels(new_row);
-                dirty_len += 1;
-                if new_row < ROW_ROLLERS.len() {
-                    dirty_roller_mask |= id_bit(ROW_ROLLERS[new_row]);
-                }
             }
             s.hovered_metric_row = next_row;
         }
@@ -767,14 +757,10 @@ unsafe fn update_surface_hover(parent: HWND, client_pt: Option<POINT>) {
     for r in &dirty_rects[..dirty_len] {
         InvalidateRect(parent, r, 0);
     }
-    if dirty_roller_mask != 0 {
-        for id in [Jumps, Hit, Land, Elapsed] {
-            if dirty_roller_mask & id_bit(id) != 0 {
-                let child = GetDlgItem(parent, id as i32);
-                if !child.is_null() {
-                    InvalidateRect(child, null(), 0);
-                }
-            }
+    for row in dirty_rows.into_iter().flatten() {
+        let child = GetDlgItem(parent, ROW_ROLLERS[row] as i32);
+        if !child.is_null() {
+            InvalidateRect(child, null(), 0);
         }
     }
     if wake {
@@ -1334,7 +1320,7 @@ unsafe fn end_drag(hwnd: HWND) {
     let settled = SCENE.with_borrow_mut(|s| {
         let s = s.as_mut()?;
         let (d, _) = s.drag.take()?;
-        let need_font_snap = (s.font_scale - s.layout.scale).abs() > 1e-4;
+        let need_font_snap = (s.font_scale - s.layout.scale).abs() > SCALE_EPSILON;
         let was_fast = std::mem::replace(&mut s.fast_resize, need_font_snap);
         Some((
             s.layout.pixels(s.layout.band(d)),
@@ -1857,7 +1843,20 @@ struct SyncResult {
     diagram_dirty: bool,
 }
 
-unsafe fn present_dirty(hwnd: HWND, parent_dirty: bool, dirty_controls: u32) {
+unsafe fn present_dirty(hwnd: HWND, res: SyncResult, dwm_ok: &mut bool) {
+    let SyncResult { parent_dirty, dirty_controls, diagram_dirty, .. } = res;
+    if (!parent_dirty && dirty_controls == 0) || IsIconic(hwnd) != 0 {
+        return;
+    }
+    if diagram_dirty
+        && *dwm_ok
+        && !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.drag.is_some() || s.fast_resize))
+        && IsWindowVisible(hwnd) != 0
+    {
+        // Render the stage before waiting for vblank so the paint can reuse it.
+        painting::prewarm_diagram(hwnd);
+        *dwm_ok = DwmFlush() == 0;
+    }
     if parent_dirty {
         UpdateWindow(hwnd);
     }
@@ -2611,7 +2610,7 @@ impl View {
             let layout = Layout::new(r.right, r.bottom, dpi, top_px, ratios, stretch);
             let colors = Colors::new(self.dark);
             let old_fonts = if let Some(s) = slot {
-                let changed = (s.font_scale - layout.scale).abs() > 1e-4;
+                let changed = (s.font_scale - layout.scale).abs() > SCALE_EPSILON;
                 s.layout = layout;
                 s.colors = colors;
                 s.log_size = self.log_size;
@@ -3013,7 +3012,7 @@ impl View {
                             next_ratios,
                             next_stretch,
                         );
-                        if (next.scale - sc.font_scale).abs() > 1e-4 {
+                        if (next.scale - sc.font_scale).abs() > SCALE_EPSILON {
                             old_fonts = Some(std::mem::replace(
                                 &mut sc.fonts,
                                 Fonts::new(next, self.log_size),
@@ -3133,7 +3132,6 @@ impl View {
         let mut jumps_dirty = false;
         let mut flash_moving = false;
         let mut primary_pulse_dirty = false;
-        let mut primary_slide_moving = false;
         let mut charging_moving = false;
         let mut combo_badge_moving = false;
         let mut stage_spot_moving = false;
@@ -3424,7 +3422,6 @@ impl View {
                     scene.primary_slide.snap(1.0);
                 }
                 primary_pulse_dirty = true;
-                primary_slide_moving = scene.motion && !scene.primary_slide.settled();
             }
             if !scene.backend_fade.settled() {
                 if scene.motion {
@@ -3825,14 +3822,11 @@ impl View {
             InvalidateRect(self.hwnd, rect, 0);
             parent_dirty = true;
         }
-        for (idx, rect) in dirty_metric_rows.into_iter().enumerate() {
+        for (id, rect) in ROW_ROLLERS.into_iter().zip(dirty_metric_rows) {
             if let Some(rect) = rect {
                 InvalidateRect(self.hwnd, &rect, 0);
                 parent_dirty = true;
-                const ROW_ROLLERS: [Id; 4] = [Jumps, Hit, Land, Elapsed];
-                if idx < ROW_ROLLERS.len() {
-                    dirty_controls |= id_bit(ROW_ROLLERS[idx]);
-                }
+                dirty_controls |= id_bit(id);
             }
         }
         if let Some(sp) = dirty_sparkline {
@@ -4098,7 +4092,8 @@ impl View {
             let sc = slot.as_ref().unwrap();
             (
                 sc.rollers.values().any(Roller::active),
-                sc.buttons.values().any(|b| b.active()),
+                sc.buttons.values().any(|b| b.active())
+                    || (sc.motion && !sc.primary_slide.settled()),
                 sc.motion && (!sc.ledger_scroll.settled()
                     || !sc.ledger_sb_alpha.settled()
                     || !sc.ledger_sb_hover.settled()
@@ -4111,7 +4106,6 @@ impl View {
             || daemon_moving
             || phase_moving
             || phase_note_moving
-            || primary_slide_moving
             || backend_moving
             || kernel_moving
             || gauges_moving
@@ -4429,10 +4423,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                     v.reset_divider(d);
                     true
                 }
-                (true, WAKE) => {
-                    WAKE_PENDING.store(false, Ordering::Release);
-                    true
-                }
+                (true, WAKE) => true,
                 (true, WORKER_WAKE) => {
                     if let Some(n) = &host.notifier {
                         n.clear();
@@ -4487,8 +4478,8 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                         let mut scaled_to = None;
                         let board = SCENE.with_borrow_mut(|slot| {
                             let s = slot.as_mut()?;
-                            need_font_snap = (s.font_scale - s.layout.scale).abs() > 0.015;
-                            if (v.last_scale - s.layout.scale).abs() > 0.015 {
+                            need_font_snap = (s.font_scale - s.layout.scale).abs() > SCALE_EPSILON;
+                            if (v.last_scale - s.layout.scale).abs() > SCALE_EPSILON {
                                 scaled_to = Some(s.layout.scale);
                             }
                             let was_fast = s.fast_resize;
@@ -4559,28 +4550,8 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let res = v.sync(&host.ui);
                 animating = res.mode;
-                let (dragging, fast_resize) = SCENE.with_borrow(|s| {
-                    s.as_ref()
-                        .map_or((false, false), |sc| (sc.drag.is_some(), sc.fast_resize))
-                });
-                if (res.parent_dirty || res.dirty_controls != 0) && IsIconic(hwnd) == 0 {
-                    if res.diagram_dirty
-                        && dwm_ok
-                        && !dragging
-                        && !fast_resize
-                        && IsWindowVisible(hwnd) != 0
-                    {
-                        // Pre-render 2x SSAA stage offscreen BEFORE a single VBlank wait so
-                        // UpdateWindow executes only the ~0.04ms cache-hit BitBlt at t ≈ 0ms.
-                        painting::prewarm_diagram(hwnd);
-                        if DwmFlush() != 0 {
-                            dwm_ok = false;
-                        }
-                    }
-                    present_dirty(hwnd, res.parent_dirty, res.dirty_controls);
-                }
+                present_dirty(hwnd, res, &mut dwm_ok);
                 if animating == AnimateMode::Idle {
-                    hires.set(false);
                     continue;
                 }
 
@@ -4634,8 +4605,9 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 hires.set(false);
-                // Keep scratch surfaces warm across brief idle pauses; release only when minimized.
-                if IsIconic(hwnd) != 0 {
+                if !SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.fast_resize))
+                    || IsIconic(hwnd) != 0
+                {
                     painting::idle();
                 }
                 let got = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -4656,24 +4628,7 @@ pub fn run(mut host: Host) -> Result<(), Box<dyn std::error::Error>> {
                 if need_sync {
                     let res = v.sync(&host.ui);
                     animating = res.mode;
-                    let (dragging, fast_resize) = SCENE.with_borrow(|s| {
-                        s.as_ref()
-                            .map_or((false, false), |sc| (sc.drag.is_some(), sc.fast_resize))
-                    });
-                    if (res.parent_dirty || res.dirty_controls != 0) && IsIconic(hwnd) == 0 {
-                        if res.diagram_dirty
-                            && dwm_ok
-                            && !dragging
-                            && !fast_resize
-                            && IsWindowVisible(hwnd) != 0
-                        {
-                            painting::prewarm_diagram(hwnd);
-                            if DwmFlush() != 0 {
-                                dwm_ok = false;
-                            }
-                        }
-                        present_dirty(hwnd, res.parent_dirty, res.dirty_controls);
-                    }
+                    present_dirty(hwnd, res, &mut dwm_ok);
                     if msg.hwnd == hwnd
                         && msg.message == ACTION
                         && matches!(Id::from_raw(msg.wParam), Some(Primary | Check))
