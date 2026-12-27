@@ -441,7 +441,7 @@ pub fn ballistic_lift(f: f32) -> f32 {
 
 /// Post-touchdown flight ribbon retraction alpha in `[0.0, 1.0]`.
 ///
-/// Returns `1.0` at `post_s <= 0.0`, decays quadratically `((1 - t)^2)` across `(0, duration_s)`,
+/// Returns `1.0` at `post_s <= 0.0`, decays smoothly via `(1 - t)^1.45` across `(0, duration_s)`,
 /// and returns exact `0.0` for `post_s >= duration_s`, `duration_s <= 0.0`, or non-finite inputs.
 pub fn ribbon_retract_alpha(post_s: f32, duration_s: f32) -> f32 {
     if !post_s.is_finite() || !duration_s.is_finite() || duration_s <= 0.0 || post_s >= duration_s {
@@ -450,9 +450,32 @@ pub fn ribbon_retract_alpha(post_s: f32, duration_s: f32) -> f32 {
     if post_s <= 0.0 {
         return 1.0;
     }
-    let t = (post_s / duration_s).clamp(0.0, 1.0);
-    let rem = 1.0 - t;
-    (rem * rem).clamp(0.0, 1.0)
+    safe_powf(1.0 - post_s / duration_s, 1.45)
+}
+
+/// Studio cylindrical wall shading factors `(diffuse, specular)` in `[0.0, 1.0]` for
+/// front-facing azimuth `theta in [-PI, 0.0]` (`-PI` = left rim, `-PI/2` = front, `0` = right rim).
+///
+/// Lit by an overhead-left key light near `-2.18` rad with a crisp brushed specular ridge
+/// and a subtle right-side studio bounce. Finite-guarded (`(0.5, 0.0)` for non-finite inputs).
+pub fn cylinder_shade_factor(theta: f32) -> (f32, f32) {
+    if !theta.is_finite() {
+        return (0.5, 0.0);
+    }
+    const KEY_ANGLE: f32 = -2.18;
+    const SPEC_ANGLE: f32 = -2.10;
+    let key_wrap = (0.5 + 0.5 * (theta - KEY_ANGLE).cos()).clamp(0.0, 1.0);
+    let key_lobe = safe_powf(key_wrap, 1.65);
+    let bounce_c = theta.cos().max(0.0);
+    let bounce_c2 = bounce_c * bounce_c;
+    let bounce = 0.12 * bounce_c2 * bounce_c2;
+    let diffuse = (0.04 + 0.92 * key_lobe + bounce).clamp(0.0, 1.0);
+
+    let spec_c = (theta - SPEC_ANGLE).cos().max(0.0);
+    let spec_c2 = spec_c * spec_c;
+    let spec_c4 = spec_c2 * spec_c2;
+    let specular = (spec_c4 * spec_c4 * spec_c2).clamp(0.0, 1.0);
+    (diffuse, specular)
 }
 
 /// Circular theme reveal wavefront curve returning `(radius_frac, rim_glow)` in `[0.0, 1.0]`.
@@ -557,6 +580,20 @@ pub fn impact_ring_curve(post_s: f32, duration_s: f32) -> (f32, f32) {
     let radius_ease = ease_out_cubic(t);
     let alpha = ((1.0 - t) * (1.0 - t)).clamp(0.0, 1.0);
     (radius_ease, alpha)
+}
+
+/// Crisp quintic crossfade opacity pair `(outgoing_alpha, incoming_alpha)` in `[0.0, 1.0]`
+/// for a rolling odometer digit slot at fractional progress `frac in [0.0, 1.0]`.
+///
+/// The outgoing digit fades cleanly over `[0.14, 0.56]` while the incoming digit enters
+/// smoothly over `[0.18, 0.66]`, keeping continuous legibility across the midpoint with zero
+/// ghosted blink trough and crisp separation (`outgoing < 0.05`, `incoming > 0.75` at `0.5`).
+/// Returns `(1.0, 0.0)` for `frac <= 0.0` or non-finite inputs, and `(0.0, 1.0)` for `frac >= 1.0`.
+pub fn roller_handoff_alpha(frac: f32) -> (f32, f32) {
+    (
+        1.0 - smootherstep(0.14, 0.56, frac),
+        smootherstep(0.18, 0.66, frac),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1484,25 +1521,123 @@ mod tests {
             prev_desc = v;
         }
 
-        // ribbon_retract_alpha: 1.0 at <=0, quadratic decay across (0, dur), 0.0 at >=dur or bad inputs.
-        assert_eq!(ribbon_retract_alpha(0.0, 0.14), 1.0);
-        assert_eq!(ribbon_retract_alpha(-0.05, 0.14), 1.0);
-        assert_eq!(ribbon_retract_alpha(0.14, 0.14), 0.0);
-        assert_eq!(ribbon_retract_alpha(0.30, 0.14), 0.0);
+        // ribbon_retract_alpha: 1.0 at <=0, smooth (1 - t)^1.45 decay across (0, dur), 0.0 at >=dur.
+        assert_eq!(ribbon_retract_alpha(0.0, 0.16), 1.0);
+        assert_eq!(ribbon_retract_alpha(-0.05, 0.16), 1.0);
+        assert_eq!(ribbon_retract_alpha(0.16, 0.16), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.30, 0.16), 0.0);
         assert_eq!(ribbon_retract_alpha(0.05, 0.0), 0.0);
-        assert_eq!(ribbon_retract_alpha(0.05, -0.14), 0.0);
-        assert_eq!(ribbon_retract_alpha(f32::NAN, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(0.05, -0.16), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::NAN, 0.16), 0.0);
         assert_eq!(ribbon_retract_alpha(0.05, f32::NAN), 0.0);
-        assert_eq!(ribbon_retract_alpha(f32::INFINITY, 0.14), 0.0);
-        assert_eq!(ribbon_retract_alpha(f32::NEG_INFINITY, 0.14), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::INFINITY, 0.16), 0.0);
+        assert_eq!(ribbon_retract_alpha(f32::NEG_INFINITY, 0.16), 0.0);
         assert_eq!(ribbon_retract_alpha(0.05, f32::INFINITY), 0.0);
 
-        assert!((ribbon_retract_alpha(0.07, 0.14) - 0.25).abs() < 1e-6);
+        let expected_mid = safe_powf(0.5, 1.45);
+        assert!((ribbon_retract_alpha(0.08, 0.16) - expected_mid).abs() < 1e-6);
+        assert!(ribbon_retract_alpha(0.06, 0.16) > 0.45);
         let mut prev_a = 1.0_f32;
-        for i in 1..14 {
-            let a = ribbon_retract_alpha(i as f32 * 0.01, 0.14);
+        for i in 1..16 {
+            let a = ribbon_retract_alpha(i as f32 * 0.01, 0.16);
             assert!(a < prev_a && a > 0.0, "alpha not strictly decreasing at {i}: {prev_a} -> {a}");
             prev_a = a;
+        }
+    }
+
+    #[test]
+    fn spring_settled_scales_for_long_scroll_and_guards_non_finite() {
+        // Long scroll target scales tolerance by sqrt(target) for subpixel rest without jitter.
+        let mut far = Spring::scroll(2500.0);
+        far.value = 2500.02; // 0.02px < 1e-3 * sqrt(2500) = 0.05px
+        far.velocity = 0.05; // 0.05px/s < 2e-3 * sqrt(2500) = 0.10px/s
+        assert!(far.settled());
+
+        // Unit spring keeps strict 1e-3 / 2e-3 rest threshold.
+        let mut unit = Spring::snappy(1.0);
+        unit.value = 1.002;
+        assert!(!unit.settled());
+
+        // Explicit finite guards on value, velocity, and target.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s1 = Spring::snappy(0.0);
+            s1.value = bad;
+            assert!(!s1.settled());
+
+            let mut s2 = Spring::snappy(0.0);
+            s2.velocity = bad;
+            assert!(!s2.settled());
+
+            let mut s3 = Spring::snappy(0.0);
+            s3.target = bad;
+            assert!(!s3.settled());
+        }
+    }
+
+    #[test]
+    fn cylinder_shade_factor_has_key_peak_specular_ridge_and_right_bounce() {
+        assert_eq!(cylinder_shade_factor(f32::NAN), (0.5, 0.0));
+        assert_eq!(cylinder_shade_factor(f32::INFINITY), (0.5, 0.0));
+        assert_eq!(cylinder_shade_factor(f32::NEG_INFINITY), (0.5, 0.0));
+
+        for i in 0..=32 {
+            let theta = -PI + PI * (i as f32 / 32.0);
+            let (diff, spec) = cylinder_shade_factor(theta);
+            assert!(diff.is_finite() && (0.0..=1.0).contains(&diff));
+            assert!(spec.is_finite() && (0.0..=1.0).contains(&spec));
+        }
+
+        let (diff_left, spec_left) = cylinder_shade_factor(-PI);
+        let (diff_key, spec_key) = cylinder_shade_factor(-2.18);
+        let (diff_center, spec_center) = cylinder_shade_factor(-PI * 0.5);
+        let (diff_right, spec_right) = cylinder_shade_factor(-0.22);
+        let (diff_far_right, _) = cylinder_shade_factor(0.0);
+
+        // Key zone is brightest diffuse and strong specular; falls off across front to right shadow.
+        assert!(diff_key > diff_left && diff_key > diff_center && diff_center > diff_right);
+        assert!(diff_key > 0.90, "diff_key={diff_key}");
+        assert!(spec_key > 0.90, "spec_key={spec_key}");
+        assert!(spec_key > spec_left && spec_key > spec_center);
+        assert!(spec_right < 0.01, "shadow side should have no key specular: {spec_right}");
+        // Right bounce lifts far right above deep shadow floor (0.04 + 0.073 ≈ 0.113 -> >0.20).
+        assert!(diff_far_right > 0.20 && diff_far_right < 0.35, "diff_far_right={diff_far_right}");
+    }
+
+    #[test]
+    fn roller_handoff_alpha_separates_cleanly_at_midpoint_and_guards_boundaries() {
+        assert_eq!(roller_handoff_alpha(-0.5), (1.0, 0.0));
+        assert_eq!(roller_handoff_alpha(0.0), (1.0, 0.0));
+        assert_eq!(roller_handoff_alpha(1.0), (0.0, 1.0));
+        assert_eq!(roller_handoff_alpha(1.5), (0.0, 1.0));
+        assert_eq!(roller_handoff_alpha(f32::NAN), (1.0, 0.0));
+        assert_eq!(roller_handoff_alpha(f32::INFINITY), (1.0, 0.0));
+        assert_eq!(roller_handoff_alpha(f32::NEG_INFINITY), (1.0, 0.0));
+
+        // Zero ghosted blink trough at frac=0.40 and crisp separation at midpoint frac=0.50.
+        let (out_40, in_40) = roller_handoff_alpha(0.40);
+        assert!(out_40 > 0.25 && in_40 > 0.38, "out_40={out_40} in_40={in_40}");
+        let (out_mid, in_mid) = roller_handoff_alpha(0.50);
+        assert!(out_mid < 0.05, "outgoing should be nearly gone at frac=0.5: {out_mid}");
+        assert!(in_mid > 0.75 && in_mid < 0.85, "in_mid={in_mid}");
+
+        // Exact window endpoints.
+        assert_eq!(roller_handoff_alpha(0.14), (1.0, 0.0));
+        assert_eq!(roller_handoff_alpha(0.56).0, 0.0);
+        assert_eq!(roller_handoff_alpha(0.18).1, 0.0);
+        assert_eq!(roller_handoff_alpha(0.66), (0.0, 1.0));
+
+        // Monotonicity and continuous legibility (no blank trough) across [0.0, 1.0].
+        let mut prev_out = 1.0_f32;
+        let mut prev_in = 0.0_f32;
+        for i in 0..=100 {
+            let f = i as f32 / 100.0;
+            let (o, inc) = roller_handoff_alpha(f);
+            assert!((0.0..=1.0).contains(&o) && (0.0..=1.0).contains(&inc));
+            assert!(o.max(inc) > 0.34, "opacity trough too dim at f={f}: out={o} in={inc}");
+            assert!(o <= prev_out + 1e-6, "outgoing increased at f={f}: {prev_out} -> {o}");
+            assert!(inc >= prev_in - 1e-6, "incoming decreased at f={f}: {prev_in} -> {inc}");
+            prev_out = o;
+            prev_in = inc;
         }
     }
 }
