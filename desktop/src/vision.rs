@@ -3434,18 +3434,29 @@ fn find_target(
     let [bx, by, bw, bh] = chosen.bbox.map(|v| v as usize);
     let width = bw as f64;
 
-    // A whole fitted row can project past both corners of a narrow diamond.
-    // Use its measured span for dots only if the row is centered and unbroken.
     let limit = cfg.f("center_dot_ratio_gate") * width + 2.0 * scale_x;
     let marker_row = chosen.y.round() as usize;
+    let trimmed = chosen.top_width > limit && !(diamond && centered_column);
+    let full_chord = || {
+        if !trimmed {
+            return (bx..bx + bw).all(|x| visible(x, marker_row));
+        }
+        // Stripping a cast shadow can trim a real rim. Verify the full fitted
+        // chord in the source, including the columns outside the remaining box.
+        let half = 0.5 * chosen.top_width;
+        let left = (chosen.x - half).ceil();
+        let right = (chosen.x + half).floor();
+        let bg = row_bg_bgr_at(frame, row_bg, marker_row);
+        separate && selected.shadow_stripped && !needs_marker && !missing_tip
+            && left > 0. && right + 1. < w
+            && (left as usize..=right as usize).all(|x| solid_sidewall(pixel(x, marker_row), bg))
+    };
     let norm_bw = width / scale_x;
     let mut radius = cfg.f("center_dot_max_offset_px") * scale_x;
     if radius > 0.0 && norm_bw >= cfg.f("center_dot_min_block_width")
         && (chosen.top_width <= limit
-            || (diamond && centered_column && width <= limit
-                && (by..by + bh).contains(&marker_row)
-                && (bx..bx + bw).all(|x| visible(x, marker_row))
-                && landing_supported(frame, row_bg, &chosen, axis_y)))
+            || (width <= limit && (by..by + bh).contains(&marker_row)
+                && full_chord() && landing_supported(frame, row_bg, &chosen, axis_y)))
     {
         let wb = classify_white_block(frame, &chosen, row_bg, cfg);
         diag.white_block = Some(wb);
@@ -3616,7 +3627,9 @@ fn find_target(
                 }
             }
         }
-        if !wb.is_white_block {
+        // A trimmed rim only corroborates a local ink core, not a remote highlight.
+        let allow_bright = !wb.is_white_block && !trimmed;
+        if allow_bright {
             // B5: Streak-aware & adaptive large-block / degenerate radius.
             let scale_area = scale_x * scale_y;
             let mut min_dot_area = (cfg.f("center_dot_min_area") * scale_area).max(1.0);
@@ -3808,8 +3821,8 @@ fn find_target(
             });
             let saturated = face.iter().any(|&p| p >= 245)
                 && f64::from(hsv_sat_255(face)) >= cfg.f("block_hue_sat_min");
-            if (wb.is_white_block || saturated) && (covered_center.is_some() || uniform(y)) {
-                let blend_floor = (!wb.is_white_block).then(|| *face.iter().min().unwrap());
+            if (!allow_bright || saturated) && (covered_center.is_some() || uniform(y)) {
+                let blend_floor = allow_bright.then(|| *face.iter().min().unwrap());
                 let ink = DotInk::OnFace { blend_floor };
                 let query = DotQuery { cx: chosen.x, cy: probe.1, radius: radius.min(18. * scale_x), ink };
                 let accept = |u: f64, v: f64| {
