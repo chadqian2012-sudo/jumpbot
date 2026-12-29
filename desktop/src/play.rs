@@ -1285,8 +1285,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     let mut ema = 0.;
     let mut previous_confirm: Option<ConfirmRecord> = None;
     let mut ripple_wait_start: Option<Instant> = None;
-    let mut calibrator = OnlineCalibrator::new(cfg.f("k"), cfg.f("b"), cfg.f("axis_slope"));
-    let mut residual_agent = ResidualAgent::default();
     let mut attempts = 0;
     let retry_limit = cfg.i("detect_retry_limit");
     let current = |w: &Window| -> Result<bool> {
@@ -1294,11 +1292,16 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
     };
     let mut missing_under_overlay = None;
     let adaptive = !o.calibrate && cfg.f("gamma") > 0.;
-    // Explicit transfer, bias and adaptive settings keep their own timing model.
-    calibrator.local_timing = !adaptive
-        && cfg.f("transfer_a") <= 0.01
-        && cfg.f("press_bias_ratio") == 0.
-        && cfg.f("low_ratio_trim_ratio") == 0.;
+    let new_models = || {
+        let mut calibrator = OnlineCalibrator::new(base, cfg.f("b"), cfg.f("axis_slope"));
+        // Explicit transfer, bias and adaptive settings keep their own timing model.
+        calibrator.local_timing = !adaptive
+            && cfg.f("transfer_a") <= 0.01
+            && cfg.f("press_bias_ratio") == 0.
+            && cfg.f("low_ratio_trim_ratio") == 0.;
+        (calibrator, ResidualAgent::default())
+    };
+    let (mut calibrator, mut residual_agent) = new_models();
     let mut acquisition = Instant::now();
     let mut calibration = Vec::new();
     let mut band = 0;
@@ -1410,6 +1413,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             score_window = None;
             game.finished_board = None;
             records.resync(None);
+            // A different window or process cannot inherit the previous board's measurements.
+            (calibrator, residual_agent) = new_models();
+            if adaptive {
+                (k, best_k, longest, alive, death_streak) = (base, base, 0, 0, 0);
+            }
         }
         let state = game.screen.state(&f, cfg)?;
         let dead = state.is_result();
