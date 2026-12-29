@@ -3322,7 +3322,7 @@ fn find_target(
         // A shallow fit on a separate platform may be just a stripe or the rim of a gap.
         || (separate && (model == "ellipse" || centered_column)
             && chosen.top_width < low_gate * width && chosen.y <= chosen.top_y + gap as f64)
-        || (one_sided && overhang > (0.035 * width).max(3.5) && chosen.y + (gap as f64) < axis_y)
+        || (one_sided && overhang > (0.035 * width).max(3.5) && (chosen.y - axis_y).abs() > gap as f64)
         // Recheck a one-edge extrapolation wider than the component if even
         // the nearer flank projects the center below the jump axis.
         || (overwide && flank_y > axis_y + gap as f64)
