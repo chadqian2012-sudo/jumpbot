@@ -614,16 +614,27 @@ fn locate_peak<const LANES: usize>(
     pool: Option<&WorkPool>,
     score: impl Fn(isize, isize) -> [f64; LANES] + Sync,
 ) -> Option<(f64, f64, f64)> {
+    // Equal peaks keep their first location and the extent of their tied samples.
+    type Peak = (isize, isize, f64, [isize; 3]);
+    let merge = |a: Peak, b: Peak| {
+        if b.2 > a.2 {
+            b
+        } else if b.2 == a.2 {
+            (a.0, a.1, a.2, [a.3[0].min(b.3[0]), a.3[1].max(b.3[1]), b.3[2]])
+        } else {
+            a
+        }
+    };
     let search = |cx: isize, cy: isize, r: isize, step: usize, rows: std::ops::Range<usize>| {
-        let mut best = (cx, cy, -1.);
+        let mut best = (cx, cy, 0., [cx, cx, cy]);
         let count = if step == 2 { LANES } else { 1 };
         for row in rows {
             let j = cy - r + (row * step) as isize;
             for i in (cx - r..=cx + r).step_by(step * count) {
                 for (k, z) in score(i, j).into_iter().take(count).enumerate() {
                     let x = i + (k * step) as isize;
-                    if x <= cx + r && z > best.2 {
-                        best = (x, j, z);
+                    if x <= cx + r && z >= best.2 {
+                        best = merge(best, (x, j, z, [x, x, j]));
                     }
                 }
             }
@@ -631,16 +642,13 @@ fn locate_peak<const LANES: usize>(
         best
     };
     let rows = radius as usize + 1;
-    let (cx, cy, coarse) = if let Some(pool) = pool {
-        let mut peaks = [(x, y, -1.); 4];
+    let (cx, cy, coarse, [left, right, bottom]) = if let Some(pool) = pool {
+        let mut peaks = [(x, y, 0., [x, x, y]); 4];
         let n = pool.max_threads().min(peaks.len());
         pool.for_each_mut(&mut peaks[..n], |i, best| {
             *best = search(x, y, radius, 2, band_range(i, n, rows));
         });
-        // Merge in row order so ties still select the first matching location.
-        peaks[1..n]
-            .iter()
-            .fold(peaks[0], |a, &b| if b.2 > a.2 { b } else { a })
+        peaks[1..n].iter().copied().fold(peaks[0], merge)
     } else {
         search(x, y, radius, 2, 0..rows)
     };
@@ -661,9 +669,11 @@ fn locate_peak<const LANES: usize>(
         }
         best
     } else {
-        search(cx, cy, 2, 1, 0..5)
+        let (x, y, z, _) = search(cx, cy, 2, 1, 0..5);
+        (x, y, z)
     };
-    if peak < min_score {
+    // Two tied peaks outside each other's refinement windows do not identify a shift.
+    if peak < min_score || (peak == coarse && (right - left > 4 || bottom - cy > 4)) {
         return None;
     }
     let score = |x, y| score(x, y)[0];
@@ -1470,6 +1480,20 @@ mod tests {
         assert!((measured.d_actual - (dx * u_hat.0 + dy * u_hat.1)).abs() < 1e-9);
         let resized = blank_frame(w - 1, h, [0; 3]);
         assert!(!measure_closed_loop(&resized, &after, &p0, &t0, &p1, &d1, &cfg, None).reg_trusted);
+    }
+
+    #[test]
+    fn a_distinct_equal_peak_cannot_choose_the_camera_shift() {
+        let score = |x: isize, y: isize| std::array::from_fn::<_, 8, _>(|lane| {
+            match (x + 2 * lane as isize, y) {
+                (24, -14) | (0, 0) => 1.,
+                _ => 0.,
+            }
+        });
+        let pool = WorkPool::new(3);
+        for threads in [None, Some(&pool)] {
+            assert!(locate_peak(0, 0, 56, 0.75, threads, score).is_none());
+        }
     }
 
     #[test]
