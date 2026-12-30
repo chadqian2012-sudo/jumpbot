@@ -331,11 +331,7 @@ impl Game<'_> {
     fn jump(&self, w: &Window, g: u64, duration: f64) -> Result<(PressOutcome, f64)> {
         let point = (self.c.at("press_point", 0), self.c.at("press_point", 1));
         let mut actual_hold_ms = 0.0;
-        let until = self.active_until();
         let outcome = w.jump_with(point, self.o.background, |p| {
-            if self.ctl.clock() >= until {
-                return Ok(PressOutcome::Suppressed);
-            }
             let (res, measured_ms) = self.press(w, g, p, duration)?;
             actual_hold_ms = measured_ms;
             Ok(res)
@@ -353,11 +349,18 @@ impl Game<'_> {
         if self.o.dry_run {
             return Err("只读检测模式已阻止按压".into());
         }
+        let until = self.active_until();
         let mut denied = false;
-        match w.press_timed(p, ms(duration), self.o.background, || {
-            self.ctl.guard(g, true).inspect_err(|_| denied = true)
-        }) {
-            Ok((PressOutcome::Suppressed, _)) => Err("无输入模式已阻止按压".into()),
+        match w.press_timed(
+            p,
+            ms(duration),
+            self.o.background,
+            || self.ctl.guard(g, true).inspect_err(|_| denied = true),
+            |state| self.ctl.clock_locked(state) < until,
+        ) {
+            Ok((PressOutcome::Suppressed, _)) if crate::platform::no_input() => {
+                Err("无输入模式已阻止按压".into())
+            }
             Err(_) if denied => Ok((PressOutcome::Suppressed, 0.0)),
             result => result,
         }
@@ -1450,9 +1453,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     return Err("开始/重玩按钮持续未消失".into());
                 }
             } else {
-                if game.ctl.clock() >= active_until {
-                    break End::Finished("达到最长运行时间");
-                }
                 match game
                     .press(&w, g, (p[0] / f.width as f64, rows.fraction(p[1])), 60.)?
                     .0
@@ -1466,7 +1466,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                         attempts = 0;
                         records.resync(None);
                     }
-                    PressOutcome::WindowChanged | PressOutcome::Suppressed => {
+                    PressOutcome::Suppressed => {
+                        window = Some((w, g));
+                        continue;
+                    }
+                    PressOutcome::WindowChanged => {
                         attempts += 1;
                         if attempts >= retry_limit && current(&w)? {
                             game.pause_for_observation(g, "无法点击游戏按钮，请检查窗口遮挡");
@@ -2160,7 +2164,7 @@ pub(crate) fn run(
         pressed_button: None,
         status: json!({}),
     };
-    if o.probe || o.dry_run || o.jump_test {
+    if o.probe || o.dry_run || o.jump_test || o.click_xy.is_some() {
         return diagnostics(&mut game);
     }
     let mut rounds = 0;

@@ -540,7 +540,7 @@ impl Window {
         background: bool,
         admit: impl FnOnce() -> Result<G>,
     ) -> Result<PressOutcome> {
-        self.press_timed(point, duration, background, admit)
+        self.press_timed(point, duration, background, admit, |_| true)
             .map(|(outcome, _)| outcome)
     }
 
@@ -552,6 +552,7 @@ impl Window {
         duration: Duration,
         background: bool,
         admit: impl FnOnce() -> Result<G>,
+        in_time: impl Fn(&G) -> bool,
     ) -> Result<(PressOutcome, f64)> {
         if no_input() {
             return Ok((PressOutcome::Suppressed, 0.0));
@@ -564,13 +565,16 @@ impl Window {
         let mut timer = HoldTimer::default();
         dispatch_press_timed(
             admit,
-            || {
+            &in_time,
+            |guard| {
                 if no_input() {
                     return Err("JUMPBOT_NO_INPUT 已禁止按压".into());
                 }
                 let target = self.press_target(point, background)?;
                 if let Some(client @ ButtonTarget::Client(..)) = &target {
-                    client.post(WM_MOUSEMOVE, 0)?;
+                    if in_time(guard) {
+                        client.post(WM_MOUSEMOVE, 0)?;
+                    }
                 }
                 Ok(target)
             },
@@ -1080,13 +1084,19 @@ impl<F: FnOnce() -> Result<()>> Drop for Release<F> {
 
 fn dispatch_press_timed<G, T>(
     admit: impl FnOnce() -> Result<G>,
-    prepare: impl FnOnce() -> Result<Option<T>>,
+    in_time: impl Fn(&G) -> bool,
+    prepare: impl FnOnce(&G) -> Result<Option<T>>,
     down: impl FnOnce(&T) -> Result<()>,
     up: impl FnOnce(&T) -> Result<()>,
     hold: impl FnOnce(Instant),
 ) -> Result<(PressOutcome, f64)> {
     let guard = admit()?;
-    let Some(target) = prepare()? else {
+    // Preparation can cross the active deadline. Never arm UP for a cancelled DOWN.
+    let target = if in_time(&guard) { prepare(&guard)? } else { None };
+    if !in_time(&guard) {
+        return Ok((PressOutcome::Suppressed, 0.0));
+    }
+    let Some(target) = target else {
         return Ok((PressOutcome::WindowChanged, 0.0));
     };
     let mut release = Release(Some(|| up(&target)));
@@ -1112,7 +1122,8 @@ fn dispatch_press<G, T>(
     up: impl FnOnce(&T) -> Result<()>,
     hold: impl FnOnce(),
 ) -> Result<PressOutcome> {
-    dispatch_press_timed(admit, prepare, down, up, |_| hold()).map(|(outcome, _)| outcome)
+    dispatch_press_timed(admit, |_| true, |_| prepare(), down, up, |_| hold())
+        .map(|(outcome, _)| outcome)
 }
 
 #[link(name = "winmm")]
@@ -2346,6 +2357,21 @@ mod tests {
             || panic!(),
         );
         assert_eq!(denied.unwrap_err(), "paused");
+
+        let expired = dispatch_press_timed(
+            || Ok(lock.lock().unwrap()),
+            |_| phase.get() == 3,
+            |_| {
+                assert!(lock.try_lock().is_err());
+                phase.set(4);
+                Ok(Some(()))
+            },
+            |_| panic!("late down"),
+            |_| panic!("unowned release"),
+            |_| panic!("late hold"),
+        );
+        assert_eq!(expired, Ok((PressOutcome::Suppressed, 0.0)));
+        assert_eq!(phase.get(), 4);
     }
 
     #[test]
@@ -2451,7 +2477,8 @@ mod tests {
         let mut timer = HoldTimer::default();
         let mut timed = dispatch_press_timed(
             || Ok(()),
-            || Ok(Some(())),
+            |_| true,
+            |_| Ok(Some(())),
             |()| Ok(()),
             |()| {
                 let _ = hold_precise_timed(Duration::from_millis(6));
@@ -2470,7 +2497,8 @@ mod tests {
 
         timed = dispatch_press_timed(
             || Ok(()),
-            || Ok(None::<()>),
+            |_| true,
+            |_| Ok(None::<()>),
             |()| panic!("unexpected down"),
             |()| panic!("unexpected up"),
             |_| panic!("unexpected hold"),
