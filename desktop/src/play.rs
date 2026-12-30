@@ -11,7 +11,7 @@ use crate::{
     },
     landing,
     options::Options,
-    platform::{CaptureMode, Overlay, PressOutcome, Reference, Window},
+    platform::{pid, CaptureMode, Overlay, PressOutcome, Reference, Window},
     records::{is_base_award, same_game_score, Records},
     residual_mlp::{build_features, ResidualAgent, ResidualFeatureInput},
     runtime::{annotated, JumpTiming},
@@ -23,6 +23,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -74,9 +75,13 @@ fn publish_status(dir: &Path, status: &Value) -> std::io::Result<()> {
 // Interim and replay panels may show different scores before the board changes.
 #[derive(Default)]
 struct FinishedBoard {
-    session: (isize, u32, u64),
     takeoff: Option<(i32, Aim)>,
     panels: [Option<i32>; 2],
+}
+#[derive(Default)]
+struct Replay {
+    finished: Option<FinishedBoard>,
+    pressed: Option<(bool, i64)>,
 }
 struct Game<'a> {
     o: &'a Options,
@@ -91,9 +96,8 @@ struct Game<'a> {
     frame_period: Duration,
     round_start: Option<Duration>,
     observed_window: Option<(u64, Window)>,
-    // A daemon round can end before the menu or the previous board disappears.
-    finished_board: Option<FinishedBoard>,
-    pressed_button: Option<((isize, u32, bool), i64)>,
+    // A menu or a stale board can outlive both a daemon round and a change of focus.
+    replays: HashMap<(isize, u32), Replay>,
     status: Value,
 }
 impl Game<'_> {
@@ -171,6 +175,7 @@ impl Game<'_> {
     ) -> Result<Option<(Window, u64)>> {
         let initial = self.round_start.is_none();
         self.vision.reset_prior();
+        self.replays.retain(|&(hwnd, owner), _| pid(hwnd as _) == owner);
         let mut wait = self.ctl.wait_clock();
         let mut countdown = None;
         while let Some((g, running)) = self.wait_unpaused() {
@@ -596,7 +601,8 @@ impl Game<'_> {
             wait(&self.ctl, poll.max(self.frame_period));
         }
         let t = Instant::now();
-        // Later HUD reads may advance the score without replacing the retained frame.
+        // Later reads can advance the score. Only uninterrupted agreement
+        // lets the retained frame confirm the next jump.
         outcome.frame_score = outcome.score;
         if outcome.result == "landed" && previous.is_some() {
             let mut reread = Frame::default();
@@ -625,8 +631,11 @@ impl Game<'_> {
                         outcome.replace_with_dead_frame(reread);
                         break;
                     }
-                    Some(LandingReadout::Unclear) => outcome.settled = false,
-                    Some(LandingReadout::Board(score)) => outcome.score = score.or(outcome.score),
+                    Some(LandingReadout::Board(Some(score))) => {
+                        outcome.settled &= outcome.score == Some(score);
+                        outcome.score = Some(score);
+                    }
+                    Some(_) => outcome.settled = false,
                 }
             }
         }
@@ -1140,7 +1149,10 @@ pub(crate) fn run_bonus_dwell(
                 *landed_score = None;
                 return (None, Some(dead_frame));
             }
-            DwellPoll::Score(sample) => reading = sample,
+            DwellPoll::Score(sample) => {
+                *landed_settled &= sample.is_some() && sample == reading;
+                reading = sample;
+            }
         }
         remaining = remaining.saturating_sub(started.elapsed().max(step));
     }
@@ -1325,6 +1337,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if band == o.calib_k_scales.len() {
                 break End::Finished("标定采样完成");
             }
+            alive = 0;
             (first_sample, first_attempt) = (calibration.len(), records.index);
         }
         if limit != 0 && records.index >= limit {
@@ -1407,10 +1420,9 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             }
         };
         let session = (w.hwnd, w.pid, g);
-        let owner = score_window.or_else(|| game.finished_board.as_ref().map(|b| b.session));
-        if owner.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != (w.hwnd, w.pid)) {
+        let instance = (w.hwnd, w.pid);
+        if score_window.is_some_and(|(hwnd, pid, _)| (hwnd, pid) != instance) {
             score_window = None;
-            game.finished_board = None;
             records.resync(None);
             // A different window or process cannot inherit the previous board's measurements.
             (calibrator, residual_agent) = new_models();
@@ -1427,10 +1439,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         if dead {
             score_window.get_or_insert(session);
             let panel = usize::from(matches!(state, ScreenState::Restart(_)));
-            let board = game.finished_board.get_or_insert(FinishedBoard {
-                session,
-                ..Default::default()
-            });
+            let replay = game.replays.entry(instance).or_default();
+            let board = replay.finished.get_or_insert_default();
             if board.panels[panel].is_none() {
                 board.panels[panel] = game.screen.result_score(&f).filter(|&s| s > 0);
             }
@@ -1444,9 +1454,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 "acquiring",
                 json!({"game_state":if dead{"game_over"}else{"start_page"},"stop_reason":"","score":null,"streak":0}),
             );
-            let button = (w.hwnd, w.pid, dead);
-            if let Some((_, repeats)) =
-                game.pressed_button.as_mut().filter(|(last, _)| *last == button)
+            if let Some((_, repeats)) = game
+                .replays
+                .get_mut(&instance)
+                .and_then(|r| r.pressed.as_mut())
+                .filter(|(last, _)| *last == dead)
             {
                 *repeats += 1;
                 if *repeats >= retry_limit {
@@ -1458,10 +1470,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     .0
                 {
                     PressOutcome::Sent => {
+                        let replay = game.replays.entry(instance).or_default();
                         if !dead {
-                            game.finished_board = None;
+                            replay.finished = None;
                         }
-                        game.pressed_button = Some((button, 0));
+                        replay.pressed = Some((dead, 0));
                         score_window = Some(session);
                         attempts = 0;
                         records.resync(None);
@@ -1519,7 +1532,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             && game.mode == CaptureMode::Screen
             && matches!(w.overlap(w.client_rect), Some(Overlay::Other(_)));
         let preview = score_window.is_none() && game.status["score"].is_null();
-        let curr_score = if pair.is_some() || (preview && game.finished_board.is_none() && !overlay) {
+        let finished = game.replays.get(&instance).and_then(|r| r.finished.as_ref());
+        let curr_score = if pair.is_some() || (preview && finished.is_none() && !overlay) {
             dark_score.or_else(|| game.screen.score(&f, cfg))
         } else {
             None
@@ -1530,7 +1544,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         // A frozen previous board can pass both stability reads. Its score is
         // evidence against a replay, never the new game's scoring baseline.
-        let stale = match (&game.finished_board, curr_score, pair) {
+        let stale = match (finished, curr_score, pair) {
             (Some(board), Some(score), Some((aim, _))) => match board.takeoff {
                 Some((old, pos)) if old == score => aim.confirmed(Some(pos), cfg),
                 _ => board.panels.contains(&Some(score)),
@@ -1581,7 +1595,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
-        let k_before = k;
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
@@ -1773,7 +1786,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         };
         attempts = 0;
         // Only a sent jump proves that a new game started, not a lone stale board frame.
-        game.pressed_button = None;
+        game.replays.remove(&instance);
         let takeoff_score = previous_confirm.take().and_then(|frame| frame.score);
         let resumed = score_window.replace(session) != Some(session);
         let center_cap = cfg.i("score_bonus_cap") as i32;
@@ -1961,13 +1974,12 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 death_streak = 0
             }
         }
-        game.finished_board = takeoff_score
-            .filter(|_| landed.result == "dead")
-            .map(|score| FinishedBoard {
-                session,
+        if let Some(score) = takeoff_score.filter(|_| landed.result == "dead") {
+            game.replays.entry(instance).or_default().finished = Some(FinishedBoard {
                 takeoff: Some((score, aim)),
                 ..Default::default()
             });
+        }
         let (outcome, applied_bonus) = records.judge_live(
             landed.result,
             landed.score,
@@ -2037,7 +2049,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         records.emit_extended(
             outcome,
-            k_before,
+            timing.k,
             k,
             Some(dist),
             hold,
@@ -2160,8 +2172,7 @@ pub(crate) fn run(
         frame_period: refresh_period(),
         round_start: None,
         observed_window: None,
-        finished_board: None,
-        pressed_button: None,
+        replays: HashMap::new(),
         status: json!({}),
     };
     if o.probe || o.dry_run || o.jump_test || o.click_xy.is_some() {
@@ -2777,6 +2788,7 @@ mod tests {
         );
         assert_eq!((mid_b, bonus_score, bonus_polls), (Some(22), Some(37), 3));
         assert!(dead_b.is_none());
+        assert!(!settled);
 
         // 3. Bonus dwell transitions to dead if game over screen appears mid-dwell.
         let mut dead_res = "landed";

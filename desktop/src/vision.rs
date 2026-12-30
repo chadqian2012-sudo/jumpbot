@@ -3743,7 +3743,7 @@ fn find_target(
                     marker_y = Some(roof_midpoint(apex, first as f64, bottom, ink, true));
                 }
             }
-            if let Some(dot) = find_target_dot(
+            let mut marker = find_target_dot(
                 frame,
                 &chosen,
                 Aim { piece: (piece.x, piece.y), target: (chosen.x, marker_y.unwrap_or(flank_y)) },
@@ -3758,7 +3758,33 @@ fn find_target(
                 if projected_only { None } else { Some(&valid) },
                 &projected_marker,
                 &mut diag.dot_candidates,
-            ) {
+            );
+            // An inset disc can sit off the apex. Reject a displaced print only
+            // when both spans below it put the platform center outside the ink.
+            let rim = 9.0 * scale_x + 1.0;
+            if let Some((x, y, _)) = marker.filter(|m| separate && !at_border && (m.0 - chosen.x).abs() > rim) {
+                let row = y.round() as usize;
+                let mut spans = Vec::new();
+                if row + 2 * gap < by + bh && [row + gap, row + 2 * gap].into_iter().all(|v| {
+                    segments_bridged(&block_mask[v * frame.width..][..frame.width], gap, &mut spans);
+                    spans.iter().any(|&(l, r)| {
+                        let mid = (l + r) as f64 * 0.5;
+                        l > 0 && r + 1 < frame.width && (l as f64..=r as f64).contains(&x)
+                            && (mid - chosen.x).abs() <= gap as f64 && (mid - x).abs() > rim
+                    })
+                }) {
+                    // Check the fitted column against the unprinted side.
+                    let far = if x < chosen.x { apex + gap } else { apex.saturating_sub(gap) };
+                    if (row..row + gap).all(|v| {
+                        let p = roof_pixel(apex, v);
+                        bg_dist(p, row_bg_bgr_at(frame, row_bg, v)) < bg_dist(p, roof_pixel(far, v))
+                    }) {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                    marker = None;
+                }
+            }
+            if let Some(dot) = marker {
                 chosen.y = dot.1;
                 if !separate && (selected.tip_isolated || dx > flank) {
                     // A surviving mark on a joined face cannot establish the lower half.
@@ -3908,25 +3934,40 @@ fn find_target(
         }
         return Ok(TargetSelection::Ambiguous);
     }
-    // A raised narrow platform exposes its cast shadow under both bottom
-    // edges. Wait for contact instead of aiming at the transient position.
+    // A lifted block exposes the ground shadow below its lower corner. On
+    // joined platforms two overlapping shadows multiply their attenuation.
     let center = chosen.x.round() as usize;
-    if diamond && chosen.dot.is_none() && bh > bw && center >= bx + gap && center + gap < bx + bw
-        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
-    {
+    let shared = (bx as f64..(bx + bw) as f64).contains(&piece.x);
+    let raised = if shared { axis_y - chosen.y > gap as f64 } else { bh > bw };
+    if diamond && chosen.dot.is_none() && raised && center >= bx + gap && center + gap < bx + bw {
         let edge = |x| {
             let bg = |y| row_bg_bgr_at(frame, row_bg, y);
-            let base = (chosen.y.round() as usize..by + bh)
-                .rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?;
+            let mix = |y| shadow_mix(pixel(x, y), bg(y));
+            let shade = |y, overlap| {
+                let (a, error) = mix(y);
+                let level = if overlap { a.sqrt() } else { a };
+                error <= 9. && (0.62..=0.78).contains(&level)
+            };
+            let mut rows = chosen.y.round() as usize..by + bh;
+            let base = if shared {
+                // A second block may continue below this one. Require the
+                // colored wall, overlap and single shadow to be contiguous.
+                let y = rows.find(|&v| shade(v, true))?;
+                if mix(y.checked_sub(2)?).1 <= 14.
+                    || !rows.skip_while(|&v| shade(v, true)).take(2).any(|v| shade(v, false))
+                {
+                    return None;
+                }
+                y - 1
+            } else {
+                rows.rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?
+            };
             // Leave one blended row at the lower edge.
             if base + 1 + gap >= by + bh {
                 return None;
             }
-            let shade = (base + 2..=base + 1 + gap).filter(|&y| {
-                let (alpha, orth) = shadow_mix(pixel(x, y), bg(y));
-                (0.62..=0.78).contains(&alpha) && orth <= 9.
-            }).count();
-            Some((base, shade))
+            let count = (base + 2..=base + 1 + gap).filter(|&y| shade(y, shared)).count();
+            Some((base, count))
         };
         let samples = [center - gap, center, center + gap].map(edge);
         if let [Some((l, left)), Some((c, middle)), Some((r, right))] = samples {
