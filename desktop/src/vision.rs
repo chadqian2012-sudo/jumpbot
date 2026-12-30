@@ -3983,6 +3983,49 @@ fn find_target(
     })
 }
 
+fn ring_tint(p: [u8; 3], bg: [u8; 3]) -> bool {
+    let span = bg_dist(bg, [255; 3]);
+    let lift = bg_dist(p, bg);
+    lift > 2 && lift < span && 8 * lift >= span
+        && p.into_iter().zip(bg).all(|(v, b)| {
+            v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
+        })
+}
+
+// A white pulse can join the pawn to a second face and truncate its fitted edges.
+// Look for a curved band of brightened sky on the unobstructed side of the pawn.
+fn visible_ring(frame: &Frame, row_bg: &[u8], piece: &Piece, target_x: f64, gap: usize) -> bool {
+    let x = piece.x.round() as usize;
+    let y = piece.y.round() as usize;
+    if x >= frame.width || y < gap || y + gap >= frame.height {
+        return false;
+    }
+    let left = target_x > piece.x;
+    let reach = if left { x + 1 } else { frame.width - x };
+    let band = |row| {
+        let bg = row_bg_bgr_at(frame, row_bg, row);
+        let pixel = |d| frame.bgr.as_chunks::<3>().0[row * frame.width + if left { x - d } else { x + d }];
+        let sky = |d| bg_dist(pixel(d), bg) <= 2;
+        let mut n = 0;
+        for d in (1..reach).rev() {
+            if ring_tint(pixel(d), bg) {
+                n += 1;
+            } else {
+                // Each edge may have one antialiased pixel.
+                let far = d + n + 1;
+                if n >= gap && far + 1 < reach && (sky(d) || sky(d - 1)) && (sky(far) || sky(far + 1)) {
+                    return Some((d, far));
+                }
+                n = 0;
+            }
+        }
+        None
+    };
+    band(y - gap).zip(band(y + gap)).is_some_and(|((a, b), (c, d))| {
+        a >= c && b >= d && (a, b) != (c, d) && a - c <= gap && b - d <= gap
+    })
+}
+
 /// R4 (D1): Pre-jump combo ripple ring dissipation score in [0.0, 1.0].
 #[allow(dead_code)]
 pub(crate) fn ripple_ring_score(
@@ -4071,12 +4114,7 @@ pub(crate) fn ripple_ring_score(
             });
             // A wide, translucent ring mixes the local sky with white. Check
             // the same opacity in all channels and a return to sky on this ray.
-            let span = bg_dist(bg, [255; 3]);
-            let lift = bg_dist(p, bg);
-            let glow = !bright && lift > 2 && lift < span && 8 * lift >= span
-                && p.into_iter().zip(bg).all(|(v, b)| {
-                    v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
-                })
+            let glow = !bright && ring_tint(p, bg)
                 && [rx - rx / 3., rx + rx / 3.].into_iter().any(|r| {
                     radial(r).is_some_and(|(q, sky)| bg_dist(q, sky) <= 2)
                 });
@@ -4663,7 +4701,12 @@ impl Vision {
             // raw surface around the final point, including marked and bonus tiles.
             if d.target.as_ref().is_some_and(|b| {
                 let axis_y = p.y - (b.x - p.x).abs() * self.cfg.f("axis_slope");
+                // A recovered marker or a special platform can resolve the fit despite the ring.
                 !landing_supported(frame, row_bg, b, axis_y)
+                    || (b.dot.is_none() && diag.top_face_model == "diamond"
+                        && axis_y - b.y > self.cfg.f("target_consistency_px")
+                        && (b.bbox[0] as f64..(b.bbox[0] + b.bbox[2]) as f64).contains(&p.x)
+                        && visible_ring(frame, row_bg, p, b.x, scaled_topface_gap(frame.width)))
             }) {
                 d.target = None;
                 d.ambiguous_target = true;
