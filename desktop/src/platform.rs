@@ -110,7 +110,7 @@ fn title(hwnd: HWND) -> String {
     }
 }
 
-fn pid(hwnd: HWND) -> u32 {
+pub(crate) fn pid(hwnd: HWND) -> u32 {
     let mut id = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut id) };
     id
