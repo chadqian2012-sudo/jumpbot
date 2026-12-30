@@ -1217,18 +1217,14 @@ fn build_diag_report(
     });
     let p1 = after_det.and_then(|d| d.piece.as_ref());
     let closed_loop_diag = closed_loop.map(|cl| {
-        let (c1_x, c1_y) = before_det
-            .target
-            .as_ref()
-            .map(|t0| (Some(t0.x + cl.cam_shift.0), Some(t0.y + cl.cam_shift.1)))
-            .unwrap_or((None, None));
+        let center = before_det.target.as_ref().filter(|_| cl.reg_trusted);
         ClosedLoopDiag {
             along_err_px: cl.along_err,
             cross_err_px: cl.cross_err,
             reg_trusted: cl.reg_trusted,
             method: cl.method.to_owned(),
-            c1_x,
-            c1_y,
+            c1_x: center.map(|t| t.x + cl.cam_shift.0),
+            c1_y: center.map(|t| t.y + cl.cam_shift.1),
             p1_x: p1.map(|p| p.x),
             p1_y: p1.map(|p| p.y),
             p1_foot_bottom_y: p1.map(foot_bottom),
@@ -1415,7 +1411,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             records.resync(None);
             // A different window or process cannot inherit the previous board's measurements.
             (calibrator, residual_agent) = new_models();
-            if adaptive {
+            if o.calibrate {
+                calibration.clear();
+                (band, first_sample, first_attempt) = (0, 0, records.index);
+            }
+            if adaptive || o.calibrate {
                 (k, best_k, longest, alive, death_streak) = (base, base, 0, 0, 0);
             }
         }
