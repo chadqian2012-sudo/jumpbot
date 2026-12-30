@@ -2704,50 +2704,57 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
     let solid = |x, y| bg_dist(pixels[y * frame.width + x], row_bg_bgr_at(frame, row_bg, y)) > 6;
     // A broken marker can leave a valid-looking fitted point on its rim.
     // Reject an enclosed opening between the fitted and projected centers.
-    if b.dot.is_none() {
-        let reach = 3 * gap;
-        let axis = axis_y.round() as usize;
-        let inset = reach.min((b.top_width * 0.25).round() as usize);
-        let left = cx.saturating_sub(inset).max(reach);
-        let right = (cx + inset + 1).min(frame.width.saturating_sub(reach));
-        let dy = 2 * gap;
-        let top = cy.min(axis).saturating_sub(gap).max(dy);
-        let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
-        let sky = |x: usize, y: usize| {
-            let p = pixels[y * frame.width + x];
-            matches_background(frame, row_bg, y, |bg| {
-                if x.abs_diff(cx) > r {
-                    return bg_dist(p, bg) <= 2;
-                }
-                // White edges can brighten a gap during resizing. Limit
-                // darkening to the same tolerance as a change in hue.
-                let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
-                delta.sort_unstable();
-                if delta[1] <= 8 {
-                    return delta[2].max(0) - delta[0] <= 6;
-                }
-                // A slit can straddle two rows after scaling. Both must be
-                // closer to the background than to the surrounding bright disc.
-                let dip = |&c: &usize| {
-                    let edge = |yy: usize| pixels[yy * frame.width + x][c];
-                    let rim = edge(y - 2).min(edge(y + 2));
-                    let pair = p[c].max(edge(y - 1).min(edge(y + 1)));
-                    2 * u16::from(pair) < u16::from(rim) + u16::from(bg[c])
-                };
-                delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
-            })
-        };
-        for y in top..end {
-            if (left..right).any(|x| {
-                // A split spanning the whole face leaves only the lower
-                // fragment in the box. Check the projected center above it.
-                let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
-                sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
-                    && solid(x, y - dy) && solid(x, y + dy)
-                    && (sky(x + 1, y) || sky(x, y + 1))
-            }) {
-                return false;
+    let reach = 3 * gap;
+    let (axis, inset) = if b.dot.is_some() {
+        // A visible fragment localizes the search but cannot fill a break in the ink.
+        (cy, r)
+    } else {
+        (axis_y.round() as usize, reach.min((b.top_width * 0.25).round() as usize))
+    };
+    let left = cx.saturating_sub(inset).max(reach);
+    let right = (cx + inset + 1).min(frame.width.saturating_sub(reach));
+    let dy = 2 * gap;
+    let top = cy.min(axis).saturating_sub(gap).max(dy);
+    let end = (cy.max(axis) + gap + 1).min(frame.height.saturating_sub(dy));
+    let sky = |x: usize, y: usize| {
+        let p = pixels[y * frame.width + x];
+        matches_background(frame, row_bg, y, |bg| {
+            if b.dot.is_some() || x.abs_diff(cx) > r {
+                // A blended rim may match the sky. A break through the mark
+                // has matching foreground on both sides of the missing row.
+                return bg_dist(p, bg) <= 2 && (b.dot.is_none() || (
+                    solid(x, y - 1) && bg_dist(pixels[(y - 1) * frame.width + x],
+                                                pixels[(y + 1) * frame.width + x]) <= 2
+                ));
             }
+            // White edges can brighten a gap during resizing. Limit
+            // darkening to the same tolerance as a change in hue.
+            let mut delta = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(bg[c]));
+            delta.sort_unstable();
+            if delta[1] <= 8 {
+                return delta[2].max(0) - delta[0] <= 6;
+            }
+            // A slit can straddle two rows after scaling. Both must be
+            // closer to the background than to the surrounding bright disc.
+            let dip = |&c: &usize| {
+                let edge = |yy: usize| pixels[yy * frame.width + x][c];
+                let rim = edge(y - 2).min(edge(y + 2));
+                let pair = p[c].max(edge(y - 1).min(edge(y + 1)));
+                2 * u16::from(pair) < u16::from(rim) + u16::from(bg[c])
+            };
+            delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
+        })
+    };
+    for y in top..end {
+        if (left..right).any(|x| {
+            // A split spanning the whole face leaves only the lower
+            // fragment in the box. Check the projected center above it.
+            let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
+            sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
+                && solid(x, y - dy) && solid(x, y + dy)
+                && (sky(x + 1, y) || sky(x, y + 1))
+        }) {
+            return false;
         }
     }
     // Check the columns straddling a subpixel center. Resizing can shrink a
