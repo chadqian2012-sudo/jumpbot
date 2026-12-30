@@ -315,8 +315,8 @@ impl Game<'_> {
         let raw = self.capturer.reference_frame(w, pending)?;
         // Read the desktop again after PrintWindow; the overlay may have moved.
         let mut temp = Frame::default();
-        let visible = [&mut self.raw_scratch, &mut self.frame_scratch]
-            .into_iter()
+        let mut free = [&mut self.raw_scratch, &mut self.frame_scratch].into_iter();
+        let visible = free
             .find(|f| f.bgr.capacity() >= w.width() * w.height() * 3)
             .unwrap_or(&mut temp);
         if !matches!(self.capturer.capture_into(w, self.mode, visible), Ok(true)) {
@@ -324,10 +324,10 @@ impl Game<'_> {
         }
         let [wx, wy, _, _] = w.client_rect;
         self.vision.reset_prior();
-        let owner =
-            hidden_piece_in_frames(self.vision, self.c, raw, visible, scratch, |[l, t, r, b]| {
-                w.overlap([wx + l, wy + t, wx + r, wy + b])
-            });
+        let owner = hidden_piece_in_frames(
+            self.vision, self.c, raw, visible, free.next(), scratch,
+            |[l, t, r, b]| w.overlap([wx + l, wy + t, wx + r, wy + b]),
+        );
         self.vision.reset_prior();
         let owner = owner?;
         (w.still_current().ok()? && w.is_foreground()).then_some(owner)
@@ -542,13 +542,6 @@ impl Game<'_> {
             outcome.error = None;
             let frame = outcome.frame.insert(frame);
             frame.motion_sample_into(self.c, &mut curr_sample)?;
-            let mean_diff = |a: &[u8], b: &[u8]| {
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| a.abs_diff(*b) as u64)
-                    .sum::<u64>() as f64
-                    / a.len().max(1) as f64
-            };
             departed =
                 departed || mean_diff(&reference, &curr_sample) > self.c.f("settle_diff_threshold");
             let diff = if has_prev {
@@ -632,7 +625,8 @@ impl Game<'_> {
                         break;
                     }
                     Some(LandingReadout::Board(Some(score))) => {
-                        outcome.settled &= outcome.score == Some(score);
+                        outcome.settled = outcome.settled && outcome.score == Some(score)
+                            && same_board(outcome.frame.as_ref(), &reread, self.c);
                         outcome.score = Some(score);
                     }
                     Some(_) => outcome.settled = false,
@@ -755,6 +749,27 @@ impl Default for Landing {
     }
 }
 
+fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f64
+        / a.len().max(1) as f64
+}
+
+// An unchanged score cannot establish that the retained pawn and board are still there.
+fn same_board(old: Option<&Frame>, new: &Frame, cfg: &Config) -> bool {
+    let Some(old) = old else { return false };
+    if (old.width, old.height) != (new.width, new.height) {
+        return false;
+    }
+    let stride = new.width * 3;
+    let start = (cfg.at("score_roi", 3) * new.height as f64).ceil() as usize;
+    let tolerance = cfg.f("settle_diff_threshold");
+    // Whole-frame averages can hide a moving pawn. Test individual rows below the score.
+    old.bgr.chunks_exact(stride).zip(new.bgr.chunks_exact(stride))
+        .skip(start)
+        .step_by(crate::vision::scaled_topface_gap(new.width))
+        .all(|(a, b)| a == b || mean_diff(a, b) < tolerance)
+}
+
 fn settled_aim_seed(
     vision: &mut Vision,
     landed: &mut Landing,
@@ -787,14 +802,20 @@ fn hidden_piece_in_frames(
     cfg: &Config,
     mut game: Frame,
     visible: &Frame,
+    spare: Option<&mut Frame>,
     detection: &mut Detection,
     covering: impl FnOnce([i32; 4]) -> Option<Overlay>,
 ) -> Option<Overlay> {
     if !visible.valid() || (game.width, game.height) != (visible.width, visible.height) {
         return None;
     }
-    let (normalized, rows) = game.resized_for_recognition(cfg).ok()?;
-    let reference = normalized.as_ref().unwrap_or(&game);
+    let mut temp = Frame::default();
+    let bytes = (cfg.i("window_ref_width") * cfg.i("window_ref_height") * 3) as usize;
+    let scaled = spare.filter(|f| f.bgr.capacity() >= bytes).unwrap_or(&mut temp);
+    let (resized, rows) = game
+        .resized_for_recognition_into(cfg, &mut Frame::default(), scaled)
+        .ok()?;
+    let reference = if resized { &*scaled } else { &game };
     vision
         .detect_frame_into(reference, false, rows.outline_cleaned(), detection)
         .ok()?;
@@ -820,13 +841,12 @@ fn hidden_piece_in_frames(
         return None;
     }
     vision.reset_prior();
-    let mut scaled = normalized.unwrap_or_default();
     // The raw comparison is complete. Reuse its same-size storage for any visible border.
     let (resized, vis_rows) = visible
-        .resized_for_recognition_into(cfg, &mut game, &mut scaled)
+        .resized_for_recognition_into(cfg, &mut game, scaled)
         .ok()?;
     drop(game);
-    let screen = if resized { &scaled } else { visible };
+    let screen = if resized { &*scaled } else { visible };
     vision
         .detect_frame_into(screen, false, vis_rows.outline_cleaned(), detection)
         .ok()?;
@@ -1078,7 +1098,7 @@ fn evaluate_confirm_gate(
 
 pub(crate) enum DwellPoll {
     Score(Option<i32>),
-    Unclear,
+    Changed(Option<i32>),
     Dead(Frame),
     Stop,
 }
@@ -1139,18 +1159,15 @@ pub(crate) fn run_bonus_dwell(
                 *landed_settled = false;
                 break;
             }
-            DwellPoll::Unclear => {
-                *landed_settled = false;
-                reading = None;
-            }
             DwellPoll::Dead(dead_frame) => {
                 *landed_result = "dead";
                 *landed_settled = false;
                 *landed_score = None;
                 return (None, Some(dead_frame));
             }
-            DwellPoll::Score(sample) => {
-                *landed_settled &= sample.is_some() && sample == reading;
+            DwellPoll::Score(sample) if sample.is_some() && sample == reading => {}
+            DwellPoll::Score(sample) | DwellPoll::Changed(sample) => {
+                *landed_settled = false;
                 reading = sample;
             }
         }
@@ -1714,16 +1731,10 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             continue;
         }
         let dir = JumpDir::from_points(aim.piece.0, aim.target.0);
-        let (dist, phys_hold) =
-            if !o.calibrate && !o.bias_sweep && (calibrator.local_timing || calibrator.params(dir).promoted) {
-                (d_eff, calibrator.predict_jump(dir, d_eff, cross_vec))
-            } else {
-                timing.distance_and_hold(t, d_eff, ema)
-            };
-        let phys_hold_clamped = phys_hold.clamp(
-            cfg.f("press_duration_min_ms"),
-            cfg.f("press_duration_max_ms"),
-        );
+        let (dist, phys_hold_clamped) = timing.with_prediction(t, d_eff, ema, |distance| {
+            (!o.calibrate && !o.bias_sweep && (calibrator.local_timing || calibrator.params(dir).promoted))
+                .then(|| calibrator.predict_jump(dir, distance, cross_vec))
+        });
         let expected_bonus = game.vision.last_target_bonus_points();
         let before_diag = game.vision.last_target_diag().cloned();
         let scale_x = (f.width as f64 / 553.0).max(1e-6);
@@ -1916,8 +1927,11 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                     Some(LandingReadout::Dead) => {
                         DwellPoll::Dead(std::mem::take(&mut dwell_reread))
                     }
-                    Some(LandingReadout::Board(score)) => DwellPoll::Score(score),
-                    Some(LandingReadout::Unclear) => DwellPoll::Unclear,
+                    Some(LandingReadout::Board(score)) if same_board(landed.frame.as_ref(), &dwell_reread, cfg) => {
+                        DwellPoll::Score(score)
+                    }
+                    Some(LandingReadout::Board(score)) => DwellPoll::Changed(score),
+                    Some(LandingReadout::Unclear) => DwellPoll::Score(None),
                     None => DwellPoll::Stop,
                 }
             },
@@ -1973,6 +1987,8 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
                 k = best_k;
                 death_streak = 0
             }
+        } else if o.calibrate && landed.result == "unknown" {
+            alive = 0;
         }
         if let Some(score) = takeoff_score.filter(|_| landed.result == "dead") {
             game.replays.entry(instance).or_default().finished = Some(FinishedBoard {
@@ -2245,7 +2261,7 @@ mod tests {
         let mut scratch = Detection::default();
         let mut check = |screen: &Frame, pid| {
             vision.reset_prior();
-            hidden_piece_in_frames(&mut vision, &cfg, game.clone(), screen, &mut scratch, |bounds| {
+            hidden_piece_in_frames(&mut vision, &cfg, game.clone(), screen, None, &mut scratch, |bounds| {
                 assert_eq!(bounds, [x, y, x + w, y + h]);
                 pid
             })

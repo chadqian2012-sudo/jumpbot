@@ -250,7 +250,17 @@ impl<'a> JumpTiming<'a> {
         )
     }
 
-    pub(crate) fn distance_and_hold(&self, t: &Block, mut distance: f64, ema: f64) -> (f64, f64) {
+    fn distance_and_hold(&self, t: &Block, distance: f64, ema: f64) -> (f64, f64) {
+        self.with_prediction(t, distance, ema, |_| None)
+    }
+
+    pub(crate) fn with_prediction(
+        &self,
+        t: &Block,
+        mut distance: f64,
+        ema: f64,
+        predict: impl FnOnce(f64) -> Option<f64>,
+    ) -> (f64, f64) {
         let cfg = self.cfg;
         if cfg.f("low_ratio_trim_ratio") > 0.
             && t.top_width < cfg.f("low_ratio_gate") * f64::from(t.bbox[2])
@@ -258,13 +268,17 @@ impl<'a> JumpTiming<'a> {
             distance *= 1. - cfg.f("low_ratio_trim_ratio");
         }
         distance *= 1. + self.bias_pct / 100.;
-        let mut hold = if !self.calibrate && cfg.f("transfer_a") > 0.01 {
+        // A learned estimate replaces the base formula, not the user's distance or time adjustments.
+        let model = predict(distance);
+        let mut hold = if let Some(prediction) = model {
+            prediction
+        } else if !self.calibrate && cfg.f("transfer_a") > 0.01 {
             (distance - cfg.f("transfer_c")) / cfg.f("transfer_a")
         } else {
             self.k * distance + cfg.f("b")
         };
         hold *= 1. + cfg.f("press_bias_ratio");
-        if !self.calibrate && cfg.f("gamma") > 0. {
+        if model.is_none() && !self.calibrate && cfg.f("gamma") > 0. {
             let trim = cfg.f("residual_trim_ratio");
             hold *= 1. + (-0.3 * ema).clamp(-trim, trim);
         }
@@ -1776,6 +1790,7 @@ mod tests {
         o.apply(&mut cfg).unwrap();
         let fixed = JumpTiming::initial(&cfg, &o);
         assert_eq!(fixed.distance_and_hold(target, 200., 1.), (187.5, 450.));
+        assert_eq!(fixed.with_prediction(target, 200., 1., |d| Some(2. * d)), (187.5, 468.75));
         o.no_adaptive = false;
         o.calibrate = true;
         o.apply(&mut cfg).unwrap();
