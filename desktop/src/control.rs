@@ -244,7 +244,9 @@ impl Controls {
         Ok(())
     }
     pub(crate) fn clock(&self) -> Duration {
-        let s = self.state();
+        self.clock_locked(&self.state())
+    }
+    pub(crate) fn clock_locked(&self, s: &State) -> Duration {
         let now = s.stopped_at.unwrap_or_else(Instant::now);
         now.saturating_duration_since(self.started)
             .saturating_sub(s.paused_for(now))

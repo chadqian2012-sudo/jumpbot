@@ -59,11 +59,21 @@ pub(crate) fn finish(
     let std_px = (squared_error / n).sqrt();
     let k = cfg.f("k");
     let implied_k = if a > 1e-6 { 1.0 / a } else { f64::INFINITY };
+    let saved_a = (a * 1e4).round_ties_even() / 1e4;
+    let tol = cfg.f("center_hit_tolerance_px");
     let credit = samples.len() >= 25
         && r2 >= 0.90
         && k > 0.0
         && (0.8..=1.25).contains(&(implied_k / k))
-        && lmax - lmin >= 150.0;
+        && lmax - lmin >= 150.0
+        && saved_a > 0.01
+        && (0.8..=1.25).contains(&(saved_a.recip() / k))
+        && std_px <= tol
+        && samples.iter().all(|&(t, l, _, _)| {
+            // Bound the change at t if this one jump were removed from the fit.
+            let h = n.recip() + (t - mean_t).powi(2) / tt;
+            residual(t, l).abs() * h < tol * (1.0 - h)
+        });
     eprintln!(
         "标定拟合 L = {a:.4} * t + {c:.1}，R²={r2:.4}，残差标准差 {std_px:.1} px，共 {} 个样本。",
         samples.len()
@@ -149,7 +159,7 @@ pub(crate) fn finish(
         crate::update_config(
             config_path,
             [
-                ("transfer_a", json!((a * 1e4).round_ties_even() / 1e4)),
+                ("transfer_a", json!(saved_a)),
                 ("transfer_c", json!((c * 1e2).round_ties_even() / 1e2)),
             ],
         )?;
@@ -201,6 +211,13 @@ mod tests {
                 assert!(csv.contains("200.0,68.0,72.0,2.500,0.0"));
             }
         }
+        // A single distant sample can determine the slope despite a near-perfect R².
+        let mut clustered: Vec<Sample> = (300..324)
+            .map(|t| (f64::from(t), 0.4 * f64::from(t) - 12.0, 110.0, 2.5))
+            .collect();
+        clustered.push((700.0, 298.0, 268.0, 2.5));
+        finish(&clustered, &cfg, &path, &logs, true)?;
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
         finish(&sample, &cfg, &path, &logs, true)?;
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(
