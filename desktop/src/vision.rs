@@ -3908,25 +3908,40 @@ fn find_target(
         }
         return Ok(TargetSelection::Ambiguous);
     }
-    // A raised narrow platform exposes its cast shadow under both bottom
-    // edges. Wait for contact instead of aiming at the transient position.
+    // A lifted block exposes the ground shadow below its lower corner. On
+    // joined platforms two overlapping shadows multiply their attenuation.
     let center = chosen.x.round() as usize;
-    if diamond && chosen.dot.is_none() && bh > bw && center >= bx + gap && center + gap < bx + bw
-        && !(bx as f64..(bx + bw) as f64).contains(&piece.x)
-    {
+    let shared = (bx as f64..(bx + bw) as f64).contains(&piece.x);
+    let raised = if shared { axis_y - chosen.y > gap as f64 } else { bh > bw };
+    if diamond && chosen.dot.is_none() && raised && center >= bx + gap && center + gap < bx + bw {
         let edge = |x| {
             let bg = |y| row_bg_bgr_at(frame, row_bg, y);
-            let base = (chosen.y.round() as usize..by + bh)
-                .rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?;
+            let mix = |y| shadow_mix(pixel(x, y), bg(y));
+            let shade = |y, overlap| {
+                let (a, error) = mix(y);
+                let level = if overlap { a.sqrt() } else { a };
+                error <= 9. && (0.62..=0.78).contains(&level)
+            };
+            let mut rows = chosen.y.round() as usize..by + bh;
+            let base = if shared {
+                // A second block may continue below this one. Require the
+                // colored wall, overlap and single shadow to be contiguous.
+                let y = rows.find(|&v| shade(v, true))?;
+                if mix(y.checked_sub(2)?).1 <= 14.
+                    || !rows.skip_while(|&v| shade(v, true)).take(2).any(|v| shade(v, false))
+                {
+                    return None;
+                }
+                y - 1
+            } else {
+                rows.rfind(|&y| solid_sidewall(pixel(x, y), bg(y)))?
+            };
             // Leave one blended row at the lower edge.
             if base + 1 + gap >= by + bh {
                 return None;
             }
-            let shade = (base + 2..=base + 1 + gap).filter(|&y| {
-                let (alpha, orth) = shadow_mix(pixel(x, y), bg(y));
-                (0.62..=0.78).contains(&alpha) && orth <= 9.
-            }).count();
-            Some((base, shade))
+            let count = (base + 2..=base + 1 + gap).filter(|&y| shade(y, shared)).count();
+            Some((base, count))
         };
         let samples = [center - gap, center, center + gap].map(edge);
         if let [Some((l, left)), Some((c, middle)), Some((r, right))] = samples {
