@@ -2745,14 +2745,32 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
             delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
         })
     };
+    // A resampled vertical slit retains two adjacent blends between the
+    // same surface and the sky. Check the mixing fraction in every channel.
+    let slit = |x: usize, y: usize| {
+        let row = &pixels[y * frame.width..][..frame.width];
+        let face = row[x - gap];
+        bg_dist(face, row[x + 1 + gap]) <= 6 && matches_background(frame, row_bg, y, |bg| {
+            let span = bg_dist(face, bg);
+            span > 18 && row[x..=x + 1].iter().all(|&p| {
+                let level = bg_dist(p, bg);
+                2 * level < span && (0..3).all(|c| {
+                    let delta = |v: u8| i32::from(v) - i32::from(bg[c]);
+                    (delta(p[c]) * span - delta(face[c]) * level).abs() <= 2 * span
+                })
+            })
+        })
+    };
     for y in top..end {
         if (left..right).any(|x| {
             // A split spanning the whole face leaves only the lower
             // fragment in the box. Check the projected center above it.
             let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
-            sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
+            ((sky(x, y) && (sky(x + 1, y) || sky(x, y + 1)))
+                || (b.dot.is_none() && x.abs_diff(cx) <= gap
+                    && (y - r..=y + r).all(|v| slit(x, v))))
+                && (split || (solid(x - reach, y) && solid(x + reach, y)))
                 && solid(x, y - dy) && solid(x, y + dy)
-                && (sky(x + 1, y) || sky(x, y + 1))
         }) {
             return false;
         }
@@ -3983,6 +4001,49 @@ fn find_target(
     })
 }
 
+fn ring_tint(p: [u8; 3], bg: [u8; 3]) -> bool {
+    let span = bg_dist(bg, [255; 3]);
+    let lift = bg_dist(p, bg);
+    lift > 2 && lift < span && 8 * lift >= span
+        && p.into_iter().zip(bg).all(|(v, b)| {
+            v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
+        })
+}
+
+// A white pulse can join the pawn to a second face and truncate its fitted edges.
+// Look for a curved band of brightened sky on the unobstructed side of the pawn.
+fn visible_ring(frame: &Frame, row_bg: &[u8], piece: &Piece, target_x: f64, gap: usize) -> bool {
+    let x = piece.x.round() as usize;
+    let y = piece.y.round() as usize;
+    if x >= frame.width || y < gap || y + gap >= frame.height {
+        return false;
+    }
+    let left = target_x > piece.x;
+    let reach = if left { x + 1 } else { frame.width - x };
+    let band = |row| {
+        let bg = row_bg_bgr_at(frame, row_bg, row);
+        let pixel = |d| frame.bgr.as_chunks::<3>().0[row * frame.width + if left { x - d } else { x + d }];
+        let sky = |d| bg_dist(pixel(d), bg) <= 2;
+        let mut n = 0;
+        for d in (1..reach).rev() {
+            if ring_tint(pixel(d), bg) {
+                n += 1;
+            } else {
+                // Each edge may have one antialiased pixel.
+                let far = d + n + 1;
+                if n >= gap && far + 1 < reach && (sky(d) || sky(d - 1)) && (sky(far) || sky(far + 1)) {
+                    return Some((d, far));
+                }
+                n = 0;
+            }
+        }
+        None
+    };
+    band(y - gap).zip(band(y + gap)).is_some_and(|((a, b), (c, d))| {
+        a >= c && b >= d && (a, b) != (c, d) && a - c <= gap && b - d <= gap
+    })
+}
+
 /// R4 (D1): Pre-jump combo ripple ring dissipation score in [0.0, 1.0].
 #[allow(dead_code)]
 pub(crate) fn ripple_ring_score(
@@ -4071,12 +4132,7 @@ pub(crate) fn ripple_ring_score(
             });
             // A wide, translucent ring mixes the local sky with white. Check
             // the same opacity in all channels and a return to sky on this ray.
-            let span = bg_dist(bg, [255; 3]);
-            let lift = bg_dist(p, bg);
-            let glow = !bright && lift > 2 && lift < span && 8 * lift >= span
-                && p.into_iter().zip(bg).all(|(v, b)| {
-                    v > b && (i32::from(v - b) * span - i32::from(255 - b) * lift).abs() <= 2 * span
-                })
+            let glow = !bright && ring_tint(p, bg)
                 && [rx - rx / 3., rx + rx / 3.].into_iter().any(|r| {
                     radial(r).is_some_and(|(q, sky)| bg_dist(q, sky) <= 2)
                 });
@@ -4663,7 +4719,12 @@ impl Vision {
             // raw surface around the final point, including marked and bonus tiles.
             if d.target.as_ref().is_some_and(|b| {
                 let axis_y = p.y - (b.x - p.x).abs() * self.cfg.f("axis_slope");
+                // A recovered marker or a special platform can resolve the fit despite the ring.
                 !landing_supported(frame, row_bg, b, axis_y)
+                    || (b.dot.is_none() && diag.top_face_model == "diamond"
+                        && axis_y - b.y > self.cfg.f("target_consistency_px")
+                        && (b.bbox[0] as f64..(b.bbox[0] + b.bbox[2]) as f64).contains(&p.x)
+                        && visible_ring(frame, row_bg, p, b.x, scaled_topface_gap(frame.width)))
             }) {
                 d.target = None;
                 d.ambiguous_target = true;
