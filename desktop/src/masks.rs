@@ -1,4 +1,4 @@
-use crate::{Config, Frame};
+use crate::{screen::WorkPool, Config, Frame};
 use std::{
     mem::MaybeUninit,
     sync::{
@@ -12,13 +12,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn cached_workers() -> usize {
+fn cached_pool(pool: &mut Option<Arc<WorkPool>>) -> Option<&Arc<WorkPool>> {
     static WORKERS: OnceLock<usize> = OnceLock::new();
-    *WORKERS.get_or_init(|| {
+    let workers = *WORKERS.get_or_init(|| {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get().min(4))
             .saturating_sub(1)
-    })
+    });
+    if workers == 0 {
+        return None;
+    }
+    Some(pool.get_or_insert_with(|| Arc::new(WorkPool::new(workers))))
+}
+
+fn mask_pool(
+    pool: &mut Option<Arc<WorkPool>>,
+    width: usize,
+    rows: [usize; 2],
+) -> Option<&WorkPool> {
+    if width.saturating_mul(rows[1].saturating_sub(rows[0])) < 262_144 {
+        return None;
+    }
+    cached_pool(pool).map(Arc::as_ref)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -239,7 +254,7 @@ fn cpu_with_pool_into(
     table: &Tables,
     rows: [usize; 2],
     simd: bool,
-    pool: Option<&crate::screen::WorkPool>,
+    pool: Option<&WorkPool>,
     piece_out: &mut Vec<u8>,
     block_out: &mut Vec<u8>,
 ) {
@@ -367,7 +382,7 @@ fn cpu_with_pool(
     table: &Tables,
     rows: [usize; 2],
     simd: bool,
-    pool: Option<&crate::screen::WorkPool>,
+    pool: Option<&WorkPool>,
 ) -> Pair {
     let mut pair = Pair::default();
     cpu_with_pool_into(frame, [0, 0], bg, table, rows, simd, pool, &mut pair.0, &mut pair.1);
@@ -402,7 +417,7 @@ pub struct Masks {
     last: &'static str,
     left: Vec<f32>,
     right: Vec<f32>,
-    pool: Option<Arc<crate::screen::WorkPool>>,
+    pool: Option<Arc<WorkPool>>,
     #[cfg(any(feature = "cuda", feature = "opencl"))]
     gpu: GpuSelection,
 }
@@ -486,18 +501,11 @@ impl Masks {
         self.last
     }
 
-    pub(crate) fn shared_pool(&mut self) -> Option<Arc<crate::screen::WorkPool>> {
-        let workers = cached_workers();
-        if workers == 0 {
-            return None;
-        }
-        Some(Arc::clone(
-            self.pool
-                .get_or_insert_with(|| Arc::new(crate::screen::WorkPool::new(workers))),
-        ))
+    pub(crate) fn shared_pool(&mut self) -> Option<Arc<WorkPool>> {
+        cached_pool(&mut self.pool).cloned()
     }
 
-    pub(crate) fn set_shared_pool(&mut self, pool: Option<Arc<crate::screen::WorkPool>>) {
+    pub(crate) fn set_shared_pool(&mut self, pool: Option<Arc<WorkPool>>) {
         if self.pool.is_none() {
             self.pool = pool;
         }
@@ -527,7 +535,7 @@ impl Masks {
         bg: &mut Vec<u8>,
         piece: &mut Vec<u8>,
         block: &mut Vec<u8>,
-    ) -> Option<Pair> {
+    ) -> bool {
         if self.gpu.devices.is_none() {
             let mut devices = Vec::new();
             if self.gpu.cuda && matches!(self.mode, Mode::Auto | Mode::Cuda) {
@@ -545,24 +553,14 @@ impl Masks {
         self.gpu.samples.clear();
         let devices = self.gpu.devices.as_mut().unwrap();
         if devices.is_empty() {
-            return None;
+            return false;
         }
         background_into(f, &mut self.left, &mut self.right, bg);
         // Only the scalar reference may borrow the outputs. Each device validates into fresh masks.
         cpu_with_pool_into(f, [0, 0], bg, &self.table, rows, false, None, piece, block);
         let mut limit_ms = f64::INFINITY;
         if self.mode == Mode::Auto {
-            let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
-            let pool_min = 262_144;
-            let workers = cached_workers();
-            if workers > 0 && active_px >= pool_min && self.pool.is_none() {
-                self.pool = Some(Arc::new(crate::screen::WorkPool::new(workers)));
-            }
-            let pool = if workers > 0 && active_px >= pool_min {
-                self.pool.as_deref()
-            } else {
-                None
-            };
+            let pool = mask_pool(&mut self.pool, f.width, rows);
             self.gpu.cpu_ms = benchmark(|| {
                 Ok(cpu_with_pool(
                     f,
@@ -606,10 +604,9 @@ impl Masks {
         if let Some(pair) = validated {
             self.gpu.chosen = Some(0);
             self.last = devices[0].kind();
-            return Some(pair);
+            (*piece, *block) = pair;
+            return true;
         }
-        piece.clear();
-        block.clear();
         self.gpu.chosen = fastest_device(devices, limit_ms);
         if self.mode == Mode::Auto {
             let selected = self
@@ -618,8 +615,14 @@ impl Masks {
                 .map(|i| devices[i].name.as_str())
                 .unwrap_or(if self.simd { "SIMD" } else { "CPU" });
             eprintln!("Auto selected {selected}");
+            if self.gpu.chosen.is_none() {
+                self.last = if self.simd { "simd" } else { "cpu" };
+                return true;
+            }
         }
-        None
+        piece.clear();
+        block.clear();
+        false
     }
 
     pub fn compute(&mut self, f: &Frame) -> Result<(Pair, Vec<u8>), String> {
@@ -651,11 +654,8 @@ impl Masks {
         let selected = {
             let selecting = self.selects_gpu_this_frame();
             self.gpu.calls = self.gpu.calls.wrapping_add(1);
-            if selecting {
-                if let Some(pair) = self.select(f, rows, bg, piece_out, block_out) {
-                    (*piece_out, *block_out) = pair;
-                    return Ok(());
-                }
+            if selecting && self.select(f, rows, bg, piece_out, block_out) {
+                return Ok(());
             }
             self.gpu
                 .chosen
@@ -707,17 +707,7 @@ impl Masks {
             eprintln!("{requested} 未能执行本帧，已回退到 CPU。");
         }
         self.last = if self.simd { "simd" } else { "cpu" };
-        let active_px = f.width.saturating_mul(rows[1].saturating_sub(rows[0]));
-        let pool_min = 262_144;
-        let workers = cached_workers();
-        if workers > 0 && active_px >= pool_min && self.pool.is_none() {
-            self.pool = Some(Arc::new(crate::screen::WorkPool::new(workers)));
-        }
-        let pool = if workers > 0 && active_px >= pool_min {
-            self.pool.as_deref()
-        } else {
-            None
-        };
+        let pool = mask_pool(&mut self.pool, f.width, rows);
         cpu_with_pool_into(
             f,
             tb_outline,
