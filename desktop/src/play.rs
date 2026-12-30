@@ -444,6 +444,10 @@ impl Game<'_> {
         g: u64,
         in_time: impl Fn() -> bool,
     ) -> Option<LandingReadout> {
+        // Screen capture is synchronous and never polls the cancellation callback.
+        if !in_time() {
+            return None;
+        }
         let readout = match self
             .recognition_frame_into(w, frame, |ctl| in_time() && ctl.guard(g, true).is_ok())
         {
@@ -613,11 +617,8 @@ impl Game<'_> {
                 if self.ctl.guard(g, true).is_err() {
                     break;
                 }
-                let mut delay = ms(delay);
-                if self.mode == CaptureMode::PrintWindow {
-                    delay = delay.min(deadline.saturating_sub(start.elapsed()));
-                }
-                self.ctl.sleep(g, delay);
+                let deadline = deadline.min(start.elapsed().saturating_add(self.retry_budget()));
+                self.ctl.sleep(g, ms(delay).min(deadline.saturating_sub(start.elapsed())));
                 if self.ctl.guard(g, true).is_err() {
                     break;
                 }
