@@ -2745,14 +2745,32 @@ fn landing_supported(frame: &Frame, row_bg: &[u8], b: &Block, axis_y: f64) -> bo
             delta[2] <= 2 * delta[0] && (0..3).filter(dip).count() >= 2
         })
     };
+    // A resampled vertical slit retains two adjacent blends between the
+    // same surface and the sky. Check the mixing fraction in every channel.
+    let slit = |x: usize, y: usize| {
+        let row = &pixels[y * frame.width..][..frame.width];
+        let face = row[x - gap];
+        bg_dist(face, row[x + 1 + gap]) <= 6 && matches_background(frame, row_bg, y, |bg| {
+            let span = bg_dist(face, bg);
+            span > 18 && row[x..=x + 1].iter().all(|&p| {
+                let level = bg_dist(p, bg);
+                2 * level < span && (0..3).all(|c| {
+                    let delta = |v: u8| i32::from(v) - i32::from(bg[c]);
+                    (delta(p[c]) * span - delta(face[c]) * level).abs() <= 2 * span
+                })
+            })
+        })
+    };
     for y in top..end {
         if (left..right).any(|x| {
             // A split spanning the whole face leaves only the lower
             // fragment in the box. Check the projected center above it.
             let split = x == cx && axis_y < b.top_y && y + 1 >= axis && (y as f64) < b.top_y;
-            sky(x, y) && (split || (solid(x - reach, y) && solid(x + reach, y)))
+            ((sky(x, y) && (sky(x + 1, y) || sky(x, y + 1)))
+                || (b.dot.is_none() && x.abs_diff(cx) <= gap
+                    && (y - r..=y + r).all(|v| slit(x, v))))
+                && (split || (solid(x - reach, y) && solid(x + reach, y)))
                 && solid(x, y - dy) && solid(x, y + dy)
-                && (sky(x + 1, y) || sky(x, y + 1))
         }) {
             return false;
         }
