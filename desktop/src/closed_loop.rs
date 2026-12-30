@@ -605,7 +605,7 @@ fn gray(p: &[u8; 3]) -> f32 {
 }
 
 // The camera search uses offsets and target tracking uses absolute coordinates.
-// Keep the same row-major tie breaking and refine only the winning peak.
+// Retain the first tied location and the extent of all its peers.
 fn locate_peak<const LANES: usize>(
     x: isize,
     y: isize,
@@ -614,27 +614,51 @@ fn locate_peak<const LANES: usize>(
     pool: Option<&WorkPool>,
     score: impl Fn(isize, isize) -> [f64; LANES] + Sync,
 ) -> Option<(f64, f64, f64)> {
-    // Equal peaks keep their first location and the extent of their tied samples.
-    type Peak = (isize, isize, f64, [isize; 3]);
+    type Peak = (isize, isize, f64, [isize; 4]);
+    let single = |i, j, z| (i, j, z, [i, i, j, j]);
+    let separate = |[l, r, t, b]: [isize; 4]| r - l > 4 || b - t > 4;
     let merge = |a: Peak, b: Peak| {
         if b.2 > a.2 {
             b
         } else if b.2 == a.2 {
-            (a.0, a.1, a.2, [a.3[0].min(b.3[0]), a.3[1].max(b.3[1]), b.3[2]])
+            let [l, r, t, d] = a.3;
+            (a.0, a.1, a.2, [l.min(b.3[0]), r.max(b.3[1]), t.min(b.3[2]), d.max(b.3[3])])
         } else {
             a
         }
     };
-    let search = |cx: isize, cy: isize, r: isize, step: usize, rows: std::ops::Range<usize>| {
-        let mut best = (cx, cy, 0., [cx, cx, cy]);
-        let count = if step == 2 { LANES } else { 1 };
+    let fine = |cx: isize, cy: isize| {
+        let mut best = single(cx, cy, -1.);
+        for j in cy - 2..=cy + 2 {
+            let values = if LANES >= 3 {
+                let a = score(cx - 2, j);
+                let b = score(cx - 1, j);
+                [a[0], b[0], a[1], b[1], a[2]]
+            } else {
+                std::array::from_fn(|i| score(cx - 2 + i as isize, j)[0])
+            };
+            for (i, z) in (cx - 2..=cx + 2).zip(values) {
+                best = merge(best, single(i, j, z));
+            }
+        }
+        best
+    };
+    let search = |left: isize, right: isize, top: isize, rows: std::ops::Range<usize>, tied: Option<f64>| {
+        let mut best = single(left, top, 0.);
         for row in rows {
-            let j = cy - r + (row * step) as isize;
-            for i in (cx - r..=cx + r).step_by(step * count) {
-                for (k, z) in score(i, j).into_iter().take(count).enumerate() {
-                    let x = i + (k * step) as isize;
-                    if x <= cx + r && z >= best.2 {
-                        best = merge(best, (x, j, z, [x, x, j]));
+            let j = top + 2 * row as isize;
+            for i in (left..=right).step_by(2 * LANES) {
+                for (k, z) in score(i, j).into_iter().enumerate() {
+                    let col = i + 2 * k as isize;
+                    if col > right {
+                        break;
+                    }
+                    if let Some(value) = tied {
+                        if z == value {
+                            best = merge(best, fine(col, j));
+                        }
+                    } else if z >= best.2 {
+                        best = merge(best, single(col, j, z));
                     }
                 }
             }
@@ -642,38 +666,31 @@ fn locate_peak<const LANES: usize>(
         best
     };
     let rows = radius as usize + 1;
-    let (cx, cy, coarse, [left, right, bottom]) = if let Some(pool) = pool {
-        let mut peaks = [(x, y, 0., [x, x, y]); 4];
+    let scan = |band| search(x - radius, x + radius, y - radius, band, None);
+    let (cx, cy, coarse, bounds) = if let Some(pool) = pool {
+        let mut peaks = [single(x, y, 0.); 4];
         let n = pool.max_threads().min(peaks.len());
         pool.for_each_mut(&mut peaks[..n], |i, best| {
-            *best = search(x, y, radius, 2, band_range(i, n, rows));
+            *best = scan(band_range(i, n, rows));
         });
         peaks[1..n].iter().copied().fold(peaks[0], merge)
     } else {
-        search(x, y, radius, 2, 0..rows)
+        scan(0..rows)
     };
     if coarse < 0.50 {
         return None;
     }
-    let (x, y, peak) = if LANES >= 3 {
-        // Each lane advances by two pixels. Interleave the two parities in scan order.
-        let mut best = (cx, cy, -1.);
-        for j in cy - 2..=cy + 2 {
-            let a = score(cx - 2, j);
-            let b = score(cx - 1, j);
-            for (i, z) in (cx - 2..=cx + 2).zip([a[0], b[0], a[1], b[1], a[2]]) {
-                if z > best.2 {
-                    best = (i, j, z);
-                }
-            }
+    let (x, y, peak, bounds) = if bounds != [cx, cx, cy, cy] {
+        // Unit correlation cannot improve. Otherwise revisit only the tied region.
+        if coarse >= 1. && separate(bounds) {
+            return None;
         }
-        best
+        let [l, r, t, b] = bounds;
+        search(l, r, t, 0..(b - t) as usize / 2 + 1, Some(coarse))
     } else {
-        let (x, y, z, _) = search(cx, cy, 2, 1, 0..5);
-        (x, y, z)
+        fine(cx, cy)
     };
-    // Two tied peaks outside each other's refinement windows do not identify a shift.
-    if peak < min_score || (peak == coarse && (right - left > 4 || bottom - cy > 4)) {
+    if peak < min_score || separate(bounds) {
         return None;
     }
     let score = |x, y| score(x, y)[0];
@@ -1493,6 +1510,13 @@ mod tests {
         let pool = WorkPool::new(3);
         for threads in [None, Some(&pool)] {
             assert!(locate_peak(0, 0, 56, 0.75, threads, score).is_none());
+            // Two overlapping coarse neighborhoods can conceal distinct fine peaks.
+            let odd = |x, y| [match (x, y) {
+                (0, 0) | (4, 0) => 0.91,
+                (-1, 0) | (5, 0) => 0.97,
+                _ => 0.,
+            }];
+            assert!(locate_peak(0, 0, 56, 0.75, threads, odd).is_none());
         }
     }
 
