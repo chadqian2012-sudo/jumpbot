@@ -3743,7 +3743,7 @@ fn find_target(
                     marker_y = Some(roof_midpoint(apex, first as f64, bottom, ink, true));
                 }
             }
-            if let Some(dot) = find_target_dot(
+            let mut marker = find_target_dot(
                 frame,
                 &chosen,
                 Aim { piece: (piece.x, piece.y), target: (chosen.x, marker_y.unwrap_or(flank_y)) },
@@ -3758,7 +3758,33 @@ fn find_target(
                 if projected_only { None } else { Some(&valid) },
                 &projected_marker,
                 &mut diag.dot_candidates,
-            ) {
+            );
+            // An inset disc can sit off the apex. Reject a displaced print only
+            // when both spans below it put the platform center outside the ink.
+            let rim = 9.0 * scale_x + 1.0;
+            if let Some((x, y, _)) = marker.filter(|m| separate && !at_border && (m.0 - chosen.x).abs() > rim) {
+                let row = y.round() as usize;
+                let mut spans = Vec::new();
+                if row + 2 * gap < by + bh && [row + gap, row + 2 * gap].into_iter().all(|v| {
+                    segments_bridged(&block_mask[v * frame.width..][..frame.width], gap, &mut spans);
+                    spans.iter().any(|&(l, r)| {
+                        let mid = (l + r) as f64 * 0.5;
+                        l > 0 && r + 1 < frame.width && (l as f64..=r as f64).contains(&x)
+                            && (mid - chosen.x).abs() <= gap as f64 && (mid - x).abs() > rim
+                    })
+                }) {
+                    // Check the fitted column against the unprinted side.
+                    let far = if x < chosen.x { apex + gap } else { apex.saturating_sub(gap) };
+                    if (row..row + gap).all(|v| {
+                        let p = roof_pixel(apex, v);
+                        bg_dist(p, row_bg_bgr_at(frame, row_bg, v)) < bg_dist(p, roof_pixel(far, v))
+                    }) {
+                        return Ok(TargetSelection::Ambiguous);
+                    }
+                    marker = None;
+                }
+            }
+            if let Some(dot) = marker {
                 chosen.y = dot.1;
                 if !separate && (selected.tip_isolated || dx > flank) {
                     // A surviving mark on a joined face cannot establish the lower half.
