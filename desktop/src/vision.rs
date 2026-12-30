@@ -3168,6 +3168,18 @@ fn find_target(
         }
         return Ok(TargetSelection::Missing { detached, pedestal });
     };
+    // A wider search can still find the old platform while the pawn is airborne.
+    // A shadow below a clear strip of sky cannot establish contact.
+    if selected.cross_ratio > cross_limit && piece.source == "legacy" {
+        let x = piece.x.round() as usize;
+        let foot = foot_bottom_y as usize;
+        // Leave the mixed edge row at either end out of the test.
+        if x >= gap && x + gap < frame.width && foot + gap <= frame.height
+            && (foot + 2..foot + gap).all(|y| (x - gap..=x + gap).all(|u| background(pixel(u, y), y)))
+        {
+            return Ok(TargetSelection::Ambiguous);
+        }
+    }
     let mut chosen = selected.block.clone();
     let chosen_strict = selected.strict;
     let partial = selected.model == "partial-diamond";
