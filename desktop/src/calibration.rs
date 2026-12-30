@@ -70,9 +70,10 @@ pub(crate) fn finish(
         && (0.8..=1.25).contains(&(saved_a.recip() / k))
         && std_px <= tol
         && samples.iter().all(|&(t, l, _, _)| {
-            // Bound the change at t if this one jump were removed from the fit.
-            let h = n.recip() + (t - mean_t).powi(2) / tt;
-            residual(t, l).abs() * h < tol * (1.0 - h)
+            // Removing a jump changes the fitted line most at one end of the sampled range.
+            let influence = |x: f64| n.recip() + (t - mean_t) * (x - mean_t) / tt;
+            let worst = influence(tmin).abs().max(influence(tmax).abs());
+            residual(t, l).abs() * worst < tol * (1.0 - influence(t))
         });
     eprintln!(
         "标定拟合 L = {a:.4} * t + {c:.1}，R²={r2:.4}，残差标准差 {std_px:.1} px，共 {} 个样本。",
@@ -152,7 +153,7 @@ pub(crate) fn finish(
         plot.display()
     );
     if !credit {
-        eprintln!("拟合未通过可信度检查，保留原配置。");
+        eprintln!("拟合未通过可信度检查，保留原曲线。");
     } else if !persist {
         eprintln!("落点误差测量仅供参考。显式使用 --persist-calibration 才会保存拟合值。");
     } else {
@@ -211,11 +212,12 @@ mod tests {
                 assert!(csv.contains("200.0,68.0,72.0,2.500,0.0"));
             }
         }
-        // A single distant sample can determine the slope despite a near-perfect R².
-        let mut clustered: Vec<Sample> = (300..324)
+        // A misplaced interior observation can move the far endpoint by more than 12 px.
+        let mut clustered: Vec<Sample> = (300..322)
+            .chain([799, 800])
             .map(|t| (f64::from(t), 0.4 * f64::from(t) - 12.0, 110.0, 2.5))
             .collect();
-        clustered.push((700.0, 298.0, 268.0, 2.5));
+        clustered.push((640.0, 294.0, 244.0, 2.5));
         finish(&clustered, &cfg, &path, &logs, true)?;
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         finish(&sample, &cfg, &path, &logs, true)?;

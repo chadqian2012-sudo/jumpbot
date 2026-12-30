@@ -596,7 +596,8 @@ impl Game<'_> {
             wait(&self.ctl, poll.max(self.frame_period));
         }
         let t = Instant::now();
-        // Later HUD reads may advance the score without replacing the retained frame.
+        // Later reads can advance the score. Only uninterrupted agreement
+        // lets the retained frame confirm the next jump.
         outcome.frame_score = outcome.score;
         if outcome.result == "landed" && previous.is_some() {
             let mut reread = Frame::default();
@@ -625,8 +626,11 @@ impl Game<'_> {
                         outcome.replace_with_dead_frame(reread);
                         break;
                     }
-                    Some(LandingReadout::Unclear) => outcome.settled = false,
-                    Some(LandingReadout::Board(score)) => outcome.score = score.or(outcome.score),
+                    Some(LandingReadout::Board(Some(score))) => {
+                        outcome.settled &= outcome.score == Some(score);
+                        outcome.score = Some(score);
+                    }
+                    Some(_) => outcome.settled = false,
                 }
             }
         }
@@ -1140,7 +1144,10 @@ pub(crate) fn run_bonus_dwell(
                 *landed_score = None;
                 return (None, Some(dead_frame));
             }
-            DwellPoll::Score(sample) => reading = sample,
+            DwellPoll::Score(sample) => {
+                *landed_settled &= sample.is_some() && sample == reading;
+                reading = sample;
+            }
         }
         remaining = remaining.saturating_sub(started.elapsed().max(step));
     }
@@ -1325,6 +1332,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
             if band == o.calib_k_scales.len() {
                 break End::Finished("标定采样完成");
             }
+            alive = 0;
             (first_sample, first_attempt) = (calibration.len(), records.index);
         }
         if limit != 0 && records.index >= limit {
@@ -1581,7 +1589,6 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }));
         let timing = JumpTiming::new(cfg, o, k, band, records.index);
         k = timing.k;
-        let k_before = k;
         let Some((aim, t)) = pair else {
             previous_confirm = None;
             ripple_wait_start = None;
@@ -2037,7 +2044,7 @@ fn round(game: &mut Game<'_>, config_path: &Path, wait: f64) -> Result<End> {
         }
         records.emit_extended(
             outcome,
-            k_before,
+            timing.k,
             k,
             Some(dist),
             hold,
@@ -2777,6 +2784,7 @@ mod tests {
         );
         assert_eq!((mid_b, bonus_score, bonus_polls), (Some(22), Some(37), 3));
         assert!(dead_b.is_none());
+        assert!(!settled);
 
         // 3. Bonus dwell transitions to dead if game over screen appears mid-dwell.
         let mut dead_res = "landed";
