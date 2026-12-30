@@ -93,13 +93,13 @@ fn bounded_round_and_suite_with_text_only_worker() {
     assert!(!blocked.status.success() && !p.join("blocked").exists());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains(&ambiguous.id().to_string()));
     fs::write(p.join("suite-stop"), "").unwrap();
-    assert!(!command(p, "run-frozen-acceptance", "pre-stopped")
+    let pre_stopped = command(p, "run-frozen-acceptance", "pre-stopped")
         .arg("--suite-stop-file")
         .arg(p.join("suite-stop"))
         .output()
-        .unwrap()
-        .status
-        .success());
+        .unwrap();
+    eprintln!("{pre_stopped:?}");
+    assert!(!pre_stopped.status.success());
     assert!(read(&p.join("pre-stopped/test-status.json"))["child_pid"].is_null());
     let state = read(&p.join("pass/test-status.json"));
     assert_eq!(state["pause_requests"], 1);
@@ -147,13 +147,13 @@ fn bounded_round_and_suite_with_text_only_worker() {
     assert_eq!(read(&p.join("stop/test-status.json"))["round_pass"], false);
     fs::write(p.join("transcript"), "@jumpbot {").unwrap();
     fs::write(p.join("exit-code"), "").unwrap();
-    assert!(!command(p, "run-skin-acceptance", "suite")
+    let failed_suite = command(p, "run-skin-acceptance", "suite")
         .output()
-        .unwrap()
-        .status
-        .success());
+        .unwrap();
+    eprintln!("{failed_suite:?}");
+    assert!(!failed_suite.status.success());
     let suite = read(&p.join("suite/suite-status.json"));
-    assert_eq!(suite["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(suite["rounds"].as_array().unwrap().len(), 1, "{suite}");
     assert_eq!(suite["all_rounds_pass"], false);
     assert_eq!(suite["rounds"][0]["evidence"]["return_code"], 7);
 }
